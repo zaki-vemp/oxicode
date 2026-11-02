@@ -12,6 +12,11 @@
       "mode": "dir",
       "exit_code": 0,
       "findings": []
+    },
+    {
+      "mode": "dir-final",
+      "exit_code": 0,
+      "findings": []
     }
   ],
   "limits": "2 MiB per file; dir uses isolated source snapshot without session metadata/build outputs"
