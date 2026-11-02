@@ -51,6 +51,8 @@ def package(no_build=False):
     executable.chmod(0o755)
     for file in ["README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]:
         shutil.copy2(ROOT / file, stage / file)
+    if (ROOT / "HARDENING_REPORT.md").is_file():
+        shutil.copy2(ROOT / "HARDENING_REPORT.md", stage / "HARDENING_REPORT.md")
     shutil.copytree(ROOT / "docs", stage / "docs")
     licenses = stage / "licenses"
     licenses.mkdir()

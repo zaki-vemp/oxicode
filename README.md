@@ -183,3 +183,18 @@ and `--check-extension PATH` provide headless validation from the binary.
 Git and PTY integration tests run real local processes. CI validates and
 packages the app on Linux, macOS, and Windows. See
 [third-party notices](THIRD_PARTY_NOTICES.md) for theme, font, and terminal licenses.
+
+## Hardening status
+
+See [the measured hardening report](HARDENING_REPORT.md) and
+[local release/rollback runbook](docs/hardening/runbook.md). Output-panel text is
+limited to 2 MiB with 16 KiB lines and bounded streaming queues. Captured Git,
+diagnostic, PDF and video helper operations have byte budgets and deadlines.
+Workbook XML is preflighted before the legacy spreadsheet parser (256
+attributes per element, depth 128, 16 MiB per XML part). Some valid very large
+files therefore require their system application.
+
+Known dependency matches remain explicitly reviewed in
+`security/advisory-reviews.json`, with review due by 2026-12-02; new or expired
+matches fail the CI advisory gate. This is not a claim that the application is
+free of vulnerabilities or ready for signed production distribution.
