@@ -128,12 +128,10 @@ pub fn tokenize_line(
         if matches!(c, '"' | '\'' | '`') && lang != Language::Plain {
             let mut j = i + clen;
             let mut closed = false;
-            let chars: Vec<(usize, char)> = line[i..].char_indices().skip(1).collect();
-            let mut k = 0;
-            while k < chars.len() {
-                let (off, ch) = chars[k];
+            let mut chars = line[i..].char_indices().skip(1);
+            while let Some((off, ch)) = chars.next() {
                 if ch == '\\' {
-                    k += 2; // skip escaped char
+                    chars.next(); // skip escaped char without scanning the rest of the line
                     continue;
                 }
                 if ch == c {
@@ -141,7 +139,6 @@ pub fn tokenize_line(
                     closed = true;
                     break;
                 }
-                k += 1;
             }
             if !closed {
                 j = line.len();
@@ -409,5 +406,18 @@ mod tests {
                 serde_json::json!({"case":"minified_strings","entries":entries,"bytes":text.len(),"median_us":durations[2],"samples_us":durations})
             );
         }
+    }
+    #[test]
+    fn perf_001_strings_preserve_escaped_unicode_and_unclosed_tail() {
+        let line = r#""猫 \"hello\"" "second""#;
+        let strings: Vec<_> = tokenize_line(line, Language::Json, &mut None)
+            .into_iter()
+            .filter(|(token, _)| *token == Tok::Str)
+            .map(|(_, range)| &line[range])
+            .collect();
+        assert_eq!(strings, vec![r#""猫 \"hello\"""#, r#""second""#]);
+        let tail = "\"unfinished\\";
+        let tokens = tokenize_line(tail, Language::Json, &mut None);
+        assert_eq!(tokens, vec![(Tok::Str, 0..tail.len())]);
     }
 }
