@@ -508,19 +508,40 @@ fn load_table(path: &Path, sheet: usize, source: Option<String>) -> Result<Table
             total_rows,
         });
     }
+    // Validate the same immutable snapshot passed to the legacy reader;
+    // reopening a path after validation would allow a file-swap race.
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        bail!("Workbook exceeds the 64 MiB native preview limit");
+    }
+    let bytes: std::sync::Arc<[u8]> = bytes.into();
     if path.extension().is_some_and(|e| {
         e.eq_ignore_ascii_case("xlsx")
             || e.eq_ignore_ascii_case("xlsb")
             || e.eq_ignore_ascii_case("ods")
     }) {
-        let archive = zip::ZipArchive::new(File::open(path)?)?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&*bytes))?;
         if archive.len() > 10_000
             || archive.decompressed_size().unwrap_or(u128::MAX) > 128 * 1024 * 1024
         {
             bail!("Workbook exceeds the native preview expansion limit. Use Open in System App.");
         }
+        let mut xml_bytes = 0;
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index)?;
+            let name = entry.name().to_ascii_lowercase();
+            if name.ends_with(".xml") || name.ends_with(".rels") {
+                xml_bytes += validate_workbook_xml(entry)?;
+                if xml_bytes > 128 * 1024 * 1024 {
+                    bail!("Workbook XML exceeds the native preview budget");
+                }
+            }
+        }
     }
-    let mut workbook = calamine::open_workbook_auto(path)?;
+    let mut workbook = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
     let sheets = workbook.sheet_names().to_vec();
     let name = sheets
         .get(sheet)
@@ -538,6 +559,52 @@ fn load_table(path: &Path, sheet: usize, source: Option<String>) -> Result<Table
         columns,
         total_rows,
     })
+}
+
+/// Bound work before calamine's older XML attribute iterator sees input.
+/// The current quick-xml dependency provides the non-quadratic duplicate check.
+fn validate_workbook_xml(input: impl Read) -> Result<u64> {
+    use quick_xml::events::Event;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut reader = quick_xml::Reader::from_reader(std::io::BufReader::new(input.take(LIMIT + 1)));
+    let mut buffer = Vec::new();
+    let mut depth = 0usize;
+    loop {
+        let event = reader.read_event_into(&mut buffer)?;
+        if reader.buffer_position() > LIMIT {
+            bail!("Workbook XML part exceeds 16 MiB");
+        }
+        match event {
+            Event::Start(ref element) | Event::Empty(ref element) => {
+                for (index, attribute) in element.attributes().enumerate() {
+                    if index >= 256 {
+                        bail!("Workbook XML element exceeds 256 attributes");
+                    }
+                    attribute?;
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                    if depth > 128 {
+                        bail!("Workbook XML nesting exceeds 128 levels");
+                    }
+                }
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1).context("Unbalanced workbook XML")?;
+            }
+            Event::DocType(_) => {
+                bail!("Document type declarations are not supported in workbook XML")
+            }
+            Event::Eof => {
+                if depth != 0 {
+                    bail!("Unclosed workbook XML element");
+                }
+                return Ok(reader.buffer_position());
+            }
+            _ => {}
+        }
+        buffer.clear();
+    }
 }
 
 fn docx_text(path: &Path) -> Result<String> {
@@ -682,5 +749,48 @@ mod tests {
             }
             _ => panic!("expected image"),
         }
+    }
+    fn workbook_fixture(path: &Path, attributes: usize) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let mut archive = zip::ZipWriter::new(File::create(path).unwrap());
+        let extra = (0..attributes)
+            .map(|index| format!(" x{index}=\"v\""))
+            .collect::<String>();
+        let parts = [
+            ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#.to_string()),
+            ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_string()),
+            ("xl/workbook.xml", format!(r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"{extra}/></sheets></workbook>"#)),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_string()),
+            ("xl/worksheets/sheet1.xml", r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>safe</t></is></c></row></sheetData></worksheet>"#.to_string()),
+        ];
+        for (name, text) in parts {
+            archive
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap();
+    }
+
+    #[test]
+    fn sec_001_rejects_excessive_workbook_attributes() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.0.join("attributes.xlsx");
+        workbook_fixture(&path, 1_000);
+        let result = load_table(&path, 0, None);
+        assert!(
+            result.is_err(),
+            "Untrusted XML must be checked before the legacy spreadsheet parser"
+        );
+    }
+
+    #[test]
+    fn sec_001_accepts_normal_workbook() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.0.join("normal.xlsx");
+        workbook_fixture(&path, 0);
+        let table = load_table(&path, 0, None).unwrap();
+        assert_eq!(table.rows[0][0], "safe");
     }
 }
