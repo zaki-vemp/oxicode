@@ -177,7 +177,14 @@ impl Terminal {
 
     /// Blocking helper used by non-interactive callers (diagnostics refresh).
     pub fn run_blocking(program: &str, args: &[&str], cwd: &Path) -> (bool, String) {
-        match Command::new(program).args(args).current_dir(cwd).output() {
+        match crate::process::capture(
+            Command::new(program).args(args).current_dir(cwd),
+            crate::process::Limits {
+                timeout: std::time::Duration::from_secs(180),
+                stdout: 16 * 1024 * 1024,
+                stderr: 2 * 1024 * 1024,
+            },
+        ) {
             Err(e) => (false, format!("failed to start `{program}`: {e}")),
             Ok(out) => {
                 let mut text = String::new();

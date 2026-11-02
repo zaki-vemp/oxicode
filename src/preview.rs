@@ -413,22 +413,28 @@ fn load(path: &Path, page: usize, sheet: usize, source: Option<String>) -> Resul
         Kind::Table => Ok(Data::Table(load_table(path, sheet, source)?)),
         Kind::Pdf => render_pdf(path, page),
         Kind::Video => {
-            let output = Command::new("ffmpeg")
-                .args(["-v", "error", "-nostdin", "-i"])
-                .arg(path)
-                .args([
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=1280:720:force_original_aspect_ratio=decrease",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "png",
-                    "-",
-                ])
-                .output()
-                .context("Install FFmpeg for video posters, or use Play in System Player")?;
+            let output = crate::process::capture(
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-nostdin", "-i"])
+                    .arg(path)
+                    .args([
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=1280:720:force_original_aspect_ratio=decrease",
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "png",
+                        "-",
+                    ]),
+                crate::process::Limits {
+                    timeout: std::time::Duration::from_secs(15),
+                    stdout: 16 * 1024 * 1024,
+                    stderr: 64 * 1024,
+                },
+            )
+            .context("Install FFmpeg for video posters, or use Play in System Player")?;
             if !output.status.success() {
                 bail!(
                     "Cannot decode video poster: {}",
@@ -665,7 +671,15 @@ impl Drop for TempDir {
 }
 
 fn render_pdf(path: &Path, page: usize) -> Result<Data> {
-    let info = Command::new("pdfinfo").arg(path).output().context(
+    let info = crate::process::capture(
+        Command::new("pdfinfo").arg(path).env("LC_ALL", "C"),
+        crate::process::Limits {
+            timeout: std::time::Duration::from_secs(10),
+            stdout: 64 * 1024,
+            stderr: 64 * 1024,
+        },
+    )
+    .context(
         "Install Poppler (pdfinfo/pdftoppm) for inline PDF preview, or use Open in System App",
     )?;
     if !info.status.success() {
@@ -681,21 +695,27 @@ fn render_pdf(path: &Path, page: usize) -> Result<Data> {
     let temp = TempDir::new()?;
     let prefix = temp.0.join("page");
     let page = page.clamp(1, pages.max(1)).to_string();
-    let output = Command::new("pdftoppm")
-        .args([
-            "-f",
-            &page,
-            "-l",
-            &page,
-            "-singlefile",
-            "-scale-to",
-            "1800",
-            "-png",
-        ])
-        .arg(path)
-        .arg(&prefix)
-        .output()
-        .context("Install Poppler (pdftoppm) for inline PDF preview")?;
+    let output = crate::process::capture(
+        Command::new("pdftoppm")
+            .args([
+                "-f",
+                &page,
+                "-l",
+                &page,
+                "-singlefile",
+                "-scale-to",
+                "1800",
+                "-png",
+            ])
+            .arg(path)
+            .arg(&prefix),
+        crate::process::Limits {
+            timeout: std::time::Duration::from_secs(20),
+            stdout: 64 * 1024,
+            stderr: 64 * 1024,
+        },
+    )
+    .context("Install Poppler (pdftoppm) for inline PDF preview")?;
     if !output.status.success() {
         bail!(
             "Cannot render PDF: {}",

@@ -18,6 +18,7 @@ mod icons;
 mod json_view;
 mod languages;
 mod preview;
+mod process;
 mod project;
 mod pty_terminal;
 mod search;

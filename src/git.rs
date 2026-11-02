@@ -300,12 +300,19 @@ impl GitState {
     }
 }
 
+fn git_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    crate::process::capture(
+        command,
+        crate::process::Limits {
+            timeout: std::time::Duration::from_secs(120),
+            stdout: 16 * 1024 * 1024,
+            stderr: 256 * 1024,
+        },
+    )
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
-        .current_dir(root)
-        .args(args)
-        .output()
-        .map_err(|e| format!("git: {e}"))
+    git_output(Command::new("git").current_dir(root).args(args)).map_err(|e| format!("git: {e}"))
 }
 
 /// Walk up from `dir` to the repository working-tree root.
@@ -460,16 +467,13 @@ fn run_action(a: GitAction) -> (ActionKind, bool, String) {
         }
         GitAction::Discard { root, path } => {
             // Guard: only blob entries may be restored (no submodule/gitlink).
-            let ty = Command::new("git")
-                .current_dir(&root)
-                .args([
-                    OsString::from("cat-file"),
-                    OsString::from("-t"),
-                    spec(":", &path),
-                ])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
+            let ty = git_output(Command::new("git").current_dir(&root).args([
+                OsString::from("cat-file"),
+                OsString::from("-t"),
+                spec(":", &path),
+            ]))
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
             if ty != "blob" {
                 return (
                     ActionKind::Discard { path },
@@ -493,7 +497,7 @@ fn run_action(a: GitAction) -> (ActionKind, bool, String) {
 }
 
 fn run_args(root: &Path, args: &[OsString]) -> (bool, String) {
-    match Command::new("git").current_dir(root).args(args).output() {
+    match git_output(Command::new("git").current_dir(root).args(args)) {
         Ok(o) if o.status.success() => {
             (true, String::from_utf8_lossy(&o.stdout).trim().to_string())
         }
@@ -520,30 +524,24 @@ fn spec(prefix: &str, rel: &Path) -> OsString {
 /// Read a blob only after confirming its size is within the diff budget.
 fn show_blob_limited(root: &Path, spec: &OsString) -> Result<String, String> {
     // Submodules/commit objects are not renderable text.
-    let ty = Command::new("git")
-        .current_dir(root)
-        .args([
-            OsString::from("cat-file"),
-            OsString::from("-t"),
-            spec.clone(),
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let ty = git_output(Command::new("git").current_dir(root).args([
+        OsString::from("cat-file"),
+        OsString::from("-t"),
+        spec.clone(),
+    ]))
+    .map_err(|e| e.to_string())?;
     if !ty.status.success() {
         return Err(String::from_utf8_lossy(&ty.stderr).trim().to_string());
     }
     if String::from_utf8_lossy(&ty.stdout).trim() != "blob" {
         return Err("not a regular file (submodule?) — diff unsupported".into());
     }
-    let size = Command::new("git")
-        .current_dir(root)
-        .args([
-            OsString::from("cat-file"),
-            OsString::from("-s"),
-            spec.clone(),
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let size = git_output(Command::new("git").current_dir(root).args([
+        OsString::from("cat-file"),
+        OsString::from("-s"),
+        spec.clone(),
+    ]))
+    .map_err(|e| e.to_string())?;
     if !size.status.success() {
         return Err(String::from_utf8_lossy(&size.stderr).trim().to_string());
     }
@@ -554,15 +552,12 @@ fn show_blob_limited(root: &Path, spec: &OsString) -> Result<String, String> {
     if n > MAX_DIFF_BYTES {
         return Err("file too large to diff".into());
     }
-    let out = Command::new("git")
-        .current_dir(root)
-        .args([
-            OsString::from("cat-file"),
-            OsString::from("-p"),
-            spec.clone(),
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = git_output(Command::new("git").current_dir(root).args([
+        OsString::from("cat-file"),
+        OsString::from("-p"),
+        spec.clone(),
+    ]))
+    .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
