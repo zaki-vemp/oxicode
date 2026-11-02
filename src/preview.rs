@@ -813,4 +813,11 @@ mod tests {
         let table = load_table(&path, 0, None).unwrap();
         assert_eq!(table.rows[0][0], "safe");
     }
+    #[test]
+    fn sec_001_workbook_xml_depth_and_doctype_are_bounded() {
+        assert!(validate_workbook_xml(b"<!DOCTYPE x><x/>".as_slice()).is_err());
+        let nested = format!("{}{}", "<x>".repeat(129), "</x>".repeat(129));
+        assert!(validate_workbook_xml(nested.as_bytes()).is_err());
+        assert!(validate_workbook_xml(b"<x><y value=\"safe\"/></x>".as_slice()).is_ok());
+    }
 }
