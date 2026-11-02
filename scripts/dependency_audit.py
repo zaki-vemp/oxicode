@@ -3,6 +3,7 @@
 import argparse
 from datetime import date
 import json
+import random
 from pathlib import Path
 import time
 import tomllib
@@ -22,7 +23,7 @@ def request_json(payload):
         except (urllib.error.URLError, TimeoutError):
             if attempt:
                 raise
-            time.sleep(0.5)
+            time.sleep(min(2.0, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25))
 
 
 def scan(lockfile):
