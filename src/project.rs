@@ -155,7 +155,12 @@ impl Workspace {
             ));
         }
         fs::create_dir_all(&dir)?;
-        fs::write(&path, "")?;
+        // Atomic create refuses every existing entry, including dangling
+        // symlinks, and closes the exists()/write() race.
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         self.buffers.insert(path.clone(), TextBuffer::from_text(""));
         self.refresh();
         Ok(path)
@@ -555,5 +560,25 @@ mod tests {
         ws.rename(&root.join("sub"), &root.join("renamed")).unwrap();
         assert!(ws.get(&root.join("renamed/b.rs")).is_some());
         let _ = fs::remove_dir_all(&root);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn sec_002_new_file_rejects_dangling_symlink() {
+        let root = tmp_root("dangling-create");
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        let outside = root.join("outside.rs");
+        std::os::unix::fs::symlink(&outside, project.join("new.rs")).unwrap();
+        let mut workspace = Workspace::open_folder(&project).unwrap();
+        let result = workspace.new_file(&project, "new.rs");
+        assert!(
+            result.is_err(),
+            "New File must reject an existing directory entry, including dangling links"
+        );
+        assert!(
+            !outside.exists(),
+            "New File must not follow an existing symlink"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }
