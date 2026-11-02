@@ -192,4 +192,37 @@ mod tests {
             .iter()
             .any(|l| matches!(l.kind, TermKind::Success)));
     }
+    #[test]
+    #[ignore = "manual memory baseline; run with --ignored --nocapture --test-threads=1"]
+    fn hardening_measure_output_retention() {
+        let mut terminal = Terminal::new(PathBuf::from("."));
+        let sample = |phase: &str, terminal: &Terminal| {
+            let rss_kib = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find(|line| line.starts_with("VmRSS:"))
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|value| value.parse::<u64>().ok())
+                });
+            let bytes: usize = terminal.lines.iter().map(|line| line.text.len()).sum();
+            println!(
+                "HARDENING_METRIC {}",
+                serde_json::json!({"case":"output_retention","phase":phase,"rss_kib":rss_kib,"retained_bytes":bytes,"lines":terminal.lines.len()})
+            );
+        };
+        for _ in 0..32 {
+            terminal.push(TermKind::Output, "w".repeat(65_536));
+        }
+        sample("warmup", &terminal);
+        for phase in ["N=200", "2N=400", "3N=600"] {
+            for _ in 0..200 {
+                terminal.push(TermKind::Output, "x".repeat(65_536));
+            }
+            sample(phase, &terminal);
+        }
+        terminal.clear();
+        sample("cleared", &terminal);
+    }
 }

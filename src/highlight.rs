@@ -391,4 +391,23 @@ mod tests {
         assert!(st.is_none());
         assert!(b.iter().any(|(t, _)| *t == Tok::Keyword));
     }
+    #[test]
+    #[ignore = "manual scanner benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn hardening_measure_minified_strings() {
+        for entries in [1_000, 2_000, 4_000] {
+            let text = format!("{{{}}}", vec![r#""key":"value""#; entries].join(","));
+            let mut durations = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let tokens = tokenize_line(std::hint::black_box(&text), Language::Json, &mut None);
+                std::hint::black_box(tokens);
+                durations.push(start.elapsed().as_micros());
+            }
+            durations.sort_unstable();
+            println!(
+                "HARDENING_METRIC {}",
+                serde_json::json!({"case":"minified_strings","entries":entries,"bytes":text.len(),"median_us":durations[2],"samples_us":durations})
+            );
+        }
+    }
 }
