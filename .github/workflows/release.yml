@@ -1,13 +1,20 @@
 name: release
 
 # Builds installers for every platform.
-#   - Run it by hand (Actions > release > Run workflow): installers are
-#     attached to the run as downloadable artifacts.
+#   - Run it by hand (Actions > release > Run workflow), or push a change to
+#     the packaging on master: installers are attached to the run as
+#     downloadable artifacts.
 #   - Push a tag like v0.1.0: the same installers are published as a
 #     GitHub Release with a SHA256SUMS file.
 on:
   push:
     tags: ["v*"]
+    branches: [master]
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 permissions:
