@@ -378,7 +378,22 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     if b.last() == Some(&b'\n') {
         b.pop(); // exactly the trailing newline, nothing else
     }
-    Some(bytes_to_path(b))
+    Some(same_form_as(dir, bytes_to_path(b)))
+}
+
+/// Git prints its root fully resolved: symlinks followed (`/private/var` on
+/// macOS), long Windows names with `/` separators. Callers `strip_prefix`
+/// paths built from the folder the user opened, so return the ancestor of
+/// `dir` that is the same directory, in `dir`'s own spelling. Falls back to
+/// git's spelling when no ancestor matches.
+fn same_form_as(dir: &Path, top: PathBuf) -> PathBuf {
+    let Ok(target) = std::fs::canonicalize(&top) else {
+        return top;
+    };
+    dir.ancestors()
+        .find(|a| std::fs::canonicalize(a).is_ok_and(|c| c == target))
+        .map(Path::to_path_buf)
+        .unwrap_or(top)
 }
 
 fn branch_of(root: &Path) -> (String, Option<String>) {
@@ -786,6 +801,8 @@ mod tests {
             g(&["config", "user.email", "t@t"]);
             g(&["config", "user.name", "t"]);
             g(&["config", "commit.gpgsign", "false"]);
+            // Windows runners default to autocrlf=true; tests compare bytes.
+            g(&["config", "core.autocrlf", "false"]);
             Repo(d)
         }
         fn write(&self, rel: &str, text: &str) {
@@ -957,7 +974,13 @@ mod tests {
         let r = Repo::new();
         r.write("a.rs", "x\n");
         r.commit_all("init");
-        for name in ["weird -name*.rs", "with space.rs", "-leading-dash.rs"] {
+        // `*` is not a legal file name character on Windows.
+        let names: &[&str] = if cfg!(windows) {
+            &["weird -name.rs", "with space.rs", "-leading-dash.rs"]
+        } else {
+            &["weird -name*.rs", "with space.rs", "-leading-dash.rs"]
+        };
+        for &name in names {
             r.write(name, "y\n");
             let (_, ok, m) = run_action(GitAction::Stage {
                 root: r.0.clone(),
@@ -1078,6 +1101,19 @@ mod tests {
         r.write("src/a.rs", "x\n");
         r.commit_all("init");
         assert_eq!(repo_root(&r.0.join("src")).unwrap(), r.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_keeps_the_callers_spelling_through_a_symlink() {
+        let r = Repo::new();
+        r.write("src/a.rs", "x\n");
+        r.commit_all("init");
+        let link = r.0.with_extension("link");
+        std::os::unix::fs::symlink(&r.0, &link).unwrap();
+        let root = repo_root(&link.join("src"));
+        let _ = fs::remove_file(&link);
+        assert_eq!(root.unwrap(), link);
     }
 
     #[test]
