@@ -2,7 +2,7 @@
 //! The noninteractive command runner in `terminal.rs` stays for cargo
 //! tasks; this module owns only real shell sessions.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui;
@@ -304,7 +304,7 @@ fn profiles() -> Vec<Profile> {
         let mut v = Vec::new();
         let default = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         v.push(Profile {
-            name: Path::new(&default)
+            name: std::path::Path::new(&default)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| default.clone()),
@@ -331,7 +331,7 @@ fn profiles() -> Vec<Profile> {
 
 #[cfg(not(windows))]
 fn path_exists(p: &str) -> bool {
-    Path::new(p).is_file()
+    std::path::Path::new(p).is_file()
 }
 
 #[cfg(windows)]
@@ -345,6 +345,7 @@ fn which(exe: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn mgr() -> TerminalManager {
         TerminalManager::new(egui::Context::default(), std::env::temp_dir())
     }

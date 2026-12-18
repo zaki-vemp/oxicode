@@ -653,7 +653,7 @@ fn handle_events(
     cursor: usize,
     revision: u64,
 ) {
-    let events: Vec<Event> = app.lsp.events.drain(..).collect();
+    let events: Vec<Event> = std::mem::take(&mut app.lsp.events);
     for event in events {
         match event {
             Event::Completion {

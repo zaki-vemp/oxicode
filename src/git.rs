@@ -429,7 +429,9 @@ fn history(root: &Path, head: &str) -> Result<Vec<Commit>, String> {
     let text = String::from_utf8_lossy(&out.stdout);
     let fields: Vec<_> = text.split_terminator('\0').collect();
     Ok(fields
-        .chunks_exact(5)
+        .as_chunks::<5>()
+        .0
+        .iter()
         .map(|row| Commit {
             id: row[0].into(),
             parents: row[1].split_whitespace().map(String::from).collect(),
