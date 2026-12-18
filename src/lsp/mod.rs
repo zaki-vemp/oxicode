@@ -1072,7 +1072,7 @@ while True:
         assert!(!lsp.is_ready(&file));
         lsp.shutdown_all();
         std::env::remove_var("OXIDE_LSP_MAKE");
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1130,7 +1130,7 @@ while True:
         }
         assert!(labels.iter().any(|l| l.starts_with("push")), "{labels:?}");
         lsp.shutdown_all();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Drives a real `gopls`. gopls runs `go` itself, so this also checks
@@ -1172,6 +1172,6 @@ while True:
             lsp.missing
         );
         lsp.shutdown_all();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

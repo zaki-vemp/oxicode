@@ -1688,7 +1688,10 @@ mod ui_tests {
         frame(&mut app, &ctx, vec![key(egui::Key::Escape)]);
         assert!(!app.intellisense.popup_open());
         assert_eq!(app.editor_text, before);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Close the workspace first; Windows refuses to delete a folder
+        // a background git or watcher handle still has open.
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1746,6 +1749,6 @@ mod ui_tests {
         );
         app.lsp.shutdown_all();
         std::env::remove_var("OXIDE_LSP_LUA");
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

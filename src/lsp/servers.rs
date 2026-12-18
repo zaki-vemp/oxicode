@@ -655,6 +655,6 @@ mod tests {
             crate_dir
         );
         assert_eq!(root_for(&TYPESCRIPT, &crate_dir.join("x.ts"), &dir), dir);
-        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
