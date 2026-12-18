@@ -58,6 +58,7 @@ def package(no_build=False):
     licenses.mkdir()
     for source_file, target in [
         ("src/assets/codicon-LICENSE.txt", "codicons.txt"),
+        ("src/assets/seti-LICENSE.txt", "seti.txt"),
         ("src/assets/vscode-themes/LICENSE.txt", "vscode-themes.txt"),
         ("vendor/egui_term/LICENSE", "egui-term.txt"),
         ("vendor/egui_term/UPSTREAM.md", "egui-term-UPSTREAM.md"),

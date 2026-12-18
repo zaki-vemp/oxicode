@@ -94,13 +94,16 @@ fn show_watermark(app: &mut OxideApp, ui: &mut egui::Ui) {
     let rows: &[(&str, &str)] = if has_folder {
         &[
             ("Show All Commands", "Ctrl+Shift+P"),
+            ("Open File…", "Ctrl+O"),
+            ("Open Folder…", "Ctrl+K Ctrl+O"),
             ("Go to File", "Ctrl+P"),
             ("Find in Files", "Ctrl+Shift+F"),
             ("Toggle Terminal", "Ctrl+`"),
         ]
     } else {
         &[
-            ("Open Folder…", ""),
+            ("Open File…", "Ctrl+O"),
+            ("Open Folder…", "Ctrl+K Ctrl+O"),
             ("Show All Commands", "Ctrl+Shift+P"),
             ("Toggle Terminal", "Ctrl+`"),
         ]
@@ -142,7 +145,7 @@ fn key_pill_w(ui: &mut egui::Ui, keys: &str) -> f32 {
     if keys.is_empty() {
         return 0.0;
     }
-    keys.split('+')
+    keys.split(['+', ' '])
         .map(|k| {
             let g = ui.painter().layout_no_wrap(
                 k.trim().to_string(),
@@ -152,12 +155,12 @@ fn key_pill_w(ui: &mut egui::Ui, keys: &str) -> f32 {
             g.size().x + 12.0
         })
         .sum::<f32>()
-        + 4.0 * keys.matches('+').count() as f32
+        + 4.0 * keys.matches(['+', ' ']).count() as f32
 }
 
 fn key_pill(ui: &mut egui::Ui, keys: &str, row_h: f32) {
-    let n = keys.split('+').count();
-    for (i, k) in keys.split('+').enumerate() {
+    let n = keys.split(['+', ' ']).count();
+    for (i, k) in keys.split(['+', ' ']).enumerate() {
         let k = k.trim();
         let g = ui.painter().layout_no_wrap(
             k.to_string(),
@@ -194,23 +197,16 @@ fn key_pill(ui: &mut egui::Ui, keys: &str, row_h: f32) {
 
 fn watermark_click(app: &mut OxideApp, label: &str) {
     match label {
-        "Show All Commands" | "Go to File" => {
-            app.palette_open = true;
-            app.palette_query.clear();
-            app.palette_selected = 0;
-        }
+        "Show All Commands" => app.open_palette(">"),
+        "Go to File" => app.quick_open(),
+        "Open File…" => app.pick(crate::app::Picker::Files),
         "Find in Files" => {
             app.activity = crate::app::Activity::Search;
             app.sidebar_open = true;
         }
-        "Toggle Terminal" => {
-            app.bottom_open = true;
-            app.bottom_tab = crate::app::BottomTab::Terminal;
-            app.pty.ensure_session();
-        }
+        "Toggle Terminal" => app.toggle_terminal(),
         "Open Folder…" => {
-            app.open_folder_input = app.cwd().to_string_lossy().into_owned();
-            app.show_open_folder = true;
+            app.pick(crate::app::Picker::Folder);
         }
         _ => {}
     }
@@ -443,8 +439,9 @@ fn show_breadcrumbs(app: &mut OxideApp, ui: &mut egui::Ui) {
         .unwrap_or_default();
     let sym = app
         .active_symbols()
-        .into_iter()
-        .rfind(|(_, line)| *line <= app.cursor.0);
+        .iter()
+        .rfind(|(_, line)| *line <= app.cursor.0)
+        .cloned();
 
     let (bc_rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
@@ -599,8 +596,12 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     });
     let total_h = ui.available_height();
 
+    let intellisense_keys = crate::intellisense::take_keys(app, ctx);
     let mut text_output = None;
     let mut gutter_rect = egui::Rect::NOTHING;
+    // The scroll viewport. TextEdit's own clip rect spans the whole
+    // document, so painting against it would draw every line each frame.
+    let mut viewport = egui::Rect::NOTHING;
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
         app.highlight_cache
             .layout(ui, buf.as_str(), lang, &theme, font_size)
@@ -615,6 +616,7 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         }
     }
     scroll.auto_shrink([false, false]).show(ui, |ui| {
+        viewport = ui.clip_rect();
         ui.horizontal_top(|ui| {
             let (gr, _) = ui.allocate_exact_size(
                 egui::vec2(gutter_w, total_h.max(600.0)),
@@ -716,18 +718,30 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     }
 
     let cursor_line = app.cursor.0;
-    let lines_snapshot: Vec<String> = app
-        .workspace
-        .as_ref()
-        .and_then(|w| w.get(&active))
-        .filter(|_| app.minimap_enabled)
-        .map(|b| b.lines().iter().take(65).cloned().collect())
-        .unwrap_or_default();
-    paint_gutter(app, ui, &output, gutter_rect, cursor_line, &diag_lines);
-    crate::editor_find::paint(&app.find, ui, &output, theme.find_match);
+    let view = output.text_clip_rect.intersect(viewport);
+    paint_gutter(
+        app,
+        ui,
+        &output,
+        view,
+        gutter_rect,
+        cursor_line,
+        &diag_lines,
+    );
+    crate::editor_find::paint(&app.find, ui, &output, view, theme.find_match);
     if app.minimap_enabled {
-        paint_minimap(app, ui, &output, &lines_snapshot, &active);
+        paint_minimap(app, ui, view, &active);
     }
+    crate::intellisense::after_edit(
+        app,
+        ctx,
+        ui,
+        &output,
+        view,
+        &active,
+        lang,
+        intellisense_keys,
+    );
 }
 
 fn show_split_pane(app: &mut OxideApp, ui: &mut egui::Ui) {
@@ -789,17 +803,21 @@ fn paint_gutter(
     app: &mut OxideApp,
     ui: &mut egui::Ui,
     output: &egui::widgets::text_edit::TextEditOutput,
+    clip: egui::Rect,
     gutter_rect: egui::Rect,
     cursor_line: usize,
     diag_lines: &[(usize, crate::diagnostics::Severity)],
 ) {
     let theme = app.theme.clone();
-    let painter = ui.painter_at(output.text_clip_rect.union(gutter_rect));
+    let gutter_rect = gutter_rect.intersect(egui::Rect::from_x_y_ranges(
+        gutter_rect.x_range(),
+        clip.y_range(),
+    ));
+    let painter = ui.painter_at(clip.union(gutter_rect));
     painter.rect_filled(gutter_rect, 0.0, theme.bg);
 
     let galley = &output.galley;
     let origin = output.galley_pos;
-    let clip = output.text_clip_rect;
     let font = egui::FontId::monospace(app.font_size);
     let minimap_w = if app.minimap_enabled { 84.0 } else { 0.0 };
 
@@ -813,7 +831,10 @@ fn paint_gutter(
         let row_top = origin.y + prow.pos.y;
         let row_h = prow.row.size.y;
         let row_center = row_top + row_h / 2.0;
-        if row_top + row_h < clip.top() || row_top > clip.bottom() {
+        if row_top > clip.bottom() {
+            break;
+        }
+        if row_top + row_h < clip.top() {
             continue;
         }
         let is_cursor = line_no == cursor_line;
@@ -987,12 +1008,18 @@ fn truncate(s: &str, max: usize) -> String {
 fn paint_minimap(
     app: &mut OxideApp,
     ui: &mut egui::Ui,
-    output: &egui::widgets::text_edit::TextEditOutput,
-    lines: &[String],
+    clip: egui::Rect,
     active: &std::path::Path,
 ) {
-    let theme = app.theme.clone();
-    let clip = output.text_clip_rect;
+    let Some(lines) = app
+        .workspace
+        .as_ref()
+        .and_then(|ws| ws.get(active))
+        .map(|b| b.lines())
+    else {
+        return;
+    };
+    let theme = &app.theme;
     let w = 80.0;
     let rect = egui::Rect::from_min_max(
         egui::pos2(clip.right() - w, clip.top()),
@@ -1003,7 +1030,12 @@ fn paint_minimap(
     if lines.is_empty() {
         return;
     }
-    for (i, line) in lines.iter().take(65).enumerate() {
+    // Sample the whole file without allocating a copy of its lines each frame.
+    let rows = lines
+        .len()
+        .min(((rect.height() - 12.0) / 3.2).max(1.0) as usize);
+    for i in 0..rows {
+        let line = &lines[i * lines.len() / rows];
         let y = rect.top() + 8.0 + i as f32 * 3.2;
         if y > rect.bottom() - 4.0 {
             break;

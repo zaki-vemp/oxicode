@@ -26,14 +26,16 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
     }
     let theme = app.theme.clone();
     let max_h = (ctx.screen_rect().height() - 160.0).max(200.0);
-    let mut panel = egui::TopBottomPanel::bottom("bottom_panel")
-        .resizable(true)
-        .frame(
-            egui::Frame::side_top_panel(&ctx.style())
-                .fill(theme.panel)
-                .inner_margin(egui::Margin::ZERO)
-                .stroke(egui::Stroke::new(1.0, theme.border)),
-        );
+    // egui persists panel height by id. Keep the user's normal height when restoring.
+    let mut panel =
+        egui::TopBottomPanel::bottom(egui::Id::new(("bottom_panel", app.panel_maximized)))
+            .resizable(!app.panel_maximized)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(theme.panel)
+                    .inner_margin(egui::Margin::ZERO)
+                    .stroke(egui::Stroke::new(1.0, theme.border)),
+            );
     panel = if app.panel_maximized {
         panel.exact_height(max_h)
     } else {
@@ -43,6 +45,9 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             .max_height(max_h)
     };
     panel.show(ctx, |ui| {
+        // Preserve the entire allocated height even on a close/resize pass or
+        // when switching to a tab with very little content.
+        ui.set_min_height(ui.available_height());
         // 35px tab header.
         let (header_rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 35.0), egui::Sense::hover());
@@ -122,7 +127,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 );
             }
             if resp.clicked() {
-                app.bottom_tab = tab;
+                app.show_panel(tab);
             }
         }
 
@@ -133,7 +138,8 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
         child_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(2.0);
             if icons::icon_button(ui, ci::CLOSE, "Close Panel (Ctrl+J)", &theme).clicked() {
-                app.bottom_open = false;
+                app.hide_panel();
+                ctx.request_discard("panel closed");
             }
             let (glyph, tip) = if app.panel_maximized {
                 (ci::CHEVRON_DOWN, "Restore Panel Size")
@@ -142,6 +148,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             };
             if icons::icon_button(ui, glyph, tip, &theme).clicked() {
                 app.panel_maximized = !app.panel_maximized;
+                ctx.request_discard("panel size changed");
             }
             if app.bottom_tab == BottomTab::Terminal {
                 if icons::icon_button(ui, ci::TRASH, "Kill Terminal", &theme).clicked() {
@@ -175,6 +182,9 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             }
         });
 
+        if !app.bottom_open || ctx.will_discard() {
+            return;
+        }
         // Content body, VS Code-like side padding.
         egui::Frame::default()
             .inner_margin(egui::Margin::symmetric(8, 0))
@@ -236,7 +246,6 @@ fn show_terminal(app: &mut OxideApp, ui: &mut egui::Ui) {
             }
         }
     }
-    app.pty.poll_events();
     if let Some(err) = app.pty.last_error.clone() {
         ui.colored_label(theme.error, err);
         if ui.button("Retry").clicked() {

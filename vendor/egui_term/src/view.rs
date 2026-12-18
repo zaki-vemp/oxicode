@@ -247,7 +247,7 @@ impl<'a> TerminalView<'a> {
             global_bg,
         ))];
 
-        for indexed in content.grid.display_iter() {
+        for indexed in &content.cells {
             let flags = indexed.cell.flags;
             let is_wide_char_spacer =
                 flags.contains(cell::Flags::WIDE_CHAR_SPACER);
@@ -270,9 +270,19 @@ impl<'a> TerminalView<'a> {
                         && r.contains(&state.current_mouse_position_on_grid)
                 });
 
+            // Most cells in an idle terminal are blank. Skip color parsing
+            // and shape creation unless the cell has something to paint.
+            if matches!(indexed.c, ' ' | '\t')
+                && indexed.bg == Color::Named(NamedColor::Background)
+                && !is_selected && !is_inverse && !is_hovered_hyperling
+                && content.cursor_point != indexed.point
+            {
+                continue;
+            }
+
             let x = layout_min.x + (cell_width * indexed.point.column.0 as f32);
             let line_num =
-                indexed.point.line.0 + content.grid.display_offset() as i32;
+                indexed.point.line.0 + content.display_offset as i32;
             let y = layout_min.y + (cell_height * line_num as f32);
 
             let mut fg = self.theme.get_color(indexed.fg);
@@ -316,7 +326,7 @@ impl<'a> TerminalView<'a> {
             }
 
             // Handle cursor rendering
-            if content.grid.cursor.point == indexed.point {
+            if content.cursor_point == indexed.point {
                 let cursor_color = self.theme.get_color(content.cursor.fg);
                 shapes.push(Shape::Rect(RectShape::filled(
                     Rect::from_min_size(
@@ -330,7 +340,7 @@ impl<'a> TerminalView<'a> {
 
             // Draw text content
             if indexed.c != ' ' && indexed.c != '\t' {
-                if content.grid.cursor.point == indexed.point
+                if content.cursor_point == indexed.point
                     && is_app_cursor_mode
                 {
                     std::mem::swap(&mut fg, &mut bg);
@@ -619,7 +629,7 @@ fn process_mouse_move(
         cursor_x,
         cursor_y,
         &terminal_content.terminal_size,
-        terminal_content.grid.display_offset(),
+        terminal_content.display_offset,
     );
 
     let mut actions = vec![];

@@ -11,17 +11,19 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use crate::languages::Language;
 use crate::theme::Theme;
 
-/// Keep only the current editor layout. Cursor blinks and mouse movement
-/// reuse it; changing a document, theme, font, or display scale invalidates it.
+/// Keep the current editor's highlighted [`LayoutJob`]. Every frame still
+/// asks egui for the galley: epaint caches each line ("paragraph") of a job
+/// separately, and only paragraphs requested in a frame survive. Handing it
+/// the same job each frame keeps them alive, so an edit re-lays out just the
+/// changed lines instead of the whole document.
 #[derive(Default)]
-pub struct HighlightCache(Option<CachedLayout>);
+pub struct HighlightCache(Option<CachedJob>);
 
-struct CachedLayout {
+struct CachedJob {
     language: Language,
     theme: Theme,
     font_size: f32,
-    scale: f32,
-    galley: Arc<egui::Galley>,
+    job: LayoutJob,
 }
 
 impl HighlightCache {
@@ -33,27 +35,22 @@ impl HighlightCache {
         theme: &Theme,
         font_size: f32,
     ) -> Arc<egui::Galley> {
-        let scale = ui.ctx().pixels_per_point();
-        if let Some(cached) = &self.0 {
-            if cached.language == language
+        let fresh = self.0.as_ref().is_some_and(|cached| {
+            cached.language == language
                 && cached.theme == *theme
                 && cached.font_size == font_size
-                && cached.scale == scale
-                && cached.galley.job.text == text
-            {
-                return cached.galley.clone();
-            }
-        }
-        let galley =
-            ui.fonts(|fonts| fonts.layout_job(layout_job(text, language, theme, font_size)));
-        self.0 = Some(CachedLayout {
-            language,
-            theme: theme.clone(),
-            font_size,
-            scale,
-            galley: galley.clone(),
+                && cached.job.text == text
         });
-        galley
+        if !fresh {
+            self.0 = Some(CachedJob {
+                language,
+                theme: theme.clone(),
+                font_size,
+                job: layout_job(text, language, theme, font_size),
+            });
+        }
+        let job = self.0.as_ref().map(|c| c.job.clone()).unwrap_or_default();
+        ui.fonts(|fonts| fonts.layout_job(job))
     }
 }
 
@@ -99,10 +96,31 @@ pub fn tokenize_line(
     // Line comment starter at this position?
     let is_line_comment = |s: &str| lang.line_comments().iter().any(|p| s.starts_with(p));
 
+    if i == 0 {
+        if lang == Language::Markdown {
+            let t = line.trim_start();
+            if t.starts_with('#') {
+                out.push((Tok::Keyword, 0..line.len()));
+                return out;
+            }
+        }
+        if let Some((start, end)) = line_key(line, lang) {
+            if start > 0 {
+                out.push((Tok::Whitespace, 0..start));
+            }
+            out.push((Tok::Keyword, start..end));
+            i = end;
+        }
+    }
+
     while i < bytes.len() {
         let rest = &line[i..];
 
-        if is_line_comment(rest) {
+        // Block openers first: Lua's `--[[` also starts with its `--`.
+        let block_opens = lang
+            .block_comment()
+            .is_some_and(|(open, _)| rest.starts_with(open));
+        if !block_opens && is_line_comment(rest) {
             out.push((Tok::Comment, i..line.len()));
             break;
         }
@@ -124,8 +142,28 @@ pub fn tokenize_line(
         let c = rest.chars().next().unwrap();
         let clen = c.len_utf8();
 
+        // Rust lifetimes and loop labels (`'a`, `'outer:`) are not chars.
+        if c == '\'' && lang == Language::Rust {
+            if let Some(end) = rust_lifetime(rest) {
+                out.push((Tok::Keyword, i..i + end));
+                i += end;
+                continue;
+            }
+        }
+
         // Strings.
-        if matches!(c, '"' | '\'' | '`') && lang != Language::Plain {
+        let prev_word = line[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|p| p.is_alphanumeric());
+        let is_quote = match lang {
+            Language::Plain => false,
+            Language::Markdown => c == '`',
+            // An apostrophe inside prose (`don't`) is not a string.
+            _ if c == '\'' && prev_word && prose_apostrophes(lang) => false,
+            _ => matches!(c, '"' | '\'' | '`'),
+        };
+        if is_quote {
             let mut j = i + clen;
             let mut closed = false;
             let mut chars = line[i..].char_indices().skip(1);
@@ -166,17 +204,35 @@ pub fn tokenize_line(
 
         // Identifiers / keywords / types / macros / annotations.
         if c.is_alphabetic() || c == '_' || c == '#' || c == '@' || c == '$' {
+            let dashes =
+                lang.is_markup() || matches!(lang, Language::Css | Language::Scss | Language::Less);
             let mut j = i;
             while j < bytes.len() {
                 let ch2 = line[j..].chars().next().unwrap();
-                if ch2.is_alphanumeric() || matches!(ch2, '_' | '#' | '@' | '$') {
+                if ch2.is_alphanumeric()
+                    || matches!(ch2, '_' | '#' | '@' | '$')
+                    || (dashes && j > i && matches!(ch2, '-' | ':' | '.'))
+                {
                     j += ch2.len_utf8();
                 } else {
                     break;
                 }
             }
+            // Markup names never end in punctuation (`a:` in `<a:b>` is fine,
+            // `href.` at a sentence end is not part of the word).
+            while dashes && j > i + 1 && matches!(bytes[j - 1], b'-' | b':' | b'.') {
+                j -= 1;
+            }
             let word = &line[i..j];
-            let kind = classify_word(word, lang);
+            let mut kind = classify_word(word, lang);
+            if lang.is_markup() {
+                let before = line[..i].trim_end_matches('/');
+                if before.ends_with('<') {
+                    kind = Tok::Keyword;
+                } else if line[j..].starts_with('=') {
+                    kind = Tok::Type;
+                }
+            }
             // Rust macro call: `name!`
             if kind == Tok::Ident && lang == Language::Rust && line[j..].starts_with('!') {
                 out.push((Tok::Macro, i..j + 1));
@@ -207,6 +263,99 @@ pub fn tokenize_line(
         i += clen;
     }
     out
+}
+
+/// Formats where single quotes mostly appear as apostrophes in prose.
+fn prose_apostrophes(lang: Language) -> bool {
+    lang.is_markup()
+        || matches!(
+            lang,
+            Language::Properties
+                | Language::Yaml
+                | Language::Dockerfile
+                | Language::Makefile
+                | Language::Shell
+                | Language::CMake
+                | Language::Toml
+        )
+}
+
+/// Byte length of a Rust lifetime or label at the start of `rest`, if the
+/// quote does not open a char literal (`'a'`, `'\n'`).
+fn rust_lifetime(rest: &str) -> Option<usize> {
+    let mut chars = rest.char_indices().skip(1);
+    let (_, first) = chars.next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut end = 1 + first.len_utf8();
+    for (offset, ch) in chars {
+        if ch.is_alphanumeric() || ch == '_' {
+            end = offset + ch.len_utf8();
+        } else if ch == '\'' {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some(end)
+}
+
+/// The key at the start of a key/value line: `key:` (YAML, Makefile
+/// targets, CSS properties) or `KEY=` (.env, .properties, TOML, Makefile
+/// variables). Returns its byte range.
+fn line_key(line: &str, lang: Language) -> Option<(usize, usize)> {
+    let css = matches!(lang, Language::Css | Language::Scss | Language::Less);
+    if !lang.has_line_keys() && !css {
+        return None;
+    }
+    let mut start = line.len() - line.trim_start().len();
+    if lang == Language::Yaml {
+        while line[start..].starts_with("- ") {
+            start += 2;
+            start += line[start..].len() - line[start..].trim_start().len();
+        }
+    }
+    if lang == Language::Properties && line[start..].starts_with("export ") {
+        start += "export ".len();
+    }
+    let bytes = line.as_bytes();
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        let ok = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'-' | b'.' | b'/' | b'$' | b'(' | b')' | b'%' | b'*'
+            )
+            || (b >= 0x80);
+        if !ok {
+            break;
+        }
+        end += 1;
+    }
+    while end > start && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start {
+        return None;
+    }
+    let after = line[end..].trim_start();
+    let colon = after.starts_with(':')
+        && (after.len() == 1
+            || after[1..].starts_with([' ', '\t', '=', ':'])
+            || lang == Language::Makefile);
+    let equals = after.starts_with('=')
+        || after.starts_with(":=")
+        || after.starts_with("?=")
+        || after.starts_with("+=");
+    let hit = match lang {
+        Language::Yaml => colon,
+        Language::Properties | Language::Toml => equals || (lang == Language::Properties && colon),
+        Language::Makefile => colon || equals,
+        _ => colon && !line.contains('{') && !line.trim_start().starts_with('&'),
+    };
+    hit.then_some((start, end))
 }
 
 fn classify_word(word: &str, lang: Language) -> Tok {
@@ -245,12 +394,82 @@ pub fn symbols(text: &str, lang: Language) -> Vec<(String, usize)> {
                     first_word(rest)
                 ))
             }
-            Language::JavaScript | Language::TypeScript
-                if t.starts_with("function ") || t.starts_with("class ") =>
-            {
-                Some(t.to_string())
+            Language::Go => go_symbol(t),
+            Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro => decl_symbol(
+                t,
+                &[
+                    "function",
+                    "class",
+                    "interface",
+                    "enum",
+                    "type",
+                    "namespace",
+                ],
+            )
+            .or_else(|| js_const_function(t)),
+            Language::Php | Language::Blade => {
+                decl_symbol(t, &["function", "class", "interface", "trait", "enum"])
             }
-            Language::Go if t.starts_with("func ") => Some(first_word(&t[5..]).to_string()),
+            Language::Kotlin => decl_symbol(
+                t,
+                &[
+                    "fun",
+                    "class",
+                    "interface",
+                    "object",
+                    "enum class",
+                    "typealias",
+                ],
+            ),
+            Language::Java | Language::CSharp | Language::Dart | Language::Groovy => decl_symbol(
+                t,
+                &[
+                    "class",
+                    "interface",
+                    "enum",
+                    "record",
+                    "mixin",
+                    "extension",
+                    "struct",
+                    "def",
+                ],
+            )
+            .or_else(|| c_like_method(t)),
+            Language::Swift => decl_symbol(
+                t,
+                &["func", "class", "struct", "enum", "protocol", "extension"],
+            ),
+            Language::Ruby => decl_symbol(t, &["def", "class", "module"]),
+            Language::Lua => decl_symbol(t, &["function"]),
+            Language::Proto => decl_symbol(t, &["message", "service", "enum", "rpc"]),
+            Language::GraphQl => decl_symbol(
+                t,
+                &[
+                    "type",
+                    "interface",
+                    "enum",
+                    "input",
+                    "union",
+                    "scalar",
+                    "query",
+                    "mutation",
+                ],
+            ),
+            Language::Hcl => decl_symbol(t, &["resource", "data", "module", "variable", "output"])
+                .map(|label| label.replace('"', "")),
+            Language::Makefile => line_key(raw, lang)
+                .filter(|_| !raw.starts_with([' ', '\t']) && t.contains(':') && !t.contains('='))
+                .map(|(start, end)| format!("target {}", &raw[start..end])),
+            Language::Dockerfile => t
+                .strip_prefix("FROM ")
+                .map(|rest| format!("stage {}", rest.trim())),
+            Language::Markdown if t.starts_with('#') => {
+                Some(t.trim_start_matches('#').trim().to_string())
+            }
             _ => None,
         };
         if let Some(label) = label {
@@ -258,6 +477,161 @@ pub fn symbols(text: &str, lang: Language) -> Vec<(String, usize)> {
         }
     }
     out
+}
+
+/// Declaration modifiers skipped before the declaration keyword.
+const MODIFIERS: &[&str] = &[
+    "export",
+    "default",
+    "public",
+    "private",
+    "protected",
+    "internal",
+    "static",
+    "final",
+    "abstract",
+    "async",
+    "override",
+    "open",
+    "data",
+    "sealed",
+    "suspend",
+    "inline",
+    "local",
+    "declare",
+    "readonly",
+    "virtual",
+    "partial",
+    "const",
+    "external",
+    "factory",
+    "operator",
+    "inner",
+    "value",
+    "annotation",
+    "lateinit",
+    "tailrec",
+    "infix",
+    "synchronized",
+    "native",
+    "@objc",
+    "mutating",
+    "fileprivate",
+    "unsafe",
+    "extern",
+    "pub",
+];
+
+fn strip_modifiers(mut t: &str) -> &str {
+    loop {
+        let before = t;
+        for m in MODIFIERS {
+            if let Some(rest) = t.strip_prefix(m) {
+                if rest.starts_with(' ') {
+                    t = rest.trim_start();
+                }
+            }
+        }
+        if before == t {
+            return t;
+        }
+    }
+}
+
+/// `kind name` for lines like `export default class Foo` or `fun bar(`.
+fn decl_symbol(t: &str, kinds: &[&str]) -> Option<String> {
+    let t = strip_modifiers(t);
+    for kind in kinds {
+        if let Some(rest) = t.strip_prefix(kind).and_then(|r| r.strip_prefix(' ')) {
+            let rest = rest.trim_start();
+            // Kotlin extension functions and generics: `fun <T> List<T>.name(`.
+            let rest = if rest.starts_with('<') {
+                rest.split_once("> ").map(|(_, r)| r).unwrap_or(rest)
+            } else {
+                rest
+            };
+            let rest = rest
+                .rsplit_once('.')
+                .filter(|(_, r)| r.contains('('))
+                .map_or(rest, |(_, r)| r);
+            let rest = rest.trim_start_matches(['&', '"', '\'']);
+            let name = first_word(rest.trim_start_matches('$'));
+            if !name.is_empty() {
+                return Some(format!(
+                    "{} {name}",
+                    kind.rsplit(' ').next().unwrap_or(kind)
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// `const name = (…) =>` and `const name = function`.
+fn js_const_function(t: &str) -> Option<String> {
+    let t = t.strip_prefix("export ").unwrap_or(t).trim_start();
+    let rest = ["const ", "let ", "var "]
+        .iter()
+        .find_map(|kw| t.strip_prefix(kw))?;
+    let (name, value) = rest.split_once('=')?;
+    let value = value.trim_start();
+    let is_fn = value.starts_with("function")
+        || value.starts_with("async")
+        || value.contains("=>") && (value.starts_with('(') || value.starts_with(first_word(value)));
+    let name = first_word(name.trim());
+    (is_fn && !name.is_empty()).then(|| format!("function {name}"))
+}
+
+/// Methods in C-like languages: `public List<Foo> name(Args) {`.
+fn c_like_method(t: &str) -> Option<String> {
+    let t = strip_modifiers(t);
+    if !(t.ends_with('{') || t.ends_with(") {") || t.ends_with("=>")) {
+        return None;
+    }
+    let head = t.split('(').next()?;
+    let first = first_word(head);
+    if matches!(
+        first,
+        "if" | "for"
+            | "while"
+            | "switch"
+            | "catch"
+            | "return"
+            | "else"
+            | "new"
+            | "try"
+            | "do"
+            | "synchronized"
+            | "using"
+            | "foreach"
+            | "when"
+            | "lock"
+            | "throw"
+    ) || !t.contains('(')
+        || head.contains('=')
+        || head.split_whitespace().count() < 2
+    {
+        return None;
+    }
+    let name = head.split_whitespace().last()?;
+    let name = first_word(name);
+    (!name.is_empty()).then(|| format!("method {name}"))
+}
+
+/// Go functions, methods (`func (r *T) Name(`) and types.
+fn go_symbol(t: &str) -> Option<String> {
+    if let Some(rest) = t.strip_prefix("func ") {
+        let rest = if rest.starts_with('(') {
+            rest.split_once(')').map(|(_, r)| r.trim_start())?
+        } else {
+            rest
+        };
+        let name = first_word(rest);
+        return (!name.is_empty()).then(|| format!("func {name}"));
+    }
+    let rest = t.strip_prefix("type ")?;
+    let name = first_word(rest);
+    (!name.is_empty()).then(|| format!("type {name}"))
 }
 
 fn rust_symbol(t: &str) -> Option<String> {
@@ -306,6 +680,20 @@ fn truncate_label(s: &str) -> String {
     }
 }
 
+/// Append text, extending the previous section when the format matches.
+/// Plain identifiers, punctuation and whitespace share one format, so this
+/// cuts the section count (and per-frame hashing) several times over.
+fn append_merged(job: &mut LayoutJob, text: &str, format: TextFormat) {
+    if let Some(last) = job.sections.last_mut() {
+        if last.format == format && last.byte_range.end == job.text.len() {
+            job.text.push_str(text);
+            last.byte_range.end = job.text.len();
+            return;
+        }
+    }
+    job.append(text, 0.0, format);
+}
+
 /// Build a colored [`LayoutJob`] for the whole document.
 pub fn layout_job(text: &str, lang: Language, theme: &Theme, font_size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
@@ -336,10 +724,10 @@ pub fn layout_job(text: &str, lang: Language, theme: &Theme, font_size: f32) -> 
         // Keep the original line (possibly empty) so row alignment is exact.
         let show = if line.is_empty() { " " } else { line };
         for (tok, range) in tokenize_line(line, lang, &mut in_block) {
-            job.append(&show[range], 0.0, fmt(tok));
+            append_merged(&mut job, &show[range], fmt(tok));
         }
         if lines.peek().is_some() {
-            job.append("\n", 0.0, base.clone());
+            append_merged(&mut job, "\n", base.clone());
         }
     }
     // Match egui's code-editor tab behavior expectations.
@@ -419,5 +807,96 @@ mod tests {
         let tail = "\"unfinished\\";
         let tokens = tokenize_line(tail, Language::Json, &mut None);
         assert_eq!(tokens, vec![(Tok::Str, 0..tail.len())]);
+    }
+
+    #[test]
+    fn rust_lifetimes_are_not_strings() {
+        let k = kinds("fn f<'a>(x: &'a str) -> char { 'x' }", Language::Rust);
+        assert!(k.contains(&(Tok::Keyword, "'a".into())));
+        assert!(k.contains(&(Tok::Str, "'x'".into())));
+        assert!(
+            k.contains(&(Tok::Keyword, "str".into())) || k.contains(&(Tok::Ident, "str".into()))
+        );
+    }
+
+    #[test]
+    fn keys_tags_and_comments_for_config_and_markup() {
+        assert_eq!(
+            kinds("  image: nginx:1.25", Language::Yaml)[1],
+            (Tok::Keyword, "image".into())
+        );
+        assert_eq!(
+            kinds("- name: web", Language::Yaml)[1],
+            (Tok::Keyword, "name".into())
+        );
+        assert_eq!(
+            kinds("DB_HOST=localhost", Language::Properties)[0],
+            (Tok::Keyword, "DB_HOST".into())
+        );
+        assert_eq!(
+            kinds("build: deps", Language::Makefile)[0],
+            (Tok::Keyword, "build".into())
+        );
+        assert_eq!(
+            kinds("  color: red;", Language::Scss)[1],
+            (Tok::Keyword, "color".into())
+        );
+        let html = kinds("<my-card v-if=\"ok\" />", Language::Vue);
+        assert!(html.contains(&(Tok::Keyword, "my-card".into())));
+        assert!(html.contains(&(Tok::Type, "v-if".into())));
+        let lua = kinds("--[[ block ]] local x = 1 -- tail", Language::Lua);
+        assert_eq!(lua[0], (Tok::Comment, "--[[ block ]]".into()));
+        assert_eq!(lua.last().unwrap(), &(Tok::Comment, "-- tail".into()));
+        let prose = kinds("# don't break", Language::Properties);
+        assert_eq!(prose, vec![(Tok::Comment, "# don't break".into())]);
+        let env = kinds("MSG=don't stop", Language::Properties);
+        assert!(!env.iter().any(|(t, _)| *t == Tok::Str));
+        assert_eq!(
+            kinds("FROM node:20 AS build", Language::Dockerfile)[0],
+            (Tok::Keyword, "FROM".into())
+        );
+    }
+
+    #[test]
+    fn outline_symbols_for_common_languages() {
+        let labels = |text: &str, lang| -> Vec<String> {
+            symbols(text, lang)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect()
+        };
+        assert_eq!(
+            labels(
+                "func (s *Server) Start() error {\ntype Config struct {",
+                Language::Go
+            ),
+            ["func Start", "type Config"]
+        );
+        assert_eq!(
+            labels(
+                "data class User(val id: Int)\nsuspend fun load() {",
+                Language::Kotlin
+            ),
+            ["class User", "fun load"]
+        );
+        assert_eq!(
+            labels(
+                "public class App {\n    public static void main(String[] args) {",
+                Language::Java
+            ),
+            ["class App", "method main"]
+        );
+        assert_eq!(labels("final class UserController extends Controller\n    public function index(Request $r)", Language::Php), ["class UserController", "function index"]);
+        assert_eq!(
+            labels(
+                "export const load = async () => {\nexport default function Page() {",
+                Language::TypeScript
+            ),
+            ["function load", "function Page"]
+        );
+        assert_eq!(
+            labels("local function setup(opts)", Language::Lua),
+            ["function setup"]
+        );
     }
 }

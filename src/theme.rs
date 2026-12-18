@@ -304,6 +304,15 @@ pub fn install_fonts(ctx: &egui::Context) {
         vec!["codicon".to_owned()],
     );
 
+    fonts.font_data.insert(
+        "seti".to_owned(),
+        egui::FontData::from_static(include_bytes!("assets/seti.ttf")).into(),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("seti".into()),
+        vec!["seti".to_owned()],
+    );
+
     #[cfg(target_os = "linux")]
     const UI_FONTS: &[&str] = &[
         "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
@@ -372,6 +381,17 @@ pub fn install_fonts(ctx: &egui::Context) {
             .iter()
             .cloned(),
     );
+    // Some distributions alias Ubuntu Regular and Bold to the same
+    // variable font. egui renders both at its default weight.
+    let mut scm_bold = bold.clone();
+    if let (Some(first), Some(regular)) = (scm_bold.first(), ui_fonts.first()) {
+        if scm_bold.len() > 1 && fonts.font_data[first].font == fonts.font_data[regular].font {
+            scm_bold.remove(0);
+        }
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("scm-bold".into()), scm_bold);
     fonts
         .families
         .insert(egui::FontFamily::Name("bold".into()), bold);

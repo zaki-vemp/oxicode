@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::buffer::TextBuffer;
 
@@ -32,7 +33,7 @@ pub struct FileEntry {
 /// An open folder with its lazily-read directory listings and open buffers.
 pub struct Workspace {
     pub root: PathBuf,
-    dir_cache: HashMap<PathBuf, Vec<FileEntry>>,
+    dir_cache: HashMap<PathBuf, Arc<[FileEntry]>>,
     buffers: HashMap<PathBuf, TextBuffer>,
 }
 
@@ -58,11 +59,11 @@ impl Workspace {
 
     /// Cached listing of one directory (sorted: folders first, then
     /// case-insensitive name), minus `files.exclude` names.
-    pub fn children(&mut self, dir: &Path) -> Vec<FileEntry> {
+    pub fn children(&mut self, dir: &Path) -> Arc<[FileEntry]> {
         let dir = self.key(dir);
         self.dir_cache
             .entry(dir.clone())
-            .or_insert_with(|| read_dir(&dir))
+            .or_insert_with(|| read_dir(&dir).into())
             .clone()
     }
 
@@ -124,6 +125,30 @@ impl Workspace {
         if let Some(buf) = self.buffers.get_mut(&key) {
             buf.mark_saved();
         }
+        Ok(())
+    }
+
+    /// The native save dialog confirms overwrites. Only move the in-memory
+    /// buffer after a successful write, leaving the original file untouched.
+    pub fn save_as(&mut self, source: &Path, dest: &Path) -> io::Result<()> {
+        let (src, dst) = (self.key(source), self.key(dest));
+        if src == dst {
+            return self.save(&src);
+        }
+        if self.buffers.get(&dst).is_some_and(TextBuffer::is_dirty) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Destination has unsaved changes",
+            ));
+        }
+        let buf = self.buffers.get(&src).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "No editable buffer for this file")
+        })?;
+        fs::write(&dst, buf.text())?;
+        let mut buffer = self.buffers.remove(&src).expect("buffer was just saved");
+        buffer.mark_saved();
+        self.buffers.insert(dst, buffer);
+        self.refresh();
         Ok(())
     }
 
@@ -516,6 +541,28 @@ mod tests {
         );
         assert!(!ws.get(&PathBuf::from("a.rs")).unwrap().is_dirty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_as_preserves_original_and_guards_dirty_destinations() {
+        let root = tmp_root("save-as");
+        let source = root.join("original.txt");
+        let dest = root.join("new file.txt");
+        fs::write(&source, "original").unwrap();
+        fs::write(&dest, "existing").unwrap();
+        let mut ws = Workspace::open_folder(&root).unwrap();
+        ws.buffer(&source).unwrap().set_text("edited");
+        ws.buffer(&dest).unwrap().set_text("unsaved");
+        assert!(ws.save_as(&source, &dest).is_err());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "existing");
+        assert!(ws.get(&source).unwrap().is_dirty());
+        ws.close_buffer(&dest);
+        ws.save_as(&source, &dest).unwrap();
+        assert!(ws.get(&source).is_none());
+        assert!(!ws.get(&dest).unwrap().is_dirty());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "edited");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

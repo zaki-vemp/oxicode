@@ -2,6 +2,8 @@
 //! Search, Source Control (Git), Run & Debug, Extensions Marketplace,
 //! and Settings — matching VS Code Dark Modern.
 
+mod scm;
+
 use std::path::Path;
 
 use eframe::egui;
@@ -118,8 +120,13 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
         return;
     }
 
-    egui::SidePanel::left("side_bar")
-        .default_width(256.0)
+    let (panel_id, width) = if app.activity == Activity::Git {
+        ("scm_sidebar", 300.0)
+    } else {
+        ("side_bar", 256.0)
+    };
+    egui::SidePanel::left(panel_id)
+        .default_width(width)
         .min_width(210.0)
         .max_width(420.0)
         .frame(
@@ -131,7 +138,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
         .show(ctx, |ui| match app.activity {
             Activity::Explorer => show_explorer(app, ui),
             Activity::Search => show_search(app, ui),
-            Activity::Git => show_git(app, ui),
+            Activity::Git => scm::show(app, ui),
             Activity::Debug => show_debug(app, ui),
             Activity::Extensions => show_extensions(app, ui),
             Activity::Settings => show_settings(app, ui),
@@ -163,13 +170,18 @@ fn rail_icon(
     };
     icons::codicon(ui.painter(), rect.center(), glyph, 24.0, color);
     if !badge.is_empty() {
-        let bc = egui::pos2(rect.right() - 9.0, rect.bottom() - 9.0);
-        ui.painter().circle_filled(bc, 8.0, theme.accent);
+        let width = (badge.len() as f32 * 6.0 + 6.0).max(16.0);
+        let bc = egui::pos2(rect.right() - 7.0 - width / 2.0, rect.bottom() - 14.0);
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(bc, egui::vec2(width, 16.0)),
+            8.0,
+            theme.accent,
+        );
         ui.painter().text(
             bc,
             egui::Align2::CENTER_CENTER,
             badge,
-            egui::FontId::proportional(9.0),
+            egui::FontId::proportional(10.0),
             egui::Color32::WHITE,
         );
     }
@@ -256,8 +268,7 @@ fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
                     .corner_radius(2.0),
                 );
                 if btn.clicked() {
-                    app.open_folder_input = app.cwd().to_string_lossy().into_owned();
-                    app.show_open_folder = true;
+                    app.pick(crate::app::Picker::Folder);
                 }
             });
         return;
@@ -265,6 +276,10 @@ fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
 
     let section_id = ui.make_persistent_id("explorer-section-open");
     let mut section_open = ui.data_mut(|d| *d.get_persisted_mut_or(section_id, true));
+    if app.explorer_edit.is_some() && !section_open {
+        section_open = true;
+        ui.data_mut(|d| d.insert_persisted(section_id, true));
+    }
     let folder_name = app.workspace_name().to_uppercase();
 
     // 22px section header: chevron + FOLDER NAME, hover reveals 4 actions.
@@ -360,7 +375,7 @@ fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
     show_outline(app, ui);
 }
 
-fn start_edit(app: &mut OxideApp, kind: ExplorerEditKind) {
+pub(crate) fn start_edit(app: &mut OxideApp, kind: ExplorerEditKind) {
     let dir = app.explorer_target_dir();
     expand_to(app, &dir);
     app.explorer_edit = Some(ExplorerEdit {
@@ -398,7 +413,7 @@ fn render_dir(app: &mut OxideApp, ui: &mut egui::Ui, dir: &Path, depth: usize) {
         .as_mut()
         .map(|ws| ws.children(dir))
         .unwrap_or_default();
-    for entry in &entries {
+    for entry in entries.iter() {
         if matches!(
             app.explorer_edit.as_ref().map(|e| (e.kind, &e.target)),
             Some((ExplorerEditKind::Rename, t)) if t == &entry.path
@@ -453,6 +468,12 @@ fn folder_row(app: &mut OxideApp, ui: &mut egui::Ui, entry: &FileEntry, depth: u
     let indent = 8.0 + depth as f32 * 8.0;
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+    if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
+        if is_open {
+            render_dir(app, ui, &entry.path, depth + 1);
+        }
+        return;
+    }
     let painter = ui.painter_at(rect);
     if resp.hovered() {
         painter.rect_filled(rect, 0.0, theme.list_hover);
@@ -506,6 +527,9 @@ fn file_row(app: &mut OxideApp, ui: &mut egui::Ui, entry: &FileEntry, depth: usi
     let indent = 8.0 + depth as f32 * 8.0;
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+    if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
+        return;
+    }
     let painter = ui.painter_at(rect);
     if selected {
         painter.rect_filled(rect, 0.0, theme.list_active);
@@ -554,8 +578,8 @@ fn explorer_context_menu(
     entry: Option<&FileEntry>,
     theme: &Theme,
 ) {
-    let entry = entry.cloned();
     resp.context_menu(|ui| {
+        let entry = entry.cloned();
         menu_style_accent(ui, theme);
         let base_dir = match &entry {
             Some(e) if e.is_dir => e.path.clone(),
@@ -669,7 +693,7 @@ fn show_outline(app: &mut OxideApp, ui: &mut egui::Ui) {
                 .size(12.0),
         );
     }
-    for (label, line) in syms {
+    for (label, line) in syms.iter() {
         let glyph = if label.starts_with("fn ") {
             ci::SYMBOL_METHOD
         } else if label.starts_with("struct ") || label.starts_with("enum ") {
@@ -693,13 +717,13 @@ fn show_outline(app: &mut OxideApp, ui: &mut egui::Ui) {
         p.text(
             egui::pos2(rect.left() + 36.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            &label,
+            label,
             egui::FontId::proportional(13.0),
             theme.text,
         );
         if resp.clicked() {
             if let Some(active) = app.active.clone() {
-                app.goto_location(&active, line);
+                app.goto_location(&active, *line);
             }
         }
     }
@@ -907,274 +931,6 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
                     }
                 });
         });
-}
-
-fn show_git(app: &mut OxideApp, ui: &mut egui::Ui) {
-    let theme = app.theme.clone();
-    // Title row like the other views.
-    let (tr, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 35.0), egui::Sense::hover());
-    let tp = ui.painter_at(tr);
-    tp.text(
-        egui::pos2(tr.left() + 20.0, tr.center().y),
-        egui::Align2::LEFT_CENTER,
-        "SOURCE CONTROL",
-        egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())),
-        theme.text,
-    );
-    icons::codicon(
-        &tp,
-        egui::pos2(tr.right() - 16.0, tr.center().y),
-        ci::REFRESH,
-        14.0,
-        theme.dim,
-    );
-    // Clicking the refresh icon re-fetches status.
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(tr.right() - 16.0, tr.center().y),
-        egui::vec2(24.0, tr.height()),
-    );
-    if ui
-        .interact(icon_rect, ui.id().with("scm-refresh"), egui::Sense::click())
-        .clicked()
-    {
-        if let Some(ws) = &app.workspace {
-            app.git.request_status(ws.root.clone());
-        }
-    }
-
-    if app.git.snapshot.is_none() && app.workspace.is_some() {
-        if let Some(ws) = &app.workspace {
-            app.git.request_status(ws.root.clone());
-        }
-    }
-    let Some(snap) = app.git.snapshot.clone() else {
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new("No Git repository detected.")
-                .color(theme.dim)
-                .size(12.0),
-        );
-        return;
-    };
-    let root = snap.root.clone();
-    let staged: Vec<crate::git::GitEntry> = snap.staged().cloned().collect();
-    let changed: Vec<crate::git::GitEntry> = snap.changed().cloned().collect();
-    let has_head = snap.has_head;
-
-    // Multiline commit message + full-width button; Ctrl+Enter commits.
-    let can_commit = !staged.is_empty() && !app.scm_msg.trim().is_empty() && !app.git.is_busy();
-    let resp = ui.add(
-        egui::TextEdit::multiline(&mut app.scm_msg)
-            .hint_text("Message (Ctrl+Enter to commit on 'main')")
-            .desired_width(f32::INFINITY)
-            .desired_rows(2),
-    );
-    if resp.has_focus()
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
-        && can_commit
-    {
-        app.git.commit(&root, app.scm_msg.clone());
-    }
-    ui.add_enabled_ui(can_commit, |ui| {
-        if ui
-            .add_sized(
-                [ui.available_width(), 26.0],
-                egui::Button::new(egui::RichText::new("Commit").color(egui::Color32::WHITE))
-                    .fill(theme.accent),
-            )
-            .clicked()
-        {
-            app.git.commit(&root, app.scm_msg.clone());
-        }
-    });
-    ui.add_space(6.0);
-
-    // Screenshot hook: open a staged/worktree diff once per launch.
-    if let Ok(which) = std::env::var("OXIDE_DIFF") {
-        if app.git_diff.is_none()
-            && !ui.data_mut(|d| *d.get_temp_mut_or(ui.id().with("oxdiff-done"), false))
-        {
-            let pick = if which == "staged" {
-                staged.first()
-            } else {
-                changed.first()
-            };
-            if let Some(e) = pick {
-                app.git.request_diff(&root, e, which == "staged", has_head);
-                ui.data_mut(|d| d.insert_temp(ui.id().with("oxdiff-done"), true));
-            }
-        }
-    }
-    egui::ScrollArea::vertical()
-        .id_salt("scm-scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            scm_group(app, ui, "Staged Changes", &staged, true, &root, has_head);
-            scm_group(app, ui, "Changes", &changed, false, &root, has_head);
-            if staged.is_empty() && changed.is_empty() {
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("No changes detected.")
-                        .color(theme.dim)
-                        .size(12.0),
-                );
-            }
-        });
-}
-
-fn scm_group(
-    app: &mut OxideApp,
-    ui: &mut egui::Ui,
-    label: &str,
-    entries: &[crate::git::GitEntry],
-    staged: bool,
-    root: &std::path::Path,
-    has_head: bool,
-) {
-    let theme = &app.theme.clone();
-    if entries.is_empty() {
-        return;
-    }
-    // Stage/unstage must include the rename ORIGINAL path too.
-    let all: Vec<std::path::PathBuf> = entries
-        .iter()
-        .flat_map(|e| {
-            e.original_path
-                .clone()
-                .map(|o| vec![e.path.clone(), o])
-                .unwrap_or_else(|| vec![e.path.clone()])
-        })
-        .collect();
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!("{} ({})", label.to_uppercase(), entries.len()))
-                .family(egui::FontFamily::Name("bold".into()))
-                .size(11.0)
-                .color(theme.text),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (g, t) = if staged {
-                (ci::DISCARD, "Unstage All")
-            } else {
-                (ci::ADD, "Stage All")
-            };
-            if icons::icon_button(ui, g, t, theme).clicked() {
-                if staged {
-                    app.git.unstage(root, all.clone(), has_head);
-                } else {
-                    app.git.stage(root, all.clone());
-                }
-            }
-        });
-    });
-    for e in entries {
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
-        let p = ui.painter_at(rect);
-        if resp.hovered() {
-            p.rect_filled(rect, 0.0, theme.list_hover);
-        }
-        let letter = if staged {
-            e.index
-        } else if e.is_untracked() {
-            '?'
-        } else {
-            e.worktree
-        };
-        let color = match letter {
-            'A' | '?' => theme.git_untracked_fg, // green
-            'D' => theme.git_deleted_fg,         // red
-            _ => theme.git_modified_fg,          // yellow
-        };
-        let name = e
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let dir = e
-            .path
-            .parent()
-            .map(|d| d.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let ir = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 16.0, rect.center().y),
-            egui::vec2(14.0, 14.0),
-        );
-        icons::draw_file_icon(&p, ir, &name);
-        // status letter on the right, painted first so names never hide it
-        p.text(
-            egui::pos2(rect.right() - 10.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            letter.to_string(),
-            egui::FontId::monospace(11.0),
-            color,
-        );
-        let max_w = rect.right() - 22.0 - (ir.right() + 6.0);
-        let mut name_s = name.clone();
-        let g = p.layout_no_wrap(name_s.clone(), egui::FontId::proportional(13.0), theme.text);
-        if g.size().x > max_w {
-            let keep = (name.chars().count() as f32 * (max_w / g.size().x).max(0.1)) as usize;
-            name_s = format!(
-                "{}…",
-                name.chars()
-                    .take(keep.saturating_sub(1))
-                    .collect::<String>()
-            );
-        }
-        let ng = p.text(
-            egui::pos2(ir.right() + 6.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            &name_s,
-            egui::FontId::proportional(13.0),
-            theme.text,
-        );
-        p.text(
-            egui::pos2(ng.right() + 6.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            dir,
-            egui::FontId::proportional(11.0),
-            theme.dim,
-        );
-        // Row click opens the real diff (HEAD->index or index->disk).
-        if resp.clicked() {
-            app.git.request_diff(root, e, staged, has_head);
-        }
-        resp.context_menu(|ui| {
-            if ui.button("Open File").clicked() {
-                app.open_file(&root.join(&e.path));
-                ui.close();
-            }
-            if staged {
-                if ui.button("Unstage").clicked() {
-                    let mut paths = vec![e.path.clone()];
-                    if let Some(o) = &e.original_path {
-                        paths.push(o.clone());
-                    }
-                    app.git.unstage(root, paths, has_head);
-                    ui.close();
-                }
-            } else if ui.button("Stage").clicked() {
-                let mut paths = vec![e.path.clone()];
-                if let Some(o) = &e.original_path {
-                    paths.push(o.clone());
-                }
-                app.git.stage(root, paths);
-                ui.close();
-            }
-            let can_discard = !staged
-                && !e.is_untracked()
-                && !e.is_conflicted()
-                && !e.path.to_string_lossy().contains("/.git/");
-            ui.add_enabled_ui(can_discard, |ui| {
-                if ui.button("Discard Changes").clicked() {
-                    app.confirm_discard = Some(e.path.clone());
-                    ui.close();
-                }
-            });
-        });
-    }
 }
 
 fn show_debug(app: &mut OxideApp, ui: &mut egui::Ui) {

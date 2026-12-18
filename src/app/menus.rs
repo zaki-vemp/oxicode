@@ -1,0 +1,646 @@
+//! The menu and keyboard dispatcher share the same command bindings.
+use super::*;
+use egui::{Key, KeyboardShortcut, Modifiers as Mods, Popup, Ui, ViewportCommand};
+
+const CMD: Mods = Mods::COMMAND;
+const SHIFT: Mods = CMD.plus(Mods::SHIFT);
+
+#[derive(Clone, Copy)]
+enum Binding {
+    None,
+    Key(KeyboardShortcut),
+    Chord(KeyboardShortcut),
+    // Normal typing shortcuts are already handled by the focused text widget.
+    Editor(KeyboardShortcut),
+}
+
+type Action = fn(&mut OxideApp);
+
+enum Entry {
+    Item(&'static str, Binding, Action),
+    Separator,
+    Recent,
+    Themes,
+}
+use Entry::*;
+
+const fn item(label: &'static str, action: Action) -> Entry {
+    Item(label, Binding::None, action)
+}
+const fn key(label: &'static str, mods: Mods, key: Key, action: Action) -> Entry {
+    Item(
+        label,
+        Binding::Key(KeyboardShortcut::new(mods, key)),
+        action,
+    )
+}
+const fn chord(label: &'static str, mods: Mods, key: Key, action: Action) -> Entry {
+    Item(
+        label,
+        Binding::Chord(KeyboardShortcut::new(mods, key)),
+        action,
+    )
+}
+const fn editor(label: &'static str, key: Key, action: Action) -> Entry {
+    Item(
+        label,
+        Binding::Editor(KeyboardShortcut::new(CMD, key)),
+        action,
+    )
+}
+
+const MENUS: &[(&str, &[Entry])] = &[
+    (
+        "File",
+        &[
+            key("New File…", CMD, Key::N, |a| {
+                a.run_palette_item("New File…")
+            }),
+            key("New Window", SHIFT, Key::N, OxideApp::new_window),
+            item("New Folder…", |a| a.run_palette_item("New Folder…")),
+            item("New Rust Project…", |a| {
+                a.run_palette_item("New Rust Project…")
+            }),
+            Separator,
+            key("Open File…", CMD, Key::O, |a| a.pick(Picker::Files)),
+            chord("Open Folder…", CMD, Key::O, |a| a.pick(Picker::Folder)),
+            Recent,
+            Separator,
+            key("Save", CMD, Key::S, OxideApp::save_active),
+            key("Save As…", SHIFT, Key::S, |a| a.pick(Picker::SaveAs)),
+            chord("Save All", Mods::NONE, Key::S, OxideApp::save_all),
+            Separator,
+            key("Settings", CMD, Key::Comma, |a| {
+                a.show_activity(Activity::Settings)
+            }),
+            Separator,
+            key("Close Editor", CMD, Key::W, OxideApp::close_editor),
+            chord("Close All Editors", Mods::NONE, Key::W, |a| {
+                a.close_diff();
+                a.close_all();
+            }),
+            chord("Close Folder", Mods::NONE, Key::F, OxideApp::close_folder),
+            Separator,
+            key("Exit", CMD, Key::Q, |a| {
+                a.ctx.send_viewport_cmd(ViewportCommand::Close)
+            }),
+        ],
+    ),
+    (
+        "Edit",
+        &[
+            editor("Undo", Key::Z, |a| a.editor_key(Key::Z)),
+            editor("Redo", Key::Y, |a| a.editor_key(Key::Y)),
+            Separator,
+            editor("Cut", Key::X, |a| a.clipboard(ViewportCommand::RequestCut)),
+            editor("Copy", Key::C, |a| {
+                a.clipboard(ViewportCommand::RequestCopy)
+            }),
+            editor("Paste", Key::V, |a| {
+                a.clipboard(ViewportCommand::RequestPaste)
+            }),
+            Separator,
+            key("Find", CMD, Key::F, |a| a.find_in_editor(false)),
+            key("Replace", CMD, Key::H, |a| a.find_in_editor(true)),
+            key("Find Next", Mods::NONE, Key::F3, |a| {
+                a.find.open = true;
+                a.find.next = 1;
+            }),
+            key("Find Previous", Mods::SHIFT, Key::F3, |a| {
+                a.find.open = true;
+                a.find.next = -1;
+            }),
+            key("Find in Files", SHIFT, Key::F, |a| {
+                a.show_activity(Activity::Search)
+            }),
+            Separator,
+            key(
+                "Format Document",
+                Mods::SHIFT.plus(Mods::ALT),
+                Key::F,
+                OxideApp::format_document,
+            ),
+            key("Trigger Suggest", Mods::CTRL, Key::Space, |a| {
+                a.intellisense.completion_requested = true
+            }),
+            item("Insert Snippet…", |a| a.show_snippets = true),
+            Separator,
+            item("Copy Path", |a| a.copy_path(false)),
+            item("Copy Relative Path", |a| a.copy_path(true)),
+        ],
+    ),
+    (
+        "Selection",
+        &[
+            editor("Select All", Key::A, |a| a.select_all_requested = true),
+            key("Select Line", CMD, Key::L, OxideApp::select_line),
+        ],
+    ),
+    (
+        "View",
+        &[
+            key("Command Palette…", SHIFT, Key::P, |a| a.open_palette(">")),
+            Separator,
+            key("Explorer", SHIFT, Key::E, |a| {
+                a.show_activity(Activity::Explorer)
+            }),
+            item("Search", |a| a.show_activity(Activity::Search)),
+            key("Source Control", SHIFT, Key::G, |a| {
+                a.show_activity(Activity::Git)
+            }),
+            key("Run and Debug", SHIFT, Key::D, |a| {
+                a.show_activity(Activity::Debug)
+            }),
+            key("Extensions", SHIFT, Key::X, |a| {
+                a.show_activity(Activity::Extensions)
+            }),
+            Separator,
+            key("Problems", SHIFT, Key::M, |a| {
+                a.show_panel(BottomTab::Problems)
+            }),
+            key("Output", SHIFT, Key::U, |a| a.show_panel(BottomTab::Output)),
+            key("Terminal", CMD, Key::Backtick, OxideApp::toggle_terminal),
+            Separator,
+            key("Toggle Primary Side Bar", CMD, Key::B, |a| {
+                a.sidebar_open = !a.sidebar_open
+            }),
+            key("Toggle Panel", CMD, Key::J, OxideApp::toggle_panel),
+            key("Split Editor Right", CMD, Key::Backslash, |a| {
+                a.split_open = !a.split_open
+            }),
+            item("Toggle Minimap", |a| {
+                a.minimap_enabled = !a.minimap_enabled;
+                a.save_config();
+            }),
+            item("Toggle Diff vs Saved", |a| a.diff_mode = !a.diff_mode),
+            Themes,
+        ],
+    ),
+    (
+        "Go",
+        &[
+            key(
+                "Previous Editor",
+                Mods::CTRL.plus(Mods::SHIFT),
+                Key::Tab,
+                |a| a.cycle_tab(true),
+            ),
+            key("Next Editor", Mods::CTRL, Key::Tab, |a| a.cycle_tab(false)),
+            Separator,
+            key("Go to File…", CMD, Key::P, OxideApp::quick_open),
+            key("Go to Symbol in Editor…", SHIFT, Key::O, |a| {
+                a.open_palette("@")
+            }),
+            key("Go to Line/Column…", CMD, Key::G, |a| a.open_palette(":")),
+            Separator,
+            key("Go to Definition", Mods::NONE, Key::F12, |a| {
+                a.intellisense.definition_requested = true
+            }),
+            item("Restart Language Server", OxideApp::restart_language_server),
+        ],
+    ),
+    (
+        "Run",
+        &[
+            key("Run Without Debugging", Mods::NONE, Key::F5, |a| {
+                a.run_cargo("run")
+            }),
+            Separator,
+            key("Run cargo check", SHIFT, Key::B, |a| a.run_cargo("check")),
+            item("Run cargo build", |a| a.run_cargo("build")),
+            item("Run cargo test", |a| a.run_cargo("test")),
+            item("Run cargo clippy", |a| a.run_cargo("clippy")),
+        ],
+    ),
+    (
+        "Terminal",
+        &[
+            key("New Terminal", SHIFT, Key::Backtick, |a| {
+                a.pty.new_session();
+                a.show_panel(BottomTab::Terminal);
+            }),
+            item("Split Terminal", |a| {
+                a.pty.split_session();
+                a.show_panel(BottomTab::Terminal);
+            }),
+            item("Clear Terminal", |a| {
+                if let Some(id) = a.pty.panes.target() {
+                    a.pty.send(id, b"\x0c");
+                }
+            }),
+            item("Kill Terminal", |a| {
+                if let Some(id) = a.pty.panes.target() {
+                    a.pty.kill(id);
+                }
+            }),
+            Separator,
+            item("Run Build Task", |a| a.run_cargo("build")),
+        ],
+    ),
+    (
+        "Help",
+        &[
+            item("Show All Commands", |a| a.open_palette(">")),
+            Separator,
+            item("About OxideCode", |a| a.show_about = true),
+        ],
+    ),
+];
+
+fn shortcut(key: Key, modifiers: Mods, chord: bool) -> Option<&'static Entry> {
+    MENUS.iter().flat_map(|(_, items)| *items).find(|item| {
+        let binding = match item {
+            Item(_, Binding::Key(k), _) if !chord => k,
+            Item(_, Binding::Chord(k), _) if chord => k,
+            _ => return false,
+        };
+        binding.logical_key == key && modifiers.matches_exact(binding.modifiers)
+    })
+}
+
+impl OxideApp {
+    pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.picker_task.is_some()
+            || self.unsaved_action.is_some()
+            || self.confirm_delete.is_some()
+            || self.confirm_discard.is_some()
+            || self.replace_confirm.is_some()
+        {
+            self.chord_start = None;
+            return;
+        }
+        if self.chord_start.is_some_and(|t| t.elapsed().as_secs() >= 5) {
+            self.chord_start = None;
+        }
+        let mut commands = Vec::new();
+        let mut chord = self.chord_start.is_some();
+        ctx.input_mut(|input| {
+            let mut skip_text = None;
+            input.events.retain(|event| {
+                if let egui::Event::Text(text) = event {
+                    return !skip_text
+                        .take()
+                        .is_some_and(|key: Key| text.eq_ignore_ascii_case(key.name()));
+                }
+                let egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if *key == Key::K && modifiers.matches_exact(CMD) {
+                    chord = true;
+                    return false;
+                }
+                let second = std::mem::take(&mut chord);
+                if let Some(command) = shortcut(*key, *modifiers, second) {
+                    if !repeat {
+                        commands.push(command);
+                    }
+                    if second {
+                        skip_text = Some(*key);
+                    }
+                    return false;
+                }
+                !second || *key != Key::Escape
+            });
+        });
+        if chord && self.chord_start.is_none() {
+            self.chord_start = Some(Instant::now());
+            self.status("Waiting for second key of chord…".into());
+        } else if !chord && self.chord_start.take().is_some() {
+            self.status_msg.clear();
+        }
+        for entry in commands {
+            if let Item(label, _, action) = entry {
+                if self.command_enabled(label) {
+                    action(self);
+                }
+            }
+        }
+    }
+
+    fn has_editable_file(&self) -> bool {
+        self.git_diff.is_none()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|p| self.workspace.as_ref().and_then(|ws| ws.get(p)).is_some())
+    }
+
+    fn source_editor_visible(&self) -> bool {
+        self.has_editable_file()
+            && !self.diff_mode
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|p| !self.preview.wants_preview(p))
+            && !(self.json_view.tree && self.active_language() == Language::Json)
+    }
+
+    fn command_enabled(&self, label: &str) -> bool {
+        match label {
+            "Undo" | "Redo" | "Cut" | "Copy" | "Paste" | "Select All" | "Select Line" | "Find"
+            | "Replace" | "Find Next" | "Find Previous" | "Insert Snippet…" | "Trigger Suggest"
+            | "Go to Definition" => self.source_editor_visible(),
+            "Save"
+            | "Save As…"
+            | "Format Document"
+            | "Go to Symbol in Editor…"
+            | "Go to Line/Column…"
+            | "Toggle Diff vs Saved"
+            | "Split Editor Right" => self.has_editable_file(),
+            "Close Folder"
+            | "New File…"
+            | "New Folder…"
+            | "Go to File…"
+            | "Find in Files"
+            | "Run Without Debugging"
+            | "Run cargo check"
+            | "Run cargo build"
+            | "Run cargo test"
+            | "Run cargo clippy"
+            | "Run Build Task" => self.workspace.is_some(),
+            "Copy Path" | "Copy Relative Path" | "Restart Language Server" => self.active.is_some(),
+            "Close Editor" | "Close All Editors" => {
+                self.git_diff.is_some() || !self.tabs.is_empty()
+            }
+            "Previous Editor" | "Next Editor" => self.tabs.len() > 1,
+            "Clear Terminal" | "Kill Terminal" => self.pty.panes.target().is_some(),
+            "Save All" => self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| !ws.dirty_paths().is_empty()),
+            _ => true,
+        }
+    }
+
+    pub(super) fn menu_buttons(&mut self, ui: &mut Ui) {
+        let id = |name: &str| egui::Id::new(("main-menu", name));
+        let mut open = MENUS
+            .iter()
+            .position(|(name, _)| Popup::is_id_open(ui.ctx(), id(name)));
+        let mut buttons = vec![];
+        ui.visuals_mut().selection.bg_fill = self.theme.list_hover;
+        for (i, (name, _)) in MENUS.iter().enumerate() {
+            let response = ui.add(
+                egui::Button::new(*name)
+                    .selected(open == Some(i))
+                    .min_size(egui::vec2(0.0, 24.0)),
+            );
+            if response.hovered() && !response.clicked() && open.is_some() && open != Some(i) {
+                Popup::open_id(ui.ctx(), id(name));
+                open = Some(i);
+            }
+            buttons.push(response);
+        }
+        for ((name, items), button) in MENUS.iter().zip(buttons) {
+            Popup::menu(&button).id(id(name)).show(|ui| {
+                menu_style_accent(ui, &self.theme);
+                ui.set_min_width(308.0);
+                ui.spacing_mut().interact_size.y = 23.0;
+                ui.spacing_mut().button_padding.x = 18.0;
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for entry in *items {
+                    match entry {
+                        Separator => {
+                            ui.separator();
+                        }
+                        Recent => {
+                            ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
+                        }
+                        Themes => {
+                            ui.menu_button("Color Theme", |ui| {
+                                menu_style_accent(ui, &self.theme);
+                                for (name, kind) in ThemeKind::all() {
+                                    if ui
+                                        .selectable_label(
+                                            self.extension_theme.is_none()
+                                                && self.theme_kind == *kind,
+                                            *name,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.select_theme(*kind);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        Item(label, binding, action) => {
+                            let keys = match binding {
+                                Binding::Key(k) | Binding::Editor(k) => ui.ctx().format_shortcut(k),
+                                Binding::Chord(k) => format!(
+                                    "{} {}",
+                                    ui.ctx()
+                                        .format_shortcut(&KeyboardShortcut::new(CMD, Key::K)),
+                                    ui.ctx().format_shortcut(k)
+                                ),
+                                Binding::None => String::new(),
+                            };
+                            let button = egui::Button::new(*label).shortcut_text(
+                                keys.replace("Comma", ",")
+                                    .replace("Backtick", "`")
+                                    .replace("Backslash", "\\"),
+                            );
+                            if ui
+                                .add_enabled(self.command_enabled(label), button)
+                                .clicked()
+                            {
+                                ui.close();
+                                self.menu_action = Some(*action);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    pub(super) fn new_window(&mut self) {
+        let result = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .arg("--")
+                .arg(self.cwd())
+                .spawn()
+        });
+        match result {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(error) => self.status(format!("Cannot open a new window: {error}")),
+        }
+    }
+
+    fn show_activity(&mut self, activity: Activity) {
+        self.activity = activity;
+        self.sidebar_open = true;
+    }
+
+    pub(crate) fn show_panel(&mut self, panel: BottomTab) {
+        self.bottom_open = true;
+        self.bottom_tab = panel;
+        if panel == BottomTab::Terminal {
+            self.pty.ensure_session();
+            if let Some(id) = self.pty.panes.target() {
+                self.pty.focus_pane(id);
+            }
+        } else {
+            self.pty.unfocus();
+            self.term_pane_rects.clear();
+        }
+        self.ctx.request_repaint();
+    }
+
+    pub(crate) fn hide_panel(&mut self) {
+        self.bottom_open = false;
+        self.term_pane_rects.clear();
+        self.pty.unfocus();
+        if !self.modal_open() && self.source_editor_visible() {
+            self.focus_editor();
+        }
+        self.ctx.request_repaint();
+    }
+
+    pub(crate) fn restart_language_server(&mut self) {
+        match self.active.clone() {
+            Some(active) => {
+                self.lsp.restart_for(&active);
+                self.intellisense.close();
+                self.status("Restarting language server…".into());
+            }
+            None => self.lsp.restart(),
+        }
+    }
+
+    pub(super) fn toggle_panel(&mut self) {
+        if self.bottom_open {
+            self.hide_panel();
+        } else {
+            self.show_panel(self.bottom_tab);
+        }
+    }
+
+    pub(crate) fn toggle_terminal(&mut self) {
+        if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
+            self.hide_panel();
+        } else {
+            self.show_panel(BottomTab::Terminal);
+        }
+    }
+
+    pub(crate) fn quick_open(&mut self) {
+        self.open_palette("");
+        self.refresh_file_list();
+    }
+
+    fn close_diff(&mut self) {
+        self.git_diff = None;
+        self.git.cancel_diff();
+    }
+
+    fn close_editor(&mut self) {
+        if self.git_diff.is_some() {
+            self.close_diff();
+        } else if let Some(path) = self.active.clone() {
+            self.close_tab(&path);
+        }
+    }
+
+    pub(super) fn cycle_tab(&mut self, back: bool) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|p| Some(p) == self.active.as_ref())
+        {
+            let n = self.tabs.len();
+            let next = if back { (i + n - 1) % n } else { (i + 1) % n };
+            self.close_diff();
+            self.active = Some(self.tabs[next].clone());
+            self.editor_for = None;
+        }
+    }
+
+    fn find_in_editor(&mut self, replace: bool) {
+        self.find.open = true;
+        self.find.focus = true;
+        self.find.replace_open = replace;
+    }
+
+    fn copy_path(&self, relative: bool) {
+        if let (Some(ws), Some(path)) = (&self.workspace, &self.active) {
+            self.ctx.copy_text(if relative {
+                ws.rel_path(path)
+            } else {
+                path.display().to_string()
+            });
+        }
+    }
+
+    fn focus_editor(&mut self) {
+        if let Some(path) = &self.active {
+            self.pty.unfocus();
+            self.ctx
+                .memory_mut(|m| m.request_focus(egui::Id::new(("source-editor", path))));
+        }
+    }
+
+    fn editor_key(&mut self, key: Key) {
+        self.focus_editor();
+        self.ctx.input_mut(|input| {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: CMD,
+            })
+        });
+    }
+
+    fn clipboard(&mut self, action: ViewportCommand) {
+        self.focus_editor();
+        self.ctx.send_viewport_cmd(action);
+    }
+
+    fn select_line(&mut self) {
+        if let (Some(path), Some(ws)) = (&self.active, &self.workspace) {
+            if let Some(buf) = ws.get(path) {
+                let line = self.cursor.0.saturating_sub(1);
+                let start = buf.offset_from_line_col(line, 0);
+                let end = if line + 1 < buf.line_count() {
+                    buf.offset_from_line_col(line + 1, 0)
+                } else {
+                    buf.offset_from_line_col(line, usize::MAX)
+                };
+                self.pending_selection = Some((path.clone(), start..end));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shortcuts_distinguish_shift_and_chords() {
+        for (key, mods, chord, title) in [
+            (Key::F, CMD, false, "Find"),
+            (Key::F, SHIFT, false, "Find in Files"),
+            (Key::G, SHIFT, false, "Source Control"),
+            (Key::O, CMD, false, "Open File…"),
+            (Key::O, CMD, true, "Open Folder…"),
+            (Key::S, SHIFT, false, "Save As…"),
+            (Key::Backtick, SHIFT, false, "New Terminal"),
+        ] {
+            assert!(matches!(shortcut(key,mods,chord), Some(Item(label,..)) if *label==title));
+        }
+    }
+}

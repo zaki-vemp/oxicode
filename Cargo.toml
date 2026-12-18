@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = "0.32"
+rfd = { version = "0.16", default-features = false, features = ["gtk3"] }
 egui_term = { path = "vendor/egui_term" }
 anyhow = "1"
 regex = "1"

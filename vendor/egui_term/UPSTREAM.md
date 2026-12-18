@@ -24,3 +24,8 @@
 4. `src/backend/mod.rs`: PTY children receive `TERM=xterm-256color`,
    `COLORTERM=truecolor`, and `TERM_PROGRAM=OxideCode` instead of inheriting
    a build shell with `TERM=dumb`. This enables normal interactive prompts/colors.
+
+5. `src/backend/mod.rs` and `src/view.rs`: reuse a viewport-sized cell buffer
+   for each frame so rendering does not clone the scrollback. Keep absolute
+   grid positions for selection and read wrapped links from the live terminal
+   on hover. Skip painting empty cells with the default background.

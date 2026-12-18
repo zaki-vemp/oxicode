@@ -448,7 +448,7 @@ mod tests {
 
         fn screen(s: &mut Session) -> String {
             let mut out = String::new();
-            for cell in s.backend.sync().grid.display_iter() {
+            for cell in &s.backend.sync().cells {
                 out.push(cell.c);
             }
             out
@@ -514,6 +514,27 @@ mod tests {
             ));
         m.send(id, b"stty size\n");
         wait_for(&mut m, id, "42", 5);
+
+        // A full scrollback must not be copied into the render snapshot.
+        m.send(
+            id,
+            b"i=0; while [ $i -lt 200 ]; do echo row$i; i=$((i+1)); done\n",
+        );
+        wait_for(&mut m, id, "row199", 5);
+        let session = m.get(id).unwrap();
+        assert_eq!(session.backend.sync().cells.len(), 42 * 114);
+        session
+            .backend
+            .process_command(egui_term::BackendCommand::Scroll(50));
+        let view = session.backend.sync();
+        assert_eq!(view.display_offset, 50);
+        assert_eq!(view.cells.len(), 42 * 114);
+        assert_eq!(view.cells[0].point.line.0, -50);
+        assert!(screen(session).contains("row140"));
+        session
+            .backend
+            .process_command(egui_term::BackendCommand::Scroll(-50));
+        assert!(screen(session).contains("row199"));
 
         // exit marks this session; a second one is unaffected.
         let id2 = m.new_session().expect("spawn sh 2");

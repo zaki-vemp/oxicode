@@ -26,6 +26,8 @@ pub mod ci {
     pub const CHEVRON_DOWN: char = '\u{eab4}';
     pub const CHEVRON_UP: char = '\u{eab7}';
     pub const CLOSE: char = '\u{ea76}';
+    pub const REMOVE: char = '\u{eb3b}';
+    pub const TARGET: char = '\u{ebf8}';
     pub const ADD: char = '\u{ea60}';
     pub const TRASH: char = '\u{ea81}';
     /// Codicons has no `kill` glyph in 0.0.45; VS Code uses the trash icon.
@@ -78,6 +80,22 @@ pub mod ci {
     pub const FILTER: char = '\u{eaf1}';
     pub const CLOUD_DOWNLOAD: char = '\u{eac2}';
     pub const LIGHTBULB: char = '\u{ea61}';
+    pub const SYMBOL_FIELD: char = '\u{eb5f}';
+    pub const SYMBOL_KEYWORD: char = '\u{eb62}';
+    pub const SYMBOL_SNIPPET: char = '\u{eb66}';
+    pub const SYMBOL_PROPERTY: char = '\u{eb65}';
+    pub const SYMBOL_ENUM: char = '\u{ea95}';
+    pub const SYMBOL_INTERFACE: char = '\u{eb61}';
+    pub const SYMBOL_CONSTANT: char = '\u{eb5d}';
+    pub const SYMBOL_NAMESPACE: char = '\u{ea8b}';
+    pub const SYMBOL_STRING: char = '\u{eb8d}';
+    pub const SYMBOL_COLOR: char = '\u{eb5c}';
+    pub const SYMBOL_FILE: char = '\u{eb60}';
+    pub const SYMBOL_EVENT: char = '\u{ea86}';
+    pub const SYMBOL_OPERATOR: char = '\u{eb64}';
+    pub const SYMBOL_ENUM_MEMBER: char = '\u{eb5e}';
+    pub const SYMBOL_PARAMETER: char = '\u{ea92}';
+    pub const SYMBOL_RULER: char = '\u{ea96}';
 }
 
 pub fn rect_outline(p: &egui::Painter, r: Rect, c: Color32, w: f32, rounding: f32) {
@@ -255,9 +273,111 @@ pub fn language_color(lang: crate::languages::Language) -> (Color32, Color32) {
             Color32::from_rgb(30, 78, 104),
             Color32::from_rgb(120, 200, 255),
         ),
+        L::Scss | L::Less => (
+            Color32::from_rgb(96, 36, 70),
+            Color32::from_rgb(255, 140, 200),
+        ),
+        L::Vue => (
+            Color32::from_rgb(30, 84, 60),
+            Color32::from_rgb(120, 230, 170),
+        ),
+        L::Svelte | L::Blade => (
+            Color32::from_rgb(104, 38, 30),
+            Color32::from_rgb(255, 140, 110),
+        ),
+        L::Astro => (
+            Color32::from_rgb(70, 40, 104),
+            Color32::from_rgb(220, 160, 255),
+        ),
+        L::Makefile | L::CMake => (
+            Color32::from_rgb(96, 60, 30),
+            Color32::from_rgb(255, 180, 110),
+        ),
+        L::Lua | L::Dart | L::Nix => (
+            Color32::from_rgb(30, 54, 104),
+            Color32::from_rgb(130, 170, 255),
+        ),
+        L::Groovy => (
+            Color32::from_rgb(30, 74, 90),
+            Color32::from_rgb(120, 210, 230),
+        ),
+        L::Properties => (
+            Color32::from_rgb(70, 70, 70),
+            Color32::from_rgb(210, 210, 210),
+        ),
+        L::Proto | L::GraphQl | L::Hcl => (
+            Color32::from_rgb(84, 40, 92),
+            Color32::from_rgb(230, 150, 240),
+        ),
         L::Plain => (
             Color32::from_rgb(66, 70, 80),
             Color32::from_rgb(190, 195, 208),
         ),
     }
+}
+
+/// Seti glyphs render at approximately 150% of the 13px label size.
+pub fn scm_file_icon(p: &egui::Painter, center: Pos2, file: &str, dark: bool) {
+    use crate::languages::Language as L;
+    let blue = 0x519aba;
+    let orange = 0xe37933;
+    let yellow = 0xcbcb41;
+    let grey = 0x6d8086;
+    let purple = 0xa074c4;
+    let (glyph, rgb) = match file.to_ascii_lowercase().as_str() {
+        "readme" | "readme.md" | "readme.txt" => ('\u{e04d}', blue),
+        "makefile" => ('\u{e05f}', orange),
+        ".gitignore" | ".gitattributes" | ".gitmodules" => ('\u{e034}', 0x41535b),
+        name if name.ends_with(".lock") => ('\u{e05d}', 0x8dc149),
+        name if name.ends_with(".jsx") || name.ends_with(".tsx") => ('\u{e07d}', blue),
+        _ => match L::from_path(file) {
+            L::Plain => ('\u{e023}', 0xd4d7d6),
+            L::Rust => ('\u{e082}', grey),
+            L::Python => ('\u{e07b}', blue),
+            L::JavaScript => ('\u{e051}', yellow),
+            L::TypeScript => ('\u{e099}', blue),
+            L::Go => ('\u{e03a}', blue),
+            L::C => ('\u{e00c}', blue),
+            L::Cpp => ('\u{e01a}', blue),
+            L::CSharp => ('\u{e00b}', blue),
+            L::Java => ('\u{e050}', 0xcc3e44),
+            L::Kotlin => ('\u{e058}', orange),
+            L::Swift => ('\u{e092}', orange),
+            L::Ruby => ('\u{e081}', 0xcc3e44),
+            L::Php => ('\u{e070}', purple),
+            L::Html => ('\u{e048}', orange),
+            L::Css => ('\u{e01d}', blue),
+            L::Json => ('\u{e055}', yellow),
+            L::Toml => ('\u{e019}', grey),
+            L::Yaml => ('\u{e0a7}', purple),
+            L::Markdown => ('\u{e060}', blue),
+            L::Shell => ('\u{e089}', 0x8dc149),
+            L::Sql => ('\u{e022}', 0xf55385),
+            L::Xml => ('\u{e0a5}', orange),
+            L::Dockerfile => ('\u{e025}', blue),
+            L::Scss => ('\u{e01d}', 0xf55385),
+            L::Less => ('\u{e01d}', blue),
+            L::Vue => ('\u{e048}', 0x8dc149),
+            L::Svelte => ('\u{e048}', 0xcc3e44),
+            L::Astro => ('\u{e048}', purple),
+            L::Blade => ('\u{e070}', 0xcc3e44),
+            L::Makefile | L::CMake => ('\u{e05f}', orange),
+            L::Groovy | L::Properties => ('\u{e019}', grey),
+            L::Proto | L::Hcl => ('\u{e019}', purple),
+            L::Lua | L::Dart | L::Nix => ('\u{e023}', blue),
+            L::GraphQl => ('\u{e023}', 0xf55385),
+        },
+    };
+    let color = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+    p.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::new(20.0, egui::FontFamily::Name("seti".into())),
+        if dark {
+            color
+        } else {
+            color.lerp_to_gamma(Color32::BLACK, 0.1)
+        },
+    );
 }

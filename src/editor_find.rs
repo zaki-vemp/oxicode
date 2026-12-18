@@ -195,26 +195,27 @@ pub fn paint(
     find: &Find,
     ui: &egui::Ui,
     output: &egui::text_edit::TextEditOutput,
+    view: egui::Rect,
     color: egui::Color32,
 ) {
     if !find.open {
         return;
     }
-    let painter = ui.painter_at(output.text_clip_rect);
+    let painter = ui.painter_at(view);
     // Paint only visible matches, so the cost follows the viewport.
     for range in &find.char_matches {
         let a = output
             .galley
             .pos_from_cursor(egui::text::CCursor::new(range.start))
             .translate(output.galley_pos.to_vec2());
-        if a.top() > output.text_clip_rect.bottom() {
+        if a.top() > view.bottom() {
             break;
         }
         let b = output
             .galley
             .pos_from_cursor(egui::text::CCursor::new(range.end))
             .translate(output.galley_pos.to_vec2());
-        if a.bottom() < output.text_clip_rect.top() || a.top() > output.text_clip_rect.bottom() {
+        if a.bottom() < view.top() || a.top() > view.bottom() {
             continue;
         }
         if (a.top() - b.top()).abs() < 1.0 {

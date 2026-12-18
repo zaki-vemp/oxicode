@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,14 +46,15 @@ impl GitEntry {
 pub struct GitSnapshot {
     pub root: PathBuf,
     pub branch: String,
-    pub has_head: bool,
+    pub head: Option<String>,
     pub entries: Vec<GitEntry>,
 }
 
 impl GitSnapshot {
     #[allow(dead_code)] // used by explorer/gutter decorations in the same module
     pub fn entry(&self, abs: &Path) -> Option<&GitEntry> {
-        self.entries.iter().find(|e| self.root.join(&e.path) == abs)
+        let relative = abs.strip_prefix(&self.root).ok()?;
+        self.entries.iter().find(|e| e.path == relative)
     }
     pub fn staged(&self) -> impl Iterator<Item = &GitEntry> {
         self.entries.iter().filter(|e| e.is_staged())
@@ -66,9 +68,7 @@ impl GitSnapshot {
 
 #[derive(Clone, Debug)]
 pub struct GitDiff {
-    #[allow(dead_code)] // consumed when a diff opens (SCM click)
     pub path: PathBuf,
-    #[allow(dead_code)]
     pub staged: bool,
     /// None when the baseline side does not exist (unborn HEAD / untracked).
     pub old_text: Option<String>,
@@ -86,7 +86,20 @@ pub enum ActionKind {
     Discard { path: PathBuf },
 }
 
+#[derive(Debug)]
+pub struct Commit {
+    pub id: String,
+    pub parents: Vec<String>,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+}
+
 pub enum GitResult {
+    History {
+        head: String,
+        commits: Result<Vec<Commit>, String>,
+    },
     Snapshot(Box<Result<GitSnapshot, String>>),
     Action {
         kind: ActionKind,
@@ -104,6 +117,10 @@ pub enum GitResult {
 }
 
 enum GitRequest {
+    History {
+        root: PathBuf,
+        head: String,
+    },
     Status {
         dir: PathBuf,
     },
@@ -145,7 +162,10 @@ enum GitAction {
 /// Owns the worker thread; the channel serialises operations — requests
 /// are always accepted (no dropped clicks) and `pending` tracks them.
 pub struct GitState {
-    pub snapshot: Option<GitSnapshot>,
+    pub snapshot: Option<Arc<GitSnapshot>>,
+    history_head: Option<String>,
+    pub history: Option<Result<Vec<Commit>, String>>,
+    pending_actions: usize,
     tx: Sender<GitRequest>,
     rx: Receiver<GitResult>,
     pending: usize,
@@ -162,6 +182,10 @@ impl GitState {
         thread::spawn(move || {
             while let Ok(req) = wrx.recv() {
                 let res = match req {
+                    GitRequest::History { root, head } => GitResult::History {
+                        commits: history(&root, &head),
+                        head,
+                    },
                     GitRequest::Status { dir } => GitResult::Snapshot(Box::new(status(&dir))),
                     GitRequest::Action(a) => {
                         let (kind, ok, message) = run_action(a);
@@ -193,6 +217,9 @@ impl GitState {
         });
         Self {
             snapshot: None,
+            history_head: None,
+            history: None,
+            pending_actions: 0,
             tx,
             rx,
             pending: 0,
@@ -210,8 +237,31 @@ impl GitState {
     }
 
     fn send(&mut self, r: GitRequest) {
+        let action = matches!(r, GitRequest::Action(_));
         if self.tx.send(r).is_ok() {
+            self.pending_actions += usize::from(action);
             self.pending += 1;
+        }
+    }
+
+    /// Only read the log when the graph is visible and HEAD has changed.
+    pub fn request_history(&mut self, snap: &GitSnapshot, refresh: bool) {
+        if !refresh && snap.head == self.history_head {
+            return;
+        }
+        self.history_head.clone_from(&snap.head);
+        self.history = None;
+        if let Some(head) = &snap.head {
+            self.send(GitRequest::History {
+                root: snap.root.clone(),
+                head: head.clone(),
+            });
+        }
+    }
+
+    pub fn accept_history(&mut self, head: &str, commits: Result<Vec<Commit>, String>) {
+        if self.history_head.as_deref() == Some(head) {
+            self.history = Some(commits);
         }
     }
 
@@ -283,6 +333,9 @@ impl GitState {
             match self.rx.try_recv() {
                 Ok(r) => {
                     self.pending = self.pending.saturating_sub(1);
+                    if matches!(r, GitResult::Action { .. }) {
+                        self.pending_actions -= 1;
+                    }
                     if let GitResult::Diff { id, .. } = &r {
                         if *id != self.diff_tag {
                             continue;
@@ -295,8 +348,8 @@ impl GitState {
         }
     }
 
-    pub fn is_busy(&self) -> bool {
-        self.pending > 0
+    pub fn action_pending(&self) -> bool {
+        self.pending_actions > 0
     }
 }
 
@@ -328,31 +381,63 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     Some(bytes_to_path(b))
 }
 
-fn branch_of(root: &Path) -> (String, bool) {
+fn branch_of(root: &Path) -> (String, Option<String>) {
     // HEAD may not exist yet (unborn branch): verify separately.
-    let has_head = git(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let head = git(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
     if let Ok(out) = git(root, &["symbolic-ref", "--short", "-q", "HEAD"]) {
         if out.status.success() {
             return (
                 String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                has_head,
+                head,
             );
         }
     }
     // Detached HEAD: show the short hash.
-    if has_head {
+    if head.is_some() {
         if let Ok(out) = git(root, &["rev-parse", "--short", "HEAD"]) {
             if out.status.success() {
                 return (
                     String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                    true,
+                    head,
                 );
             }
         }
     }
-    ("master".into(), has_head)
+    ("master".into(), head)
+}
+
+fn history(root: &Path, head: &str) -> Result<Vec<Commit>, String> {
+    let out = git(
+        root,
+        &[
+            "log",
+            "--no-show-signature",
+            "--topo-order",
+            "-100",
+            "-z",
+            "--format=%H%x00%P%x00%s%x00%an%x00%as",
+            head,
+            "--",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let fields: Vec<_> = text.split_terminator('\0').collect();
+    Ok(fields
+        .chunks_exact(5)
+        .map(|row| Commit {
+            id: row[0].into(),
+            parents: row[1].split_whitespace().map(String::from).collect(),
+            subject: row[2].into(),
+            author: row[3].into(),
+            date: row[4].into(),
+        })
+        .collect())
 }
 
 #[cfg(unix)]
@@ -366,7 +451,7 @@ fn bytes_to_path(b: Vec<u8>) -> PathBuf {
 
 fn status(dir: &Path) -> Result<GitSnapshot, String> {
     let root = repo_root(dir).ok_or_else(|| "not a git repository".to_string())?;
-    let (branch, has_head) = branch_of(&root);
+    let (branch, head) = branch_of(&root);
     let out = git(
         &root,
         &[
@@ -381,11 +466,14 @@ fn status(dir: &Path) -> Result<GitSnapshot, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    let entries = parse_porcelain(&out.stdout);
+    // Porcelain puts untracked files last. Sort once on the worker so they
+    // appear alongside tracked files in the Source Control list.
+    let mut entries = parse_porcelain(&out.stdout);
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(GitSnapshot {
         root,
         branch,
-        has_head,
+        head,
         entries,
     })
 }
@@ -746,6 +834,24 @@ mod tests {
     }
 
     #[test]
+    fn history_follows_head_and_preserves_subjects() {
+        let r = Repo::new();
+        r.write("a", "one");
+        r.commit_all("first | commit");
+        let first = r.snap().head.unwrap();
+        r.write("a", "two");
+        r.commit_all("second: café");
+        let head = r.snap().head.unwrap();
+        let log = history(&r.0, &head).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].id, head);
+        assert_eq!(log[0].parents, [first]);
+        assert_eq!(log[0].subject, "second: café");
+        assert_eq!(log[1].subject, "first | commit");
+        assert!(log[1].parents.is_empty());
+    }
+
+    #[test]
     fn parses_porcelain_records() {
         let raw = b" M src/a.rs\0M  staged.rs\0R  new name\0old name\0?? untracked.txt\0";
         let e = parse_porcelain(raw);
@@ -764,7 +870,7 @@ mod tests {
         r.write("new file.rs", "x\n");
         let snap = r.snap();
         assert_eq!(snap.branch, "main");
-        assert!(snap.has_head);
+        assert!(snap.head.is_some());
         let a = snap
             .entries
             .iter()
@@ -778,7 +884,7 @@ mod tests {
     fn unborn_has_head_false() {
         let r = Repo::new();
         let snap = r.snap();
-        assert!(!snap.has_head);
+        assert!(snap.head.is_none());
         assert_eq!(snap.branch, "main");
     }
 
@@ -812,7 +918,7 @@ mod tests {
         });
         // Change disk after staging so index != worktree.
         r.write("a.rs", "on disk edited\n");
-        let has_head = r.snap().has_head;
+        let has_head = r.snap().head.is_some();
         assert!(!has_head);
         let (_, ok, _) = run_action(GitAction::Unstage {
             root: r.0.clone(),
@@ -839,7 +945,7 @@ mod tests {
         let snap = r.snap();
         let e = snap.entries.iter().find(|e| e.index == 'R').unwrap();
         // staged diff: HEAD side must come from old.rs, not full addition.
-        let d = diff(&r.0, e, true, snap.has_head).unwrap();
+        let d = diff(&r.0, e, true, snap.head.is_some()).unwrap();
         assert_eq!(d.old_text.as_deref(), Some("v1\n"));
         assert_eq!(d.new_text.as_deref(), Some("v1\n"));
     }

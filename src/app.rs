@@ -1,6 +1,10 @@
 //! Application shell: state, menus, status bar, command palette, and
 //! file/project dialogs — laid out like VS Code's title/menu/status bars.
 
+mod files;
+mod menus;
+pub(crate) use files::Picker;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,7 +68,9 @@ struct SavedConfig {
     font_size: Option<f32>,
     tab_size: Option<usize>,
     format_on_save: Option<bool>,
-    last_folder: Option<String>,
+    last_folder: Option<PathBuf>,
+    #[serde(default)]
+    recent: Vec<PathBuf>,
     #[serde(default)]
     extensions: Vec<PathBuf>,
     extension_theme: Option<String>,
@@ -77,10 +83,11 @@ struct SavedConfig {
 enum UnsavedAction {
     CloseTabs(Vec<PathBuf>),
     OpenFolder(PathBuf),
+    CloseFolder,
     Quit,
 }
 
-type OutlineSymbols = Vec<(String, usize)>;
+type OutlineSymbols = Arc<[(String, usize)]>;
 
 pub struct OxideApp {
     pub workspace: Option<Workspace>,
@@ -135,6 +142,11 @@ pub struct OxideApp {
     pub pty_hook_done: bool,
     pub output_lines: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Compiler (cargo) diagnostics; `diagnostics` = these + language servers.
+    pub build_diagnostics: Vec<Diagnostic>,
+    pub lsp: crate::lsp::LspManager,
+    pub intellisense: crate::intellisense::Intellisense,
+    lsp_diagnostics_seen: u64,
     diag_rx: Option<Receiver<Vec<Diagnostic>>>,
     pub diag_busy: bool,
     pub theme_kind: ThemeKind,
@@ -144,8 +156,11 @@ pub struct OxideApp {
     pub tab_size: usize,
     pub format_on_save: bool,
     pub check_on_save: bool,
-    pub show_open_folder: bool,
-    pub open_folder_input: String,
+    picker: Option<Picker>,
+    picker_task: Option<files::PickerTask>,
+    recent: Vec<PathBuf>,
+    chord_start: Option<Instant>,
+    menu_action: Option<fn(&mut Self)>,
     pub show_new_project: bool,
     pub new_proj_name: String,
     pub new_proj_lib: bool,
@@ -169,8 +184,6 @@ pub struct OxideApp {
     pub pending_goto: Option<(PathBuf, usize)>,
     pub confirm_delete: Option<PathBuf>,
     pub select_all_requested: bool,
-    pub show_goto: bool,
-    pub goto_input: String,
     pub panel_maximized: bool,
     pub blame: Option<(PathBuf, usize, Vec<crate::project::BlameLine>)>,
     git_branch: Option<String>,
@@ -183,10 +196,10 @@ impl OxideApp {
     pub fn modal_open(&self) -> bool {
         self.palette_open
             || self.show_about
-            || self.show_goto
             || self.confirm_delete.is_some()
             || self.confirm_discard.is_some()
-            || self.show_open_folder
+            || self.picker.is_some()
+            || self.picker_task.is_some()
             || self.show_new_project
             || self.show_add_extension
             || self.show_snippets
@@ -278,10 +291,9 @@ impl OxideApp {
         ));
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>, paths: &[PathBuf]) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
-
-        let mut app = Self {
+    pub(crate) fn empty(ctx: &egui::Context) -> Self {
+        theme::install_fonts(ctx);
+        Self {
             workspace: None,
             tabs: Vec::new(),
             active: None,
@@ -321,12 +333,12 @@ impl OxideApp {
             explorer_edit: None,
             terminal: Terminal::new(std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
             pty: TerminalManager::new(
-                cc.egui_ctx.clone(),
+                ctx.clone(),
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             ),
             term_pane_rects: Vec::new(),
             pty_hook_done: false,
-            git: GitState::new(cc.egui_ctx.clone()),
+            git: GitState::new(ctx.clone()),
             git_refresh: std::time::Instant::now(),
             git_diff: None,
             git_index: std::collections::HashMap::new(),
@@ -338,6 +350,10 @@ impl OxideApp {
             confirm_discard: None,
             output_lines: Vec::new(),
             diagnostics: Vec::new(),
+            build_diagnostics: Vec::new(),
+            lsp: crate::lsp::LspManager::new(ctx.clone()),
+            intellisense: Default::default(),
+            lsp_diagnostics_seen: 0,
             diag_rx: None,
             diag_busy: false,
             theme_kind: ThemeKind::DarkModern,
@@ -347,8 +363,11 @@ impl OxideApp {
             tab_size: 4,
             format_on_save: true,
             check_on_save: true,
-            show_open_folder: false,
-            open_folder_input: String::new(),
+            picker: None,
+            picker_task: None,
+            recent: vec![],
+            chord_start: None,
+            menu_action: None,
             show_new_project: false,
             new_proj_name: String::new(),
             new_proj_lib: false,
@@ -371,16 +390,18 @@ impl OxideApp {
             pending_goto: None,
             confirm_delete: None,
             select_all_requested: false,
-            show_goto: false,
-            goto_input: String::new(),
             panel_maximized: false,
             blame: None,
             git_branch: None,
             git_branch_at: Instant::now() - std::time::Duration::from_secs(60),
             last_title: String::new(),
-            ctx: cc.egui_ctx.clone(),
-        };
-        app.load_config();
+            ctx: ctx.clone(),
+        }
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: &[PathBuf]) -> Self {
+        let mut app = Self::empty(&cc.egui_ctx);
+        let last_folder = app.load_config();
         if std::env::var_os("OXIDE_IMPORT_VSCODE").is_some() {
             app.import_vscode_extensions();
         }
@@ -396,10 +417,7 @@ impl OxideApp {
                     .and_then(|p| p.parent())
                     .map(Path::to_path_buf)
             })
-            .or_else(|| {
-                (!app.open_folder_input.is_empty() && Path::new(&app.open_folder_input).is_dir())
-                    .then(|| PathBuf::from(&app.open_folder_input))
-            })
+            .or_else(|| last_folder.filter(|dir| dir.is_dir()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         app.open_folder(&start_dir);
         for path in paths.iter().filter(|p| p.is_file()) {
@@ -470,6 +488,9 @@ impl OxideApp {
 
     /// Workspace folder display name (for the title bar / command center).
     pub fn workspace_name(&self) -> String {
+        if self.workspace.is_none() {
+            return "No Folder Open".into();
+        }
         self.cwd()
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -491,40 +512,77 @@ impl OxideApp {
     fn open_folder_unchecked(&mut self, path: &Path) {
         match Workspace::open_folder(path) {
             Ok(ws) => {
-                self.terminal.set_cwd(ws.root.clone());
-                self.pty.set_cwd(ws.root.clone());
-                self.git.reset(ws.root.clone());
-                self.git_diff = None;
-                self.git_index.clear();
-                self.git_index_pending.clear();
-                self.index_active = None;
-                self.gutter_source = None;
-                self.gutter_marks = None;
-                self.symbol_cache = None;
-                self.highlight_cache = crate::highlight::HighlightCache::default();
-                self.preview.clear();
-                self.search_cancel.store(true, Ordering::Relaxed);
-                self.search_rx = None;
-                self.search_running = false;
-                self.search_results = None;
-                self.file_list_rx = None;
-                self.file_list.clear();
-                self.confirm_discard = None;
-                self.workspace = Some(ws);
-                self.refresh_file_list();
-                self.tabs.clear();
-                self.active = None;
-                self.editor_for = None;
-                self.expanded_dirs.clear();
-                self.explorer_edit = None;
-                self.git_branch = None;
-                self.git_branch_at = Instant::now() - std::time::Duration::from_secs(60);
-                self.open_folder_input = self.cwd().to_string_lossy().into_owned();
-                self.save_config();
+                self.reset_workspace(Some(ws));
+                self.remember_path(&self.cwd());
                 self.status(format!("Opened {}", self.cwd().display()));
             }
             Err(e) => self.status(format!("Cannot open folder: {e}")),
         }
+    }
+
+    fn close_folder(&mut self) {
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| !ws.dirty_paths().is_empty())
+        {
+            self.unsaved_action = Some(UnsavedAction::CloseFolder);
+        } else {
+            self.finish_unsaved_action(UnsavedAction::CloseFolder);
+        }
+    }
+
+    fn reset_workspace(&mut self, workspace: Option<Workspace>) {
+        self.workspace = workspace;
+        let root = self.cwd();
+        self.terminal.set_cwd(root.clone());
+        self.pty.set_cwd(root.clone());
+        if self.workspace.is_some() {
+            self.git.reset(root);
+        } else {
+            self.git = GitState::new(self.ctx.clone());
+        }
+        self.git_diff = None;
+        self.git_index.clear();
+        self.git_index_pending.clear();
+        self.index_active = None;
+        self.gutter_source = None;
+        self.gutter_marks = None;
+        self.symbol_cache = None;
+        self.highlight_cache = crate::highlight::HighlightCache::default();
+        self.preview.clear();
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_rx = None;
+        self.search_running = false;
+        self.search_results = None;
+        self.file_list_rx = None;
+        self.file_list.clear();
+        self.confirm_discard = None;
+
+        self.refresh_file_list();
+        self.tabs.clear();
+        self.active = None;
+        self.editor_for = None;
+        self.expanded_dirs.clear();
+        self.explorer_edit = None;
+        self.git_branch = None;
+        self.git_branch_at = Instant::now() - std::time::Duration::from_secs(60);
+        self.find = Default::default();
+        self.editor_text.clear();
+        self.pending_goto = None;
+        self.pending_selection = None;
+        self.pending_col = None;
+        self.confirm_delete = None;
+        self.replace_confirm = None;
+        self.pending_snippet = None;
+        self.cursor = (1, 1);
+        self.diagnostics.clear();
+        self.build_diagnostics.clear();
+        self.lsp.shutdown_all();
+        self.intellisense = Default::default();
+        self.diag_rx = None;
+        self.diag_busy = false;
+        self.blame = None;
     }
 
     pub fn open_file(&mut self, path: &Path) {
@@ -543,6 +601,7 @@ impl OxideApp {
             if !self.tabs.contains(&path) {
                 self.tabs.push(path.clone());
             }
+            self.remember_path(&path);
             self.active = Some(path);
             self.editor_for = None;
             self.diff_mode = false;
@@ -560,6 +619,7 @@ impl OxideApp {
             if !self.tabs.contains(&path) {
                 self.tabs.push(path.clone());
             }
+            self.remember_path(&path);
             self.active = Some(path);
             self.editor_for = None;
             self.diff_mode = false;
@@ -590,10 +650,10 @@ impl OxideApp {
 
     pub fn active_symbols(&mut self) -> OutlineSymbols {
         let Some(active) = &self.active else {
-            return Vec::new();
+            return Arc::default();
         };
         let Some(buffer) = self.workspace.as_ref().and_then(|w| w.get(active)) else {
-            return Vec::new();
+            return Arc::default();
         };
         if !self
             .symbol_cache
@@ -603,7 +663,7 @@ impl OxideApp {
             self.symbol_cache = Some((
                 active.clone(),
                 buffer.revision(),
-                crate::highlight::symbols(&buffer.text(), self.active_language()),
+                crate::highlight::symbols(&buffer.text(), self.active_language()).into(),
             ));
         }
         self.symbol_cache.as_ref().unwrap().2.clone()
@@ -638,6 +698,8 @@ impl OxideApp {
                     .map(|w| w.rel_path(&active))
                     .unwrap_or_default();
                 self.status(format!("Saved {rel}"));
+                let text = self.editor_text.clone();
+                self.lsp.did_save(&active, &text);
                 let lang = Language::from_path(&active.to_string_lossy());
                 if self.format_on_save && lang == Language::Rust {
                     self.run_rustfmt(&active);
@@ -689,7 +751,30 @@ impl OxideApp {
             return;
         }
         if self.active_language() != Language::Rust {
-            self.status("No document formatter is available for this language yet.".into());
+            let Some(active) = self.active.clone() else {
+                return;
+            };
+            let revision = self
+                .workspace
+                .as_ref()
+                .and_then(|w| w.get(&active))
+                .map(|b| b.revision())
+                .unwrap_or(0);
+            if let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) {
+                let text = &self.editor_text;
+                self.lsp
+                    .sync(&active, &root, revision, &|| text.clone(), true);
+            }
+            if self.lsp.can_format(&active) && self.lsp.format(&active, self.tab_size, revision) {
+                self.status("Formatting…".into());
+            } else {
+                let hint = self
+                    .lsp
+                    .status(&active)
+                    .map(|s| s.detail)
+                    .unwrap_or_else(|| "No formatter is available for this language.".into());
+                self.status(format!("Cannot format: {hint}"));
+            }
             return;
         }
         let Some(active) = self.active.clone() else {
@@ -801,6 +886,12 @@ impl OxideApp {
                 }
             }
             UnsavedAction::OpenFolder(path) => self.open_folder_unchecked(&path),
+            UnsavedAction::CloseFolder => {
+                self.reset_workspace(None);
+                self.activity = Activity::Explorer;
+                self.sidebar_open = true;
+                self.save_config();
+            }
             UnsavedAction::Quit => {
                 self.quit_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -940,8 +1031,7 @@ impl OxideApp {
 
     pub fn run_cargo(&mut self, task: &str) {
         let cwd = self.cwd();
-        self.bottom_open = true;
-        self.bottom_tab = BottomTab::Output;
+        self.show_panel(BottomTab::Output);
         match task {
             "check" => {
                 self.terminal
@@ -997,7 +1087,8 @@ impl OxideApp {
             match rx.try_recv() {
                 Ok(diags) => {
                     if !diags.is_empty() {
-                        self.diagnostics = diags;
+                        self.build_diagnostics = diags;
+                        self.merge_diagnostics();
                     }
                     self.diag_busy = false;
                 }
@@ -1005,6 +1096,48 @@ impl OxideApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.diag_busy = false,
             }
         }
+    }
+
+    /// Problems = compiler output + language server diagnostics.
+    pub fn merge_diagnostics(&mut self) {
+        let mut all = self.build_diagnostics.clone();
+        let root = self.workspace.as_ref().map(|w| w.root.clone());
+        let mut paths: Vec<&PathBuf> = self.lsp.diagnostics.keys().collect();
+        paths.sort();
+        for path in paths {
+            let file = match &root {
+                Some(root) => path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.to_string_lossy().into_owned()),
+                None => path.to_string_lossy().into_owned(),
+            };
+            for d in &self.lsp.diagnostics[path] {
+                let severity = match d.severity {
+                    1 => Severity::Error,
+                    2 => Severity::Warning,
+                    _ => Severity::Info,
+                };
+                let message = match &d.source {
+                    Some(source) => format!("{} ({source})", d.message),
+                    None => d.message.clone(),
+                };
+                let duplicate = all.iter().any(|b| {
+                    b.file == file && b.line == d.start.0 as usize + 1 && b.message == d.message
+                });
+                if !duplicate {
+                    all.push(Diagnostic {
+                        file: file.clone(),
+                        line: d.start.0 as usize + 1,
+                        col: d.start.1 as usize + 1,
+                        message,
+                        severity,
+                        code: d.code.clone(),
+                    });
+                }
+            }
+        }
+        self.diagnostics = all;
     }
 
     /// Palette helpers: open with a seeded query ("", ">", ":", "@", or a
@@ -1119,16 +1252,9 @@ impl OxideApp {
         Some(base.join("oxide-code").join("config.json"))
     }
 
-    fn load_config(&mut self) {
-        let Some(path) = Self::config_path() else {
-            return;
-        };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let Ok(cfg) = serde_json::from_str::<SavedConfig>(&text) else {
-            return;
-        };
+    fn load_config(&mut self) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(Self::config_path()?).ok()?;
+        let cfg: SavedConfig = serde_json::from_str(&text).ok()?;
         if let Some(name) = cfg.theme {
             if let Some((_, kind)) = ThemeKind::all().iter().find(|(n, _)| *n == name) {
                 self.theme_kind = *kind;
@@ -1159,9 +1285,8 @@ impl OxideApp {
             }
         }
         self.extension_theme = cfg.extension_theme;
-        if let Some(folder) = cfg.last_folder {
-            self.open_folder_input = folder;
-        }
+        self.recent = cfg.recent;
+        cfg.last_folder
     }
 
     pub fn save_config(&self) {
@@ -1176,7 +1301,8 @@ impl OxideApp {
             font_size: Some(self.font_size),
             tab_size: Some(self.tab_size),
             format_on_save: Some(self.format_on_save),
-            last_folder: Some(self.cwd().to_string_lossy().into_owned()),
+            last_folder: self.workspace.as_ref().map(|ws| ws.root.clone()),
+            recent: self.recent.clone(),
             extensions: self.extensions.iter().map(|e| e.path.clone()).collect(),
             extension_theme: self.extension_theme.clone(),
             check_on_save: Some(self.check_on_save),
@@ -1227,110 +1353,21 @@ impl OxideApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
-
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        use egui::{Key, Modifiers};
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-            self.run_palette_item("New File…");
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
-            if let Some(index) = self
-                .tabs
-                .iter()
-                .position(|path| Some(path) == self.active.as_ref())
-            {
-                self.active =
-                    Some(self.tabs[(index + self.tabs.len() - 1) % self.tabs.len()].clone());
-                self.editor_for = None;
-            }
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab)) {
-            if let Some(index) = self
-                .tabs
-                .iter()
-                .position(|path| Some(path) == self.active.as_ref())
-            {
-                self.active = Some(self.tabs[(index + 1) % self.tabs.len()].clone());
-                self.editor_for = None;
-            }
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
-            self.find.open = true;
-            self.find.focus = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::H)) {
-            self.find.open = true;
-            self.find.focus = true;
-            self.find.replace_open = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
-            self.find.open = true;
-            self.find.next = -1;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
-            self.find.open = true;
-            self.find.next = 1;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G)) {
-            self.show_goto = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
-            self.activity = Activity::Settings;
-            self.sidebar_open = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::B)) {
-            self.run_cargo("check");
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space)) {
-            self.show_snippets = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::ALT | Modifiers::SHIFT, Key::F)) {
-            self.format_document();
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)) {
-            self.open_palette(">");
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
-            self.open_palette("");
-            self.refresh_file_list();
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::B)) {
-            self.sidebar_open = !self.sidebar_open;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::J)) {
-            self.bottom_open = !self.bottom_open;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backslash)) {
-            self.split_open = !self.split_open;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save_active();
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
-            if let Some(a) = self.active.clone() {
-                self.close_tab(&a);
-            }
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backtick)) {
-            if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
-                self.bottom_open = false;
-            } else {
-                self.bottom_open = true;
-                self.bottom_tab = BottomTab::Terminal;
-                self.pty.ensure_session();
-                self.pty.panes.focused = self.pty.panes.active;
-            }
-        } else if ctx
-            .input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Backtick))
-        {
-            self.pty.new_session();
-            self.bottom_open = true;
-            self.bottom_tab = BottomTab::Terminal;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E)) {
-            self.activity = Activity::Explorer;
-            self.sidebar_open = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)) {
-            self.activity = Activity::Search;
-            self.sidebar_open = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G)) {
-            self.activity = Activity::Git;
-            self.sidebar_open = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::X)) {
-            self.activity = Activity::Extensions;
-            self.sidebar_open = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
-            self.run_cargo("run");
-        }
-    }
 }
 
 /// Command palette entries: (category, title, shortcut).
 const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("File", "New File…", "Ctrl+N"),
     ("File", "New Folder…", ""),
+    ("File", "New Window", "Ctrl+Shift+N"),
     ("File", "New Rust Project…", ""),
-    ("File", "Open Folder…", ""),
+    ("File", "Open File…", "Ctrl+O"),
+    ("File", "Open Folder…", "Ctrl+K Ctrl+O"),
+    ("File", "Save", "Ctrl+S"),
+    ("File", "Save As…", "Ctrl+Shift+S"),
+    ("File", "Save All", "Ctrl+K S"),
+    ("File", "Close All Editors", "Ctrl+K W"),
+    ("File", "Close Folder", "Ctrl+K F"),
     ("Cargo", "Cargo: Check", "Ctrl+Shift+B"),
     ("Cargo", "Cargo: Build", ""),
     ("Cargo", "Cargo: Run", ""),
@@ -1340,7 +1377,10 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("JSON", "JSON: Format Document", "Shift+Alt+F"),
     ("JSON", "JSON: Minify Document", ""),
     ("JSON", "JSON: Toggle Tree View", ""),
-    ("Snippets", "Snippets: Insert Snippet…", "Ctrl+Space"),
+    ("Snippets", "Snippets: Insert Snippet…", ""),
+    ("Editor", "Trigger Suggest", "Ctrl+Space"),
+    ("Editor", "Go to Definition", "F12"),
+    ("Editor", "Restart Language Server", ""),
     (
         "Extensions",
         "Extensions: Import Compatible Packages from VS Code",
@@ -1387,6 +1427,9 @@ impl OxideApp {
     fn run_palette_item(&mut self, title: &str) {
         match title {
             "Snippets: Insert Snippet…" => self.show_snippets = true,
+            "Trigger Suggest" => self.intellisense.completion_requested = true,
+            "Go to Definition" => self.intellisense.definition_requested = true,
+            "Restart Language Server" => self.restart_language_server(),
             "Extensions: Import Compatible Packages from VS Code" => {
                 self.import_vscode_extensions()
             }
@@ -1437,36 +1480,32 @@ impl OxideApp {
                 self.select_theme(ThemeKind::Monokai);
                 self.save_config();
             }
-            "New File…" => {
-                let dir = self.explorer_target_dir();
-                self.explorer_edit = Some(ExplorerEdit {
-                    kind: ExplorerEditKind::NewFile,
-                    target: dir.clone(),
-                    text: String::new(),
-                });
-                self.expanded_dirs.insert(dir);
+            "New File…" | "New Folder…" => {
                 self.activity = Activity::Explorer;
                 self.sidebar_open = true;
-            }
-            "New Folder…" => {
-                let dir = self.explorer_target_dir();
-                self.explorer_edit = Some(ExplorerEdit {
-                    kind: ExplorerEditKind::NewFolder,
-                    target: dir.clone(),
-                    text: String::new(),
-                });
-                self.expanded_dirs.insert(dir);
-                self.activity = Activity::Explorer;
-                self.sidebar_open = true;
+                let kind = if title == "New File…" {
+                    ExplorerEditKind::NewFile
+                } else {
+                    ExplorerEditKind::NewFolder
+                };
+                crate::ui_sidebar::start_edit(self, kind);
             }
             "New Rust Project…" => {
                 self.new_proj_name.clear();
                 self.show_new_project = true;
             }
-            "Open Folder…" => {
-                self.open_folder_input = self.cwd().to_string_lossy().into_owned();
-                self.show_open_folder = true;
+            "New Window" => self.new_window(),
+            "Open Folder…" => self.pick(Picker::Folder),
+            "Open File…" => self.pick(Picker::Files),
+            "Save As…" => self.pick(Picker::SaveAs),
+            "Save" => self.save_active(),
+            "Save All" => self.save_all(),
+            "Close All Editors" => {
+                self.git_diff = None;
+                self.git.cancel_diff();
+                self.close_all();
             }
+            "Close Folder" => self.close_folder(),
             _ => {}
         }
         self.palette_open = false;
@@ -1485,14 +1524,6 @@ impl OxideApp {
                     .stroke(egui::Stroke::new(1.0, theme.border)),
             )
             .show(ctx, |ui| {
-                let drag = ui.interact(
-                    ui.max_rect(),
-                    ui.id().with("title-drag"),
-                    egui::Sense::drag(),
-                );
-                if drag.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
                 ui.horizontal_centered(|ui| {
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
                     ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
@@ -1501,236 +1532,7 @@ impl OxideApp {
                         egui::CornerRadius::same(4);
                     ui.style_mut().spacing.item_spacing.x = 2.0;
 
-                    // Menus
-                    ui.menu_button("File", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "New Text File", "Ctrl+N").clicked() {
-                            let dir = self.explorer_target_dir();
-                            self.explorer_edit = Some(ExplorerEdit {
-                                kind: ExplorerEditKind::NewFile,
-                                target: dir,
-                                text: String::new(),
-                            });
-                            ui.close();
-                        }
-                        if menu_item(ui, "New Folder…", "").clicked() {
-                            let dir = self.explorer_target_dir();
-                            self.explorer_edit = Some(ExplorerEdit {
-                                kind: ExplorerEditKind::NewFolder,
-                                target: dir,
-                                text: String::new(),
-                            });
-                            ui.close();
-                        }
-                        if menu_item(ui, "New Rust Project…", "").clicked() {
-                            self.new_proj_name.clear();
-                            self.show_new_project = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if menu_item(ui, "Open Folder…", "").clicked() {
-                            self.open_folder_input = self.cwd().to_string_lossy().into_owned();
-                            self.show_open_folder = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if menu_item(ui, "Save", "Ctrl+S").clicked() {
-                            self.save_active();
-                            ui.close();
-                        }
-                        if menu_item(ui, "Save All", "").clicked() {
-                            self.save_all();
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("Edit", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "Find", "Ctrl+F").clicked() {
-                            self.find.open = true;
-                            self.find.focus = true;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Replace", "Ctrl+H").clicked() {
-                            self.find.open = true;
-                            self.find.focus = true;
-                            self.find.replace_open = true;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Format Document", "Shift+Alt+F").clicked() {
-                            self.format_document();
-                            ui.close();
-                        }
-                        if menu_item(ui, "Find in Files", "Ctrl+Shift+F").clicked() {
-                            self.activity = Activity::Search;
-                            self.sidebar_open = true;
-                            ui.close();
-                        }
-                        if let Some(active) = self.active.clone() {
-                            if menu_item(ui, "Copy Path", "").clicked() {
-                                ui.ctx().copy_text(active.to_string_lossy().into_owned());
-                                ui.close();
-                            }
-                            let rel = self
-                                .workspace
-                                .as_ref()
-                                .map(|w| w.rel_path(&active))
-                                .unwrap_or_default();
-                            if menu_item(ui, "Copy Relative Path", "").clicked() {
-                                ui.ctx().copy_text(rel);
-                                ui.close();
-                            }
-                        }
-                    });
-                    ui.menu_button("Selection", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "Select All", "Ctrl+A").clicked() {
-                            self.select_all_requested = true;
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("View", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "Command Palette…", "Ctrl+Shift+P").clicked() {
-                            self.palette_open = true;
-                            self.palette_query.clear();
-                            self.palette_selected = 0;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if menu_item(ui, "Explorer", "Ctrl+Shift+E").clicked() {
-                            self.activity = Activity::Explorer;
-                            self.sidebar_open = true;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Search", "Ctrl+Shift+F").clicked() {
-                            self.activity = Activity::Search;
-                            self.sidebar_open = true;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Source Control", "Ctrl+Shift+G").clicked() {
-                            self.activity = Activity::Git;
-                            self.sidebar_open = true;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Run", "").clicked() {
-                            self.activity = Activity::Debug;
-                            self.sidebar_open = true;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Extensions", "Ctrl+Shift+X").clicked() {
-                            self.activity = Activity::Extensions;
-                            self.sidebar_open = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if menu_item(ui, "Toggle Primary Side Bar", "Ctrl+B").clicked() {
-                            self.sidebar_open = !self.sidebar_open;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Toggle Panel", "Ctrl+J").clicked() {
-                            self.bottom_open = !self.bottom_open;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Split Editor Right", "Ctrl+\\").clicked() {
-                            self.split_open = !self.split_open;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Toggle Diff vs Saved", "").clicked() {
-                            self.diff_mode = !self.diff_mode;
-                            ui.close();
-                        }
-                        ui.separator();
-                        for (name, kind) in ThemeKind::all() {
-                            if ui
-                                .selectable_label(
-                                    self.extension_theme.is_none() && self.theme_kind == *kind,
-                                    *name,
-                                )
-                                .clicked()
-                            {
-                                self.select_theme(*kind);
-                                self.save_config();
-                                ui.close();
-                            }
-                        }
-                    });
-                    ui.menu_button("Go", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "Go to File…", "Ctrl+P").clicked() {
-                            self.palette_open = true;
-                            self.palette_query.clear();
-                            self.palette_selected = 0;
-                            ui.close();
-                        }
-                        if menu_item(ui, "Go to Line/Column…", "Ctrl+G").clicked() {
-                            self.goto_input.clear();
-                            self.show_goto = true;
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("Run", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "Start Debugging", "F5").clicked() {
-                            self.run_cargo("run");
-                            ui.close();
-                        }
-                        if menu_item(ui, "Run Without Debugging", "Ctrl+F5").clicked() {
-                            self.run_cargo("run");
-                            ui.close();
-                        }
-                        ui.separator();
-                        if menu_item(ui, "Run cargo check", "").clicked() {
-                            self.run_cargo("check");
-                            ui.close();
-                        }
-                        if menu_item(ui, "Run cargo test", "").clicked() {
-                            self.run_cargo("test");
-                            ui.close();
-                        }
-                        if menu_item(ui, "Run cargo clippy", "").clicked() {
-                            self.run_cargo("clippy");
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("Terminal", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "New Terminal", "Ctrl+`").clicked() {
-                            self.bottom_open = true;
-                            self.bottom_tab = BottomTab::Terminal;
-                            self.pty.new_session();
-                            ui.close();
-                        }
-                        if menu_item(ui, "Split Terminal", "").clicked() {
-                            self.bottom_open = true;
-                            self.bottom_tab = BottomTab::Terminal;
-                            self.pty.split_session();
-                            ui.close();
-                        }
-                        if menu_item(ui, "Kill Terminal", "").clicked() {
-                            if let Some(id) = self.pty.panes.target() {
-                                self.pty.kill(id);
-                            }
-                            ui.close();
-                        }
-                        if menu_item(ui, "Run Build Task…", "Ctrl+Shift+B").clicked() {
-                            self.run_cargo("build");
-                            ui.close();
-                        }
-                        ui.separator();
-                        if menu_item(ui, "Clear Terminal", "").clicked() {
-                            if let Some(id) = self.pty.panes.target() {
-                                self.pty.send(id, b"\x0c");
-                            }
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button("Help", |ui| {
-                        menu_style_accent(ui, &theme);
-                        if menu_item(ui, "About", "").clicked() {
-                            self.show_about = true;
-                            ui.close();
-                        }
-                    });
+                    self.menu_buttons(ui);
 
                     // Center command center: arrows + workspace search box.
                     let avail = ui.available_width();
@@ -1739,15 +1541,23 @@ impl OxideApp {
                         .clamp(240.0, 600.0)
                         .min(avail - right_reserve);
                     let pad = ((avail - right_reserve - box_w - 44.0) * 0.5).max(4.0);
-                    ui.add_space(pad);
+                    // Only the blank gaps can initiate a native window drag.
+                    // An overlapping drag target steals button releases on X11.
+                    title_drag_space(ui, pad);
 
                     let arrow_c = theme.gutter;
-                    let (ar, _) =
+                    let (ar, prev) =
                         ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
                     icons::codicon(ui.painter(), ar.center(), ci::ARROW_LEFT, 14.0, arrow_c);
-                    let (ar, _) =
+                    let (ar, next) =
                         ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
                     icons::codicon(ui.painter(), ar.center(), ci::ARROW_RIGHT, 14.0, arrow_c);
+                    if prev.on_hover_text("Previous Editor").clicked() {
+                        self.cycle_tab(true);
+                    }
+                    if next.on_hover_text("Next Editor").clicked() {
+                        self.cycle_tab(false);
+                    }
                     ui.add_space(6.0);
 
                     let folder = self.workspace_name();
@@ -1788,9 +1598,7 @@ impl OxideApp {
                         theme.dim,
                     );
                     if sresp.clicked() {
-                        self.palette_open = true;
-                        self.palette_query.clear();
-                        self.palette_selected = 0;
+                        self.quick_open();
                     }
                     sresp.on_hover_text("Search files, symbols, commands (Ctrl+P)");
 
@@ -1803,7 +1611,7 @@ impl OxideApp {
                             ci::LAYOUT_PANEL_OFF
                         };
                         if icons::icon_button(ui, g, "Toggle Panel (Ctrl+J)", &theme).clicked() {
-                            self.bottom_open = !self.bottom_open;
+                            self.toggle_panel();
                         }
                         let g = if self.sidebar_open {
                             ci::LAYOUT_SIDEBAR_LEFT
@@ -1815,6 +1623,7 @@ impl OxideApp {
                         {
                             self.sidebar_open = !self.sidebar_open;
                         }
+                        title_drag_space(ui, ui.available_width());
                     });
                 });
             });
@@ -1903,8 +1712,7 @@ impl OxideApp {
                         theme.status_fg,
                     );
                     if resp.clicked() {
-                        self.bottom_open = true;
-                        self.bottom_tab = BottomTab::Problems;
+                        self.show_panel(BottomTab::Problems);
                     }
                     resp.on_hover_text("Problems");
 
@@ -1927,6 +1735,34 @@ impl OxideApp {
                         bresp.on_hover_text("Notifications");
 
                         status_text(ui, &theme, lang.display(), "");
+                        if let Some(active) = self.active.clone() {
+                            if let Some(lsp) = self.lsp.status(&active) {
+                                let (glyph, label) = match lsp.state {
+                                    crate::lsp::State::Ready if self.lsp.busy(&active) => {
+                                        (ci::SYNC, lsp.name.to_string())
+                                    }
+                                    crate::lsp::State::Ready => (ci::CHECK, lsp.name.to_string()),
+                                    crate::lsp::State::Starting => (ci::SYNC, lsp.name.to_string()),
+                                    crate::lsp::State::Dead => {
+                                        (ci::WARNING, format!("{}: no language server", lsp.name))
+                                    }
+                                };
+                                if status_icon_text(ui, &theme, glyph, &label, &lsp.detail)
+                                    .clicked()
+                                {
+                                    if lsp.state == crate::lsp::State::Dead {
+                                        self.restart_language_server();
+                                        ctx.copy_text(lsp.detail.clone());
+                                        self.status(format!(
+                                            "{} (copied to clipboard)",
+                                            lsp.detail
+                                        ));
+                                    } else {
+                                        self.status(lsp.detail.clone());
+                                    }
+                                }
+                            }
+                        }
                         status_text(ui, &theme, "LF", "");
                         status_text(ui, &theme, "UTF-8", "");
                         status_text(ui, &theme, format!("Spaces: {}", self.tab_size), "");
@@ -1938,8 +1774,7 @@ impl OxideApp {
                         )
                         .clicked()
                         {
-                            self.goto_input.clear();
-                            self.show_goto = true;
+                            self.open_palette(":");
                         }
                     });
                 });
@@ -2269,6 +2104,10 @@ impl OxideApp {
                 .show(ctx, |ui| {
                     ui.label("VSIX file or extension folder:");
                     let input = ui.add(egui::TextEdit::singleline(&mut self.extension_path).desired_width(f32::INFINITY));
+                    ui.horizontal(|ui| {
+                        if ui.button("Browse VSIX…").clicked() { self.pick(Picker::Vsix); }
+                        if ui.button("Browse Folder…").clicked() { self.pick(Picker::ExtensionFolder); }
+                    });
                     ui.label("Loads JSON color themes directly from the package. Keep the package at this path for future sessions.");
                     if let Some(error) = &self.extension_error { ui.colored_label(theme.error, error); }
                     if primary_button(ui, "Load Extension", &theme).clicked()
@@ -2281,32 +2120,6 @@ impl OxideApp {
                 self.show_add_extension = false;
             }
         }
-        if self.show_open_folder {
-            let mut open = true;
-            egui::Window::new("Open Folder")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label("Folder path:");
-                    ui.text_edit_singleline(&mut self.open_folder_input);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Open", &theme).clicked() {
-                            let p = PathBuf::from(self.open_folder_input.trim());
-                            self.show_open_folder = false;
-                            self.open_folder(&p);
-                        }
-                        if secondary_button(ui, "Cancel", &theme).clicked() {
-                            self.show_open_folder = false;
-                        }
-                    });
-                });
-            if !open {
-                self.show_open_folder = false;
-            }
-        }
-
         if self.show_new_project {
             let mut open = true;
             egui::Window::new("New Rust Project")
@@ -2504,36 +2317,6 @@ impl OxideApp {
             }
         }
 
-        if self.show_goto {
-            let mut open = true;
-            egui::Window::new("Go to Line/Column")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label("Line number:");
-                    let resp = ui.text_edit_singleline(&mut self.goto_input);
-                    resp.request_focus();
-                    let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Go", &theme).clicked() || submit {
-                            if let Ok(n) = self.goto_input.trim().parse::<usize>() {
-                                if let Some(active) = self.active.clone() {
-                                    self.pending_goto = Some((active, n.max(1)));
-                                }
-                            }
-                            self.show_goto = false;
-                        }
-                        if secondary_button(ui, "Cancel", &theme).clicked() {
-                            self.show_goto = false;
-                        }
-                    });
-                });
-            if !open {
-                self.show_goto = false;
-            }
-        }
-
         if self.show_about {
             let mut open = true;
             egui::Window::new("About")
@@ -2566,14 +2349,6 @@ pub(crate) fn menu_style_accent(ui: &mut egui::Ui, theme: &Theme) {
     v.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
     v.widgets.active.weak_bg_fill = theme.accent;
     v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-}
-
-fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> egui::Response {
-    let btn = egui::Button::new(egui::RichText::new(label).size(13.0))
-        .shortcut_text(egui::RichText::new(shortcut).size(12.0))
-        .frame_when_inactive(false)
-        .min_size(egui::vec2(ui.available_width(), 22.0));
-    ui.add(btn)
 }
 
 fn text_w(ui: &egui::Ui, s: &str, size: f32) -> f32 {
@@ -2678,7 +2453,17 @@ fn secondary_button(ui: &mut egui::Ui, label: &str, theme: &Theme) -> egui::Resp
 }
 
 impl eframe::App for OxideApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        release_after_window_drag(ctx, raw_input);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.show_picker(frame);
+        // Menu clicks first release pointer focus. Apply the command after
+        // the popup closes so edits go to the active text widget.
+        if let Some(action) = self.menu_action.take() {
+            action(self);
+        }
         self.ensure_style(ctx);
         if !self.quit_confirmed
             && ctx.input(|i| i.viewport().close_requested())
@@ -2688,15 +2473,18 @@ impl eframe::App for OxideApp {
                 .is_some_and(|w| !w.dirty_paths().is_empty())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.palette_open = false;
             self.unsaved_action = Some(UnsavedAction::Quit);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.palette_open {
-            self.show_open_folder = false;
+        if self.palette_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.palette_open = false;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.palette_open {
             self.show_new_project = false;
             self.show_add_extension = false;
             self.confirm_delete = None;
             self.show_about = false;
-            self.show_goto = false;
             self.explorer_edit = None;
             self.unsaved_action = None;
             self.show_snippets = false;
@@ -2751,6 +2539,9 @@ impl eframe::App for OxideApp {
         }
         while let Some(res) = self.git.poll() {
             match res {
+                crate::git::GitResult::History { head, commits } => {
+                    self.git.accept_history(&head, commits);
+                }
                 crate::git::GitResult::Snapshot(s) => match *s {
                     Ok(snap) => {
                         self.git.last_error = None;
@@ -2762,7 +2553,7 @@ impl eframe::App for OxideApp {
                                 }
                             }
                         }
-                        self.git.snapshot = Some(snap);
+                        self.git.snapshot = Some(snap.into());
                     }
                     Err(e) => {
                         self.git.last_error = Some(e);
@@ -2851,6 +2642,16 @@ impl eframe::App for OxideApp {
             }
         }
         self.poll_diagnostics();
+        self.lsp.poll();
+        if self.lsp.diagnostics_version != self.lsp_diagnostics_seen {
+            self.lsp_diagnostics_seen = self.lsp.diagnostics_version;
+            self.merge_diagnostics();
+        }
+        {
+            let open: std::collections::HashSet<&Path> =
+                self.tabs.iter().map(PathBuf::as_path).collect();
+            self.lsp.retain_open(&open);
+        }
         self.update_title(ctx);
 
         self.show_menu(ctx);
@@ -2860,6 +2661,12 @@ impl eframe::App for OxideApp {
         crate::ui_editor::show(self, ctx);
         self.show_palette(ctx);
         self.show_dialogs(ctx);
+        if self.picker_task.is_some() {
+            egui::Modal::new(egui::Id::new("native-picker"))
+                .frame(egui::Frame::NONE)
+                .backdrop_color(egui::Color32::from_black_alpha(30))
+                .show(ctx, |_| {});
+        }
 
         // Opt-in UI regression captures use the app's framebuffer, never
         // the rest of the desktop. Production sessions have no capture timer.
@@ -2899,6 +2706,78 @@ impl eframe::App for OxideApp {
     }
 }
 
+fn title_drag_space(ui: &mut egui::Ui, width: f32) {
+    if width > 0.0 {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(width, ui.available_height()),
+            egui::Sense::drag(),
+        );
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|pos| rect.contains(pos))
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            ui.ctx().data_mut(|d| d.insert_temp(window_drag_id(), true));
+        }
+    }
+}
+
+fn window_drag_id() -> egui::Id {
+    egui::Id::new("oxide-native-window-drag")
+}
+
+/// A native window move (`StartDrag`) hands the pointer to the compositor,
+/// which keeps the button release: X11 window managers and Wayland
+/// compositors both do. egui would then believe the button is still held
+/// and swallow the next click on any header button. Once pointer events
+/// reach the app again, synthesize the missing release first.
+fn release_after_window_drag(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if !ctx.data(|d| d.get_temp::<bool>(window_drag_id()).unwrap_or(false)) {
+        return;
+    }
+    let mut pos = None;
+    let mut released = false;
+    for event in &raw.events {
+        match event {
+            egui::Event::PointerMoved(p) => {
+                pos.get_or_insert(*p);
+            }
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                ..
+            } => {
+                pos.get_or_insert(*p);
+                released |= !*pressed;
+                break;
+            }
+            egui::Event::PointerGone => {
+                pos.get_or_insert(egui::Pos2::ZERO);
+            }
+            _ => {}
+        }
+    }
+    let Some(pos) = pos else {
+        return;
+    };
+    ctx.data_mut(|d| d.remove_temp::<bool>(window_drag_id()));
+    if released || !ctx.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(pos);
+    raw.events.insert(
+        0,
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: raw.modifiers,
+        },
+    );
+}
+
 pub fn run(paths: Vec<PathBuf>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2912,4 +2791,111 @@ pub fn run(paths: Vec<PathBuf>) -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(OxideApp::new(cc, &paths)) as Box<dyn eframe::App>)),
     )
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+
+    #[test]
+    fn header_buttons_never_start_a_window_drag() {
+        let ctx = egui::Context::default();
+        let mut app = OxideApp::empty(&ctx);
+        app.bottom_tab = BottomTab::Problems;
+        theme::apply(&ctx, &app.theme, app.font_size);
+        let frame = |app: &mut OxideApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1366.0, 850.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.show_menu(ctx));
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::StartDrag))
+        };
+        frame(&mut app, vec![]);
+        let press = |app: &mut OxideApp, x, pressed| {
+            let pos = egui::pos2(x, 18.0);
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            )
+        };
+        let click = |app: &mut OxideApp, x| {
+            assert!(!press(app, x, true));
+            assert!(!press(app, x, false));
+        };
+        for open in [false, true] {
+            click(&mut app, 1342.);
+            assert_eq!(app.bottom_open, open);
+            click(&mut app, 1318.);
+            assert_eq!(app.sidebar_open, open);
+        }
+        for open in [true, false] {
+            click(&mut app, 26.);
+            assert_eq!(
+                egui::Popup::is_id_open(&ctx, egui::Id::new(("main-menu", "File"))),
+                open
+            );
+        }
+        assert!(press(&mut app, 520., true));
+    }
+
+    #[test]
+    fn first_header_click_after_window_drag_is_not_swallowed() {
+        let ctx = egui::Context::default();
+        let mut app = OxideApp::empty(&ctx);
+        app.bottom_tab = BottomTab::Problems;
+        theme::apply(&ctx, &app.theme, app.font_size);
+        let frame = |app: &mut OxideApp, events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1366.0, 850.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            eframe::App::raw_input_hook(app, &ctx, &mut input);
+            let _ = ctx.run(input, |ctx| app.show_menu(ctx));
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut app, vec![]);
+        // Press on blank title space: a native move starts and the
+        // compositor keeps the release.
+        let gap = egui::pos2(520.0, 18.0);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(gap), button(gap, true)],
+        );
+        // The pointer comes back over the panel toggle; one click toggles.
+        let toggle = egui::pos2(1342.0, 18.0);
+        let open = app.bottom_open;
+        frame(&mut app, vec![egui::Event::PointerMoved(toggle)]);
+        assert_eq!(
+            app.bottom_open, open,
+            "the synthetic release is not a click"
+        );
+        frame(&mut app, vec![button(toggle, true)]);
+        frame(&mut app, vec![button(toggle, false)]);
+        assert_eq!(app.bottom_open, !open);
+    }
 }

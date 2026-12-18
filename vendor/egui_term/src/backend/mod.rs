@@ -5,7 +5,7 @@ use alacritty_terminal::event::{
     Event, EventListener, Notify, OnResize, WindowSize,
 };
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Indexed, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{
     Selection, SelectionRange, SelectionType as AlacrittySelectionType,
@@ -15,13 +15,13 @@ use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{
     self, cell::Cell, test::TermSize, viewport_to_point, Term, TermMode,
 };
-use alacritty_terminal::{tty, Grid};
+use alacritty_terminal::tty;
 use egui::Modifiers;
 use settings::BackendSettings;
 use std::borrow::Cow;
 use std::cmp::min;
 use std::io::Result;
-use std::ops::{Index, RangeInclusive};
+use std::ops::RangeInclusive;
 use std::sync::mpsc::Sender;
 use std::sync::{mpsc, Arc};
 
@@ -177,14 +177,8 @@ impl TerminalBackend {
         let (event_sender, event_receiver) = mpsc::channel();
         let event_proxy = EventProxy(event_sender);
         let mut term = Term::new(config, &terminal_size, event_proxy.clone());
-        let initial_content = RenderableContent {
-            grid: term.grid().clone(),
-            selectable_range: None,
-            terminal_mode: *term.mode(),
-            terminal_size,
-            cursor: term.grid_mut().cursor_cell().clone(),
-            hovered_hyperlink: None,
-        };
+        let mut initial_content = RenderableContent::default();
+        initial_content.update(&mut term, terminal_size);
         let term = Arc::new(FairMutex::new(term));
         let pty_event_loop =
             EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
@@ -269,7 +263,7 @@ impl TerminalBackend {
         let content = self.last_content();
         let mut result = String::new();
         if let Some(range) = content.selectable_range {
-            for indexed in content.grid.display_iter() {
+            for indexed in &content.cells {
                 if range.contains(indexed.point) {
                     result.push(indexed.c);
                 }
@@ -281,17 +275,7 @@ impl TerminalBackend {
     pub fn sync(&mut self) -> &RenderableContent {
         let term = self.term.clone();
         let mut terminal = term.lock();
-        let selectable_range = match &terminal.selection {
-            Some(s) => s.to_range(&terminal),
-            None => None,
-        };
-
-        let cursor = terminal.grid_mut().cursor_cell().clone();
-        self.last_content.grid = terminal.grid().clone();
-        self.last_content.selectable_range = selectable_range;
-        self.last_content.cursor = cursor.clone();
-        self.last_content.terminal_mode = *terminal.mode();
-        self.last_content.terminal_size = self.size;
+        self.last_content.update(&mut terminal, self.size);
         self.last_content()
     }
 
@@ -320,9 +304,13 @@ impl TerminalBackend {
                     point,
                     &mut self.url_regex.clone(),
                 );
+                // A wrapped URL may extend beyond the visible rows.
+                self.last_content.hovered_url = self.last_content.hovered_hyperlink
+                    .as_ref().map(|range| terminal.bounds_to_string(*range.start(), *range.end()));
             },
             LinkAction::Clear => {
                 self.last_content.hovered_hyperlink = None;
+                self.last_content.hovered_url = None;
             },
             LinkAction::Open => {
                 self.open_link();
@@ -331,18 +319,7 @@ impl TerminalBackend {
     }
 
     fn open_link(&self) {
-        if let Some(range) = &self.last_content.hovered_hyperlink {
-            let start = range.start();
-            let end = range.end();
-
-            let mut url = String::from(self.last_content.grid.index(*start).c);
-            for indexed in self.last_content.grid.iter_from(*start) {
-                url.push(indexed.c);
-                if indexed.point == *end {
-                    break;
-                }
-            }
-
+        if let Some(url) = &self.last_content.hovered_url {
             open::that(url).unwrap_or_else(|_| {
                 panic!("link opening is failed");
             })
@@ -568,8 +545,12 @@ fn visible_regex_match_iter<'a>(
         .take_while(move |rm| rm.start().line <= viewport_end)
 }
 
+#[derive(Default)]
 pub struct RenderableContent {
-    pub grid: Grid<Cell>,
+    pub cells: Vec<Indexed<Cell>>,
+    pub display_offset: usize,
+    pub cursor_point: Point,
+    hovered_url: Option<String>,
     pub hovered_hyperlink: Option<RangeInclusive<Point>>,
     pub selectable_range: Option<SelectionRange>,
     pub cursor: Cell,
@@ -577,16 +558,22 @@ pub struct RenderableContent {
     pub terminal_size: TerminalSize,
 }
 
-impl Default for RenderableContent {
-    fn default() -> Self {
-        Self {
-            grid: Grid::new(0, 0, 0),
-            hovered_hyperlink: None,
-            selectable_range: None,
-            cursor: Cell::default(),
-            terminal_mode: TermMode::empty(),
-            terminal_size: TerminalSize::default(),
-        }
+impl RenderableContent {
+    fn update(&mut self, term: &mut Term<EventProxy>, size: TerminalSize) {
+        // Snapshot only the viewport under the PTY lock. Keep absolute points
+        // for selection, links and cursor positioning while scrolled back.
+        self.cursor = term.grid_mut().cursor_cell().clone();
+        self.cursor_point = term.grid().cursor.point;
+        let view = term.renderable_content();
+        self.display_offset = view.display_offset;
+        self.terminal_mode = view.mode;
+        self.selectable_range = view.selection;
+        self.terminal_size = size;
+        self.cells.clear();
+        self.cells.extend(view.display_iter.map(|cell| Indexed {
+            point: cell.point,
+            cell: cell.cell.clone(),
+        }));
     }
 }
 

@@ -33,6 +33,22 @@ pub enum Language {
     Sql,
     Xml,
     Dockerfile,
+    Scss,
+    Less,
+    Vue,
+    Svelte,
+    Astro,
+    Blade,
+    Makefile,
+    Lua,
+    Dart,
+    Groovy,
+    Properties,
+    Proto,
+    GraphQl,
+    Hcl,
+    Nix,
+    CMake,
 }
 
 impl Language {
@@ -64,17 +80,56 @@ impl Language {
             Language::Sql,
             Language::Xml,
             Language::Dockerfile,
+            Language::Scss,
+            Language::Less,
+            Language::Vue,
+            Language::Svelte,
+            Language::Astro,
+            Language::Blade,
+            Language::Makefile,
+            Language::Lua,
+            Language::Dart,
+            Language::Groovy,
+            Language::Properties,
+            Language::Proto,
+            Language::GraphQl,
+            Language::Hcl,
+            Language::Nix,
+            Language::CMake,
         ]
     }
 
     /// Detect the language from a file name or path.
     pub fn from_path(path: &str) -> Language {
         let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        if file == "Dockerfile" || file.starts_with("Dockerfile.") {
+        let lower = file.to_ascii_lowercase();
+        if lower == "dockerfile"
+            || lower == "containerfile"
+            || lower.starts_with("dockerfile.")
+            || lower.ends_with(".dockerfile")
+        {
             return Language::Dockerfile;
         }
-        if file == "Makefile" || file == "makefile" {
-            return Language::Shell;
+        match lower.as_str() {
+            "makefile" | "gnumakefile" => return Language::Makefile,
+            "jenkinsfile" => return Language::Groovy,
+            "gemfile" | "rakefile" | "podfile" | "fastfile" => return Language::Ruby,
+            "cmakelists.txt" => return Language::CMake,
+            "go.mod" | "go.sum" | "go.work" => return Language::Go,
+            ".env" | ".editorconfig" | ".npmrc" | ".gitconfig" => return Language::Properties,
+            ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" => return Language::Shell,
+            ".gitignore" | ".dockerignore" | ".helmignore" | ".prettierignore"
+            | ".eslintignore" => return Language::Shell,
+            _ => {}
+        }
+        if lower.starts_with(".env.") {
+            return Language::Properties;
+        }
+        if lower.ends_with(".blade.php") {
+            return Language::Blade;
+        }
+        if lower.ends_with(".gradle.kts") {
+            return Language::Kotlin;
         }
         match file
             .rsplit('.')
@@ -91,20 +146,43 @@ impl Language {
             "c" | "h" => Language::C,
             "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Language::Cpp,
             "cs" => Language::CSharp,
+            "m" => Language::C,
+            "mm" => Language::Cpp,
             "java" => Language::Java,
             "kt" | "kts" => Language::Kotlin,
             "swift" => Language::Swift,
             "rb" => Language::Ruby,
             "php" => Language::Php,
-            "html" | "htm" => Language::Html,
-            "css" | "scss" | "less" => Language::Css,
-            "json" | "jsonc" => Language::Json,
+            "html" | "htm" | "xhtml" | "ejs" | "hbs" | "handlebars" | "njk" | "twig" => {
+                Language::Html
+            }
+            "css" | "pcss" | "postcss" => Language::Css,
+            "scss" | "sass" => Language::Scss,
+            "less" => Language::Less,
+            "vue" => Language::Vue,
+            "svelte" => Language::Svelte,
+            "astro" => Language::Astro,
+            "json" | "jsonc" | "json5" | "webmanifest" | "babelrc" | "eslintrc" | "prettierrc" => {
+                Language::Json
+            }
             "toml" => Language::Toml,
-            "yaml" | "yml" => Language::Yaml,
-            "md" | "markdown" => Language::Markdown,
-            "sh" | "bash" | "zsh" | "fish" => Language::Shell,
-            "sql" => Language::Sql,
-            "xml" | "svg" | "xsd" => Language::Xml,
+            "yaml" | "yml" | "tpl" => Language::Yaml,
+            "md" | "markdown" | "mdx" => Language::Markdown,
+            "sh" | "bash" | "zsh" | "fish" | "ksh" => Language::Shell,
+            "sql" | "psql" | "mysql" => Language::Sql,
+            "xml" | "svg" | "xsd" | "xsl" | "xslt" | "plist" | "csproj" | "pom" | "dtd"
+            | "wsdl" | "xaml" => Language::Xml,
+            "mk" | "mak" => Language::Makefile,
+            "lua" => Language::Lua,
+            "dart" => Language::Dart,
+            "groovy" | "gradle" | "gvy" | "jenkinsfile" => Language::Groovy,
+            "properties" | "ini" | "cfg" | "conf" | "env" | "editorconfig" => Language::Properties,
+            "proto" => Language::Proto,
+            "graphql" | "gql" | "graphqls" => Language::GraphQl,
+            "tf" | "tfvars" | "hcl" | "nomad" => Language::Hcl,
+            "nix" => Language::Nix,
+            "cmake" => Language::CMake,
+            "qml" => Language::JavaScript,
             _ => Language::Plain,
         }
     }
@@ -135,6 +213,22 @@ impl Language {
             Language::Sql => "SQL",
             Language::Xml => "XML",
             Language::Dockerfile => "Dockerfile",
+            Language::Scss => "SCSS",
+            Language::Less => "Less",
+            Language::Vue => "Vue",
+            Language::Svelte => "Svelte",
+            Language::Astro => "Astro",
+            Language::Blade => "Blade",
+            Language::Makefile => "Makefile",
+            Language::Lua => "Lua",
+            Language::Dart => "Dart",
+            Language::Groovy => "Groovy",
+            Language::Properties => "Properties",
+            Language::Proto => "Protocol Buffers",
+            Language::GraphQl => "GraphQL",
+            Language::Hcl => "HCL",
+            Language::Nix => "Nix",
+            Language::CMake => "CMake",
         }
     }
 
@@ -165,7 +259,44 @@ impl Language {
             Language::Sql => "Sq",
             Language::Xml => "</",
             Language::Dockerfile => "Dk",
+            Language::Scss => "Sc",
+            Language::Less => "Le",
+            Language::Vue => "Vu",
+            Language::Svelte => "Sv",
+            Language::Astro => "As",
+            Language::Blade => "Bl",
+            Language::Makefile => "Mk",
+            Language::Lua => "Lu",
+            Language::Dart => "Da",
+            Language::Groovy => "Gr",
+            Language::Properties => "=",
+            Language::Proto => "Pb",
+            Language::GraphQl => "Gq",
+            Language::Hcl => "Tf",
+            Language::Nix => "Nx",
+            Language::CMake => "Cm",
         }
+    }
+
+    /// Markup languages: `<tag attr=...>` names get tag/attribute colors.
+    pub fn is_markup(self) -> bool {
+        matches!(
+            self,
+            Language::Html
+                | Language::Xml
+                | Language::Vue
+                | Language::Svelte
+                | Language::Astro
+                | Language::Blade
+        )
+    }
+
+    /// Key/value formats whose leading key gets a key color.
+    pub fn has_line_keys(self) -> bool {
+        matches!(
+            self,
+            Language::Yaml | Language::Properties | Language::Toml | Language::Makefile
+        )
     }
 
     /// Line-comment prefixes, in priority order.
@@ -176,8 +307,16 @@ impl Language {
             | Language::Shell
             | Language::Yaml
             | Language::Toml
-            | Language::Dockerfile => &["#"],
-            Language::Sql | Language::Markdown => &["--"],
+            | Language::Dockerfile
+            | Language::Makefile
+            | Language::GraphQl
+            | Language::Nix
+            | Language::CMake => &["#"],
+            Language::Properties => &["#", ";", "!"],
+            Language::Hcl => &["#", "//"],
+            Language::Php | Language::Blade => &["//", "#"],
+            Language::Sql | Language::Lua => &["--"],
+            Language::Markdown | Language::Html | Language::Xml | Language::Css => &[],
             Language::CSharp => &["///", "//"],
             _ => &["//"],
         }
@@ -187,9 +326,22 @@ impl Language {
     pub fn block_comment(self) -> Option<(&'static str, &'static str)> {
         match self {
             Language::Python => Some(("'''", "'''")),
-            Language::Html | Language::Xml => Some(("<!--", "-->")),
-            Language::Css => Some(("/*", "*/")),
-            Language::Markdown | Language::Yaml | Language::Toml | Language::Shell => None,
+            Language::Html
+            | Language::Xml
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro
+            | Language::Markdown => Some(("<!--", "-->")),
+            Language::Blade => Some(("{{--", "--}}")),
+            Language::Lua => Some(("--[[", "]]")),
+            Language::Css | Language::Scss | Language::Less => Some(("/*", "*/")),
+            Language::Yaml
+            | Language::Toml
+            | Language::Shell
+            | Language::Makefile
+            | Language::Properties
+            | Language::GraphQl
+            | Language::CMake => None,
             Language::Plain | Language::Json | Language::Dockerfile => None,
             _ => Some(("/*", "*/")),
         }
@@ -211,7 +363,11 @@ impl Language {
                 "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
                 "try", "while", "with", "yield", "True", "False", "None",
             ],
-            Language::JavaScript | Language::TypeScript => &[
+            Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro => &[
                 "await",
                 "break",
                 "case",
@@ -261,6 +417,19 @@ impl Language {
                 "as",
                 "from",
                 "of",
+                "async",
+                "static",
+                "get",
+                "set",
+                "private",
+                "protected",
+                "public",
+                "declare",
+                "keyof",
+                "satisfies",
+                "template",
+                "script",
+                "style",
             ],
             Language::Go => &[
                 "break",
@@ -495,6 +664,31 @@ impl Language {
                 "while",
                 "true",
                 "false",
+                "when",
+                "override",
+                "open",
+                "suspend",
+                "companion",
+                "sealed",
+                "internal",
+                "lateinit",
+                "init",
+                "typealias",
+                "inner",
+                "by",
+                "where",
+                "out",
+                "vararg",
+                "reified",
+                "inline",
+                "operator",
+                "infix",
+                "tailrec",
+                "constructor",
+                "annotation",
+                "record",
+                "permits",
+                "yield",
             ],
             Language::Swift => &[
                 "associatedtype",
@@ -546,7 +740,7 @@ impl Language {
                 "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef",
                 "unless", "until", "when", "while", "yield",
             ],
-            Language::Php => &[
+            Language::Php | Language::Blade => &[
                 "abstract",
                 "and",
                 "as",
@@ -615,10 +809,24 @@ impl Language {
                 "false",
                 "null",
             ],
-            Language::Html | Language::Xml => &[
-                "div", "span", "html", "head", "body", "script", "style", "link",
-            ],
-            Language::Css => &[
+            Language::Css | Language::Scss | Language::Less => &[
+                "@media",
+                "@import",
+                "@use",
+                "@forward",
+                "@mixin",
+                "@include",
+                "@extend",
+                "@if",
+                "@else",
+                "@each",
+                "@for",
+                "@function",
+                "@return",
+                "@keyframes",
+                "@font-face",
+                "!important",
+                "!default",
                 "color",
                 "background",
                 "margin",
@@ -631,6 +839,294 @@ impl Language {
                 "width",
                 "height",
                 "font",
+            ],
+            Language::Dockerfile => &[
+                "FROM",
+                "RUN",
+                "CMD",
+                "LABEL",
+                "MAINTAINER",
+                "EXPOSE",
+                "ENV",
+                "ADD",
+                "COPY",
+                "ENTRYPOINT",
+                "VOLUME",
+                "USER",
+                "WORKDIR",
+                "ARG",
+                "ONBUILD",
+                "STOPSIGNAL",
+                "HEALTHCHECK",
+                "SHELL",
+                "AS",
+            ],
+            Language::Makefile => &[
+                "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "-include",
+                "sinclude", "define", "endef", "export", "unexport", "override", "private",
+                "vpath",
+            ],
+            Language::Lua => &[
+                "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto",
+                "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
+                "until", "while", "self", "require",
+            ],
+            Language::Dart => &[
+                "abstract",
+                "as",
+                "assert",
+                "async",
+                "await",
+                "base",
+                "break",
+                "case",
+                "catch",
+                "class",
+                "const",
+                "continue",
+                "covariant",
+                "default",
+                "deferred",
+                "do",
+                "dynamic",
+                "else",
+                "enum",
+                "export",
+                "extends",
+                "extension",
+                "external",
+                "factory",
+                "false",
+                "final",
+                "finally",
+                "for",
+                "get",
+                "hide",
+                "if",
+                "implements",
+                "import",
+                "in",
+                "interface",
+                "is",
+                "late",
+                "library",
+                "mixin",
+                "new",
+                "null",
+                "on",
+                "operator",
+                "part",
+                "required",
+                "rethrow",
+                "return",
+                "sealed",
+                "set",
+                "show",
+                "static",
+                "super",
+                "switch",
+                "sync",
+                "this",
+                "throw",
+                "true",
+                "try",
+                "typedef",
+                "var",
+                "void",
+                "when",
+                "while",
+                "with",
+                "yield",
+            ],
+            Language::Groovy => &[
+                "as",
+                "assert",
+                "break",
+                "case",
+                "catch",
+                "class",
+                "const",
+                "continue",
+                "def",
+                "default",
+                "do",
+                "else",
+                "enum",
+                "extends",
+                "false",
+                "final",
+                "finally",
+                "for",
+                "if",
+                "implements",
+                "import",
+                "in",
+                "instanceof",
+                "interface",
+                "new",
+                "null",
+                "package",
+                "private",
+                "protected",
+                "public",
+                "return",
+                "static",
+                "super",
+                "switch",
+                "this",
+                "throw",
+                "throws",
+                "trait",
+                "true",
+                "try",
+                "var",
+                "void",
+                "while",
+                "plugins",
+                "dependencies",
+                "repositories",
+                "android",
+                "buildscript",
+                "allprojects",
+                "subprojects",
+                "task",
+                "apply",
+                "implementation",
+                "api",
+                "compileOnly",
+                "runtimeOnly",
+                "testImplementation",
+                "pipeline",
+                "agent",
+                "stages",
+                "stage",
+                "steps",
+                "sh",
+                "environment",
+                "post",
+            ],
+            Language::Proto => &[
+                "syntax",
+                "edition",
+                "package",
+                "import",
+                "option",
+                "message",
+                "enum",
+                "service",
+                "rpc",
+                "returns",
+                "stream",
+                "repeated",
+                "optional",
+                "required",
+                "oneof",
+                "map",
+                "reserved",
+                "extend",
+                "extensions",
+                "to",
+                "max",
+                "public",
+                "weak",
+                "true",
+                "false",
+                "double",
+                "float",
+                "int32",
+                "int64",
+                "uint32",
+                "uint64",
+                "sint32",
+                "sint64",
+                "fixed32",
+                "fixed64",
+                "sfixed32",
+                "sfixed64",
+                "bool",
+                "string",
+                "bytes",
+            ],
+            Language::GraphQl => &[
+                "query",
+                "mutation",
+                "subscription",
+                "fragment",
+                "on",
+                "type",
+                "interface",
+                "union",
+                "enum",
+                "input",
+                "scalar",
+                "schema",
+                "extend",
+                "directive",
+                "implements",
+                "repeatable",
+                "true",
+                "false",
+                "null",
+            ],
+            Language::Hcl => &[
+                "resource",
+                "data",
+                "variable",
+                "output",
+                "module",
+                "provider",
+                "locals",
+                "terraform",
+                "backend",
+                "required_providers",
+                "for",
+                "for_each",
+                "in",
+                "if",
+                "count",
+                "depends_on",
+                "lifecycle",
+                "dynamic",
+                "content",
+                "true",
+                "false",
+                "null",
+            ],
+            Language::Nix => &[
+                "let", "in", "with", "rec", "inherit", "if", "then", "else", "assert", "import",
+                "or", "true", "false", "null",
+            ],
+            Language::CMake => &[
+                "if",
+                "elseif",
+                "else",
+                "endif",
+                "foreach",
+                "endforeach",
+                "while",
+                "endwhile",
+                "function",
+                "endfunction",
+                "macro",
+                "endmacro",
+                "return",
+                "set",
+                "unset",
+                "option",
+                "project",
+                "add_executable",
+                "add_library",
+                "add_subdirectory",
+                "target_link_libraries",
+                "target_include_directories",
+                "target_compile_options",
+                "target_compile_definitions",
+                "find_package",
+                "include",
+                "include_directories",
+                "cmake_minimum_required",
+                "message",
+                "install",
             ],
             Language::Shell => &[
                 "if", "then", "else", "elif", "fi", "case", "esac", "for", "in", "while", "until",
@@ -648,9 +1144,9 @@ impl Language {
         }
     }
 
-    /// Whether keyword matching is case-insensitive (SQL).
+    /// Whether keyword matching is case-insensitive (SQL, CMake commands).
     pub fn keywords_case_insensitive(self) -> bool {
-        matches!(self, Language::Sql)
+        matches!(self, Language::Sql | Language::CMake)
     }
 }
 
@@ -669,6 +1165,47 @@ mod tests {
         assert_eq!(Language::from_path("query.sql"), Language::Sql);
         assert_eq!(Language::from_path("Dockerfile"), Language::Dockerfile);
         assert_eq!(Language::from_path("noext"), Language::Plain);
+    }
+
+    #[test]
+    fn detects_web_backend_and_build_files() {
+        for (path, lang) in [
+            ("web/App.vue", Language::Vue),
+            ("src/routes/+page.svelte", Language::Svelte),
+            ("src/pages/index.astro", Language::Astro),
+            ("styles/main.scss", Language::Scss),
+            ("theme.less", Language::Less),
+            ("resources/views/home.blade.php", Language::Blade),
+            ("app/Http/Kernel.php", Language::Php),
+            ("Makefile", Language::Makefile),
+            ("rules.mk", Language::Makefile),
+            ("Containerfile", Language::Dockerfile),
+            ("docker/web.Dockerfile", Language::Dockerfile),
+            ("Dockerfile.prod", Language::Dockerfile),
+            ("build.gradle", Language::Groovy),
+            ("build.gradle.kts", Language::Kotlin),
+            ("Jenkinsfile", Language::Groovy),
+            ("Main.kt", Language::Kotlin),
+            ("Main.java", Language::Java),
+            ("go.mod", Language::Go),
+            ("prosody.cfg.lua", Language::Lua),
+            ("lib/main.dart", Language::Dart),
+            ("gradle.properties", Language::Properties),
+            (".env", Language::Properties),
+            (".env.production", Language::Properties),
+            ("api.proto", Language::Proto),
+            ("schema.graphql", Language::GraphQl),
+            ("main.tf", Language::Hcl),
+            ("flake.nix", Language::Nix),
+            ("CMakeLists.txt", Language::CMake),
+            ("docs/intro.mdx", Language::Markdown),
+            ("views/index.ejs", Language::Html),
+            ("templates/_helpers.tpl", Language::Yaml),
+            ("docker-compose.yml", Language::Yaml),
+            ("Chart.yaml", Language::Yaml),
+        ] {
+            assert_eq!(Language::from_path(path), lang, "{path}");
+        }
     }
 
     #[test]

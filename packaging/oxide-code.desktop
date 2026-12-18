@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=OxideCode
-Comment=Native Rust code editor
+Comment=Native code editor with language server IntelliSense
 Exec=oxide-code %F
 Icon=oxide-code
 Terminal=false
 Categories=Development;IDE;TextEditor;
-MimeType=text/plain;text/x-rust;
+MimeType=text/plain;text/x-rust;text/x-go;text/x-java;text/x-kotlin;text/x-php;application/x-php;text/javascript;application/javascript;application/typescript;text/x-typescript;text/html;text/css;text/x-scss;application/json;application/x-yaml;text/x-yaml;text/x-makefile;text/x-dockerfile;text/markdown;text/x-python;text/x-shellscript;text/x-lua;application/xml;application/toml;
 StartupWMClass=oxide-code
