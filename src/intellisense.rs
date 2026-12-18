@@ -1234,6 +1234,7 @@ fn hover(
     .gap(4.0)
     .show(|ui| {
         ui.set_max_width(560.0);
+        ui.set_max_height(420.0);
         for (severity, message) in &diag {
             ui.horizontal_top(|ui| {
                 let glyph = match severity {
@@ -1343,6 +1344,9 @@ fn show_popup(
                 .inner_margin(egui::Margin::same(4))
                 .show(ui, |ui| {
                     ui.set_width(list_w);
+                    // An Area lays out inside last frame's size, so a list
+                    // that grew (3 rows -> 12) would stay clipped without this.
+                    ui.set_max_height(rows as f32 * ROW_H);
                     egui::ScrollArea::vertical()
                         .max_height(rows as f32 * ROW_H)
                         .auto_shrink([false, true])
@@ -1440,6 +1444,7 @@ fn show_popup(
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             ui.set_max_width(doc_w);
+                            ui.set_max_height(300.0);
                             egui::ScrollArea::vertical()
                                 .max_height(300.0)
                                 .show(ui, |ui| {
@@ -1566,6 +1571,7 @@ fn show_signature(
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.set_max_width(620.0);
+                    ui.set_max_height(200.0);
                     ui.label(job);
                     let first = doc.lines().next().unwrap_or("").trim();
                     if !first.is_empty() {

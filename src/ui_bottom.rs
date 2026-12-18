@@ -503,12 +503,7 @@ fn problem_row(
     p.text(
         egui::pos2(msg_g.right() + 8.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        format!(
-            " rustc({}) [Ln {}, Col {}]",
-            d.code.as_deref().unwrap_or("rustc"),
-            d.line,
-            d.col
-        ),
+        format!(" {} [Ln {}, Col {}]", d.origin(), d.line, d.col),
         egui::FontId::proportional(11.0),
         theme.dim,
     );

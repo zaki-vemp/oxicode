@@ -150,38 +150,114 @@ pub fn markup_to_text(value: &serde_json::Value) -> String {
     clean_markdown(&text)
 }
 
-/// Drop Markdown fences and escapes; keep the text.
+/// Drop Markdown fences, rules, links, emphasis and escapes; keep the
+/// text. Code inside fences is kept as written. Runs of blank lines
+/// collapse to one.
 fn clean_markdown(text: &str) -> String {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
     for line in text.lines() {
         let t = line.trim_start();
         if t.starts_with("```") {
+            in_fence = !in_fence;
             continue;
         }
-        if t == "---" || t == "***" {
-            out.push(String::new());
-            continue;
-        }
-        out.push(
-            line.replace("\\_", "_")
+        let line = if in_fence {
+            line.to_string()
+        } else if t == "---" || t == "***" || t == "___" {
+            String::new()
+        } else {
+            clean_inline(line)
+                .replace("\\_", "_")
                 .replace("\\*", "*")
                 .replace("\\<", "<")
                 .replace("\\>", ">")
-                .replace("&nbsp;", " "),
-        );
+                .replace("&nbsp;", " ")
+        };
+        let blank = line.trim().is_empty();
+        if blank && out.last().is_none_or(|l| l.trim().is_empty()) {
+            continue;
+        }
+        out.push(line);
     }
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
     }
-    while out.first().is_some_and(|l| l.trim().is_empty()) {
-        out.remove(0);
-    }
     out.join("\n")
+}
+
+/// `[text](url)` becomes `text`; inline code ticks and `*`/`**`
+/// emphasis markers are dropped. Escaped characters stay for the caller.
+fn clean_inline(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '[' {
+            if let Some(close) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let end = i + 1 + close;
+                if chars.get(end + 1) == Some(&'(') {
+                    if let Some(paren) = chars[end + 2..].iter().position(|&c| c == ')') {
+                        out.extend(chars[i + 1..end].iter().filter(|&&c| c != '`'));
+                        i = end + 3 + paren;
+                        continue;
+                    }
+                }
+            }
+        }
+        if c == '`' {
+            i += 1;
+            continue;
+        }
+        // Emphasis: a `*` touching a word on one side. A bullet "* " or a
+        // lone " * " (multiplication) is kept.
+        if c == '*' {
+            let prev = i.checked_sub(1).map(|p| chars[p]);
+            let next = chars.get(i + 1).copied();
+            let solid = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+            let bullet = prev.is_none_or(char::is_whitespace)
+                && next.is_some_and(char::is_whitespace)
+                && out.trim().is_empty();
+            if !bullet && (solid(prev) || solid(next)) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_markdown_reads_as_plain_text() {
+        let md = "```go\nfunc strings.ToUpper(s string) string\n```\n\n---\n\nToUpper returns *s* with `Unicode` letters.\n\n\n---\n\n[`strings.ToUpper` on pkg.go.dev](https://pkg.go.dev/strings#ToUpper)";
+        assert_eq!(
+            clean_markdown(md),
+            "func strings.ToUpper(s string) string\n\nToUpper returns s with Unicode letters.\n\nstrings.ToUpper on pkg.go.dev"
+        );
+        assert_eq!(
+            clean_inline("*@param* `index` - a * b"),
+            "@param index - a * b"
+        );
+        assert_eq!(clean_inline("* item **bold**"), "* item bold");
+        // Code in fences keeps its stars and ticks.
+        assert_eq!(
+            clean_markdown("```\nlet p = *ptr; `x`\n```"),
+            "let p = *ptr; `x`"
+        );
+    }
 
     #[test]
     fn utf16_round_trip_with_astral_chars() {

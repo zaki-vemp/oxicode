@@ -23,9 +23,22 @@ pub struct Diagnostic {
     pub message: String,
     pub severity: Severity,
     pub code: Option<String>,
+    /// Who reported it: "rustc" for cargo output, else the language
+    /// server's `source` (e.g. "ts", "eslint", "go").
+    pub source: Option<String>,
 }
 
 impl Diagnostic {
+    /// `source(code)`, as VS Code shows it beside the message.
+    pub fn origin(&self) -> String {
+        match (&self.source, &self.code) {
+            (Some(s), Some(c)) => format!("{s}({c})"),
+            (Some(s), None) => s.clone(),
+            (None, Some(c)) => c.clone(),
+            (None, None) => String::new(),
+        }
+    }
+
     #[allow(dead_code)]
     pub fn summary(&self) -> String {
         match &self.code {
@@ -109,6 +122,7 @@ pub fn parse_cargo_json(output: &str) -> Vec<Diagnostic> {
                 message: first_line(&text),
                 severity,
                 code,
+                source: Some("rustc".into()),
             });
         }
     }
@@ -144,6 +158,7 @@ pub fn parse_human(output: &str) -> Vec<Diagnostic> {
                         message: msg,
                         severity: sev,
                         code,
+                        source: Some("rustc".into()),
                     });
                 }
             }
@@ -189,6 +204,24 @@ fn first_line(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn origin_names_the_reporter() {
+        let mut d = Diagnostic {
+            file: "a.ts".into(),
+            line: 1,
+            col: 1,
+            message: "m".into(),
+            severity: Severity::Error,
+            code: Some("2339".into()),
+            source: Some("ts".into()),
+        };
+        assert_eq!(d.origin(), "ts(2339)");
+        d.code = None;
+        assert_eq!(d.origin(), "ts");
+        d.source = None;
+        assert_eq!(d.origin(), "");
+    }
 
     #[test]
     fn parses_cargo_json_messages() {

@@ -1118,10 +1118,6 @@ impl OxideApp {
                     2 => Severity::Warning,
                     _ => Severity::Info,
                 };
-                let message = match &d.source {
-                    Some(source) => format!("{} ({source})", d.message),
-                    None => d.message.clone(),
-                };
                 let duplicate = all.iter().any(|b| {
                     b.file == file && b.line == d.start.0 as usize + 1 && b.message == d.message
                 });
@@ -1130,9 +1126,10 @@ impl OxideApp {
                         file: file.clone(),
                         line: d.start.0 as usize + 1,
                         col: d.start.1 as usize + 1,
-                        message,
+                        message: d.message.clone(),
                         severity,
                         code: d.code.clone(),
+                        source: d.source.clone(),
                     });
                 }
             }
