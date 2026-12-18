@@ -173,7 +173,7 @@ impl OxideApp {
         self.save_config();
     }
 
-    pub(super) fn recent_menu(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn recent_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_max_width(440.0);
         ui.set_min_width(255.0);
         menu_style_accent(ui, &self.theme);

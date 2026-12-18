@@ -77,6 +77,8 @@ struct SavedConfig {
     check_on_save: Option<bool>,
     minimap_enabled: Option<bool>,
     gitlens_blame: Option<bool>,
+    layout: Option<String>,
+    inspector_open: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -106,6 +108,8 @@ pub struct OxideApp {
     pub cursor: (usize, usize),
     pub activity: Activity,
     pub sidebar_open: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: crate::horizon::InspectorTab,
     pub bottom_open: bool,
     pub bottom_tab: BottomTab,
     pub split_open: bool,
@@ -150,15 +154,19 @@ pub struct OxideApp {
     diag_rx: Option<Receiver<Vec<Diagnostic>>>,
     pub diag_busy: bool,
     pub theme_kind: ThemeKind,
+    pub layout: crate::studio::UiLayout,
+    /// First painted frame, for the Studio entrance.
+    pub started: Instant,
+    entered: bool,
     pub theme: Theme,
-    applied_style: Option<(ThemeKind, u32, Option<String>)>,
+    applied_style: Option<(ThemeKind, u32, Option<String>, crate::studio::UiLayout)>,
     pub font_size: f32,
     pub tab_size: usize,
     pub format_on_save: bool,
     pub check_on_save: bool,
     picker: Option<Picker>,
     picker_task: Option<files::PickerTask>,
-    recent: Vec<PathBuf>,
+    pub(crate) recent: Vec<PathBuf>,
     chord_start: Option<Instant>,
     menu_action: Option<fn(&mut Self)>,
     pub show_new_project: bool,
@@ -180,7 +188,7 @@ pub struct OxideApp {
     pub pending_col: Option<usize>,
     pub pending_selection: Option<(PathBuf, std::ops::Range<usize>)>,
     pub status_msg: String,
-    status_until: Option<Instant>,
+    pub(crate) status_until: Option<Instant>,
     pub pending_goto: Option<(PathBuf, usize)>,
     pub confirm_delete: Option<PathBuf>,
     pub select_all_requested: bool,
@@ -219,6 +227,11 @@ impl OxideApp {
     pub fn select_theme(&mut self, kind: ThemeKind) {
         self.theme_kind = kind;
         self.extension_theme = None;
+        self.save_config();
+    }
+
+    pub fn set_layout(&mut self, layout: crate::studio::UiLayout) {
+        self.layout = layout;
         self.save_config();
     }
 
@@ -311,6 +324,8 @@ impl OxideApp {
             cursor: (1, 1),
             activity: Activity::Explorer,
             sidebar_open: true,
+            inspector_open: true,
+            inspector_tab: crate::horizon::InspectorTab::Git,
             bottom_open: true,
             bottom_tab: BottomTab::Terminal,
             split_open: false,
@@ -357,6 +372,9 @@ impl OxideApp {
             diag_rx: None,
             diag_busy: false,
             theme_kind: ThemeKind::DarkModern,
+            layout: crate::studio::UiLayout::Classic,
+            started: Instant::now(),
+            entered: false,
             theme: ThemeKind::DarkModern.colors(),
             applied_style: None,
             font_size: 14.0,
@@ -401,7 +419,36 @@ impl OxideApp {
 
     pub fn new(cc: &eframe::CreationContext<'_>, paths: &[PathBuf]) -> Self {
         let mut app = Self::empty(&cc.egui_ctx);
+        // New installs start in the Horizon layout with Oxide Carbon; a saved
+        // config keeps the user's own choice.
+        app.layout = crate::studio::UiLayout::Horizon;
+        app.theme_kind = ThemeKind::OxideCarbon;
         let last_folder = app.load_config();
+        // Screenshot and demo hooks.
+        if let Some(layout) = std::env::var("OXIDE_LAYOUT")
+            .ok()
+            .and_then(|v| crate::studio::UiLayout::parse(&v))
+        {
+            app.layout = layout;
+        }
+        if let Ok(insp) = std::env::var("OXIDE_INSPECTOR") {
+            let v = insp.trim().to_ascii_lowercase();
+            if v == "off" || v == "false" || v == "0" {
+                app.inspector_open = false;
+            } else if let Some(tab) = crate::horizon::InspectorTab::parse(&v) {
+                app.inspector_tab = tab;
+                app.inspector_open = true;
+            }
+        }
+        if std::env::var_os("OXIDE_HIDE_SIDEBAR").is_some() {
+            app.sidebar_open = false;
+        }
+        if let Ok(name) = std::env::var("OXIDE_THEME") {
+            if let Some((_, kind)) = ThemeKind::all().iter().find(|(n, _)| *n == name) {
+                app.theme_kind = *kind;
+                app.extension_theme = None;
+            }
+        }
         if std::env::var_os("OXIDE_IMPORT_VSCODE").is_some() {
             app.import_vscode_extensions();
         }
@@ -454,9 +501,18 @@ impl OxideApp {
                 "search" => Activity::Search,
                 "debug" => Activity::Debug,
                 "extensions" => Activity::Extensions,
+                "settings" => Activity::Settings,
                 _ => Activity::Explorer,
             };
             app.sidebar_open = true;
+            if app.layout.is_horizon() && app.activity == Activity::Git {
+                app.inspector_tab = crate::horizon::InspectorTab::Git;
+                app.inspector_open = true;
+            }
+        }
+        if let Ok(q) = std::env::var("OXIDE_PALETTE") {
+            app.open_palette(if q == "1" { "" } else { &q });
+            app.refresh_file_list();
         }
         if let Ok(tab) = std::env::var("OXIDE_BOTTOM") {
             app.bottom_open = true;
@@ -468,12 +524,19 @@ impl OxideApp {
             };
         }
 
-        theme::apply(&cc.egui_ctx, &app.theme, app.font_size);
+        theme::apply(
+            &cc.egui_ctx,
+            &app.theme,
+            app.font_size,
+            app.layout.is_elevated(),
+        );
         app.applied_style = Some((
             app.theme_kind,
             app.font_size.to_bits(),
             app.extension_theme.clone(),
+            app.layout,
         ));
+        app.started = Instant::now();
         app
     }
 
@@ -1235,6 +1298,10 @@ impl OxideApp {
         if let Some(path) = std::env::var_os("OXIDE_CONFIG_DIR") {
             return Some(PathBuf::from(path).join("config.json"));
         }
+        // Unit tests open folders too; they must never touch the user's file.
+        if cfg!(test) {
+            return None;
+        }
         #[cfg(target_os = "macos")]
         let base = std::env::var("HOME")
             .ok()
@@ -1275,6 +1342,16 @@ impl OxideApp {
         if let Some(value) = cfg.gitlens_blame {
             self.gitlens_blame = value;
         }
+        if let Some(layout) = cfg
+            .layout
+            .as_deref()
+            .and_then(crate::studio::UiLayout::parse)
+        {
+            self.layout = layout;
+        }
+        if let Some(value) = cfg.inspector_open {
+            self.inspector_open = value;
+        }
         for path in cfg.extensions {
             match crate::extensions::load(&path) {
                 Ok(extension) => self.extensions.push(extension),
@@ -1305,6 +1382,8 @@ impl OxideApp {
             check_on_save: Some(self.check_on_save),
             minimap_enabled: Some(self.minimap_enabled),
             gitlens_blame: Some(self.gitlens_blame),
+            layout: Some(self.layout.key().to_string()),
+            inspector_open: Some(self.inspector_open),
         };
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
             let _ = std::fs::write(path, text);
@@ -1316,10 +1395,11 @@ impl OxideApp {
             self.theme_kind,
             self.font_size.to_bits(),
             self.extension_theme.clone(),
+            self.layout,
         );
         if self.applied_style.as_ref() != Some(&key) {
             self.theme = self.selected_theme_colors();
-            theme::apply(ctx, &self.theme, self.font_size);
+            theme::apply(ctx, &self.theme, self.font_size, self.layout.is_elevated());
             self.applied_style = Some(key);
         }
     }
@@ -1418,6 +1498,19 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("Theme", "Preferences: Color Theme -> Tokyo Night", ""),
     ("Theme", "Preferences: Color Theme -> Catppuccin Mocha", ""),
     ("Theme", "Preferences: Color Theme -> Monokai", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Carbon", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Alabaster", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Blueprint", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Ember", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Tide", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Grove", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Noir", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Paper", ""),
+    ("Theme", "Preferences: Color Theme -> Oxide Frost", ""),
+    ("View", "View: Horizon Layout", ""),
+    ("View", "View: Studio Layout", ""),
+    ("View", "View: Classic Layout", ""),
+    ("View", "View: Toggle Live Inspector", ""),
 ];
 
 impl OxideApp {
@@ -1503,7 +1596,20 @@ impl OxideApp {
                 self.close_all();
             }
             "Close Folder" => self.close_folder(),
-            _ => {}
+            "View: Horizon Layout" => self.set_layout(crate::studio::UiLayout::Horizon),
+            "View: Studio Layout" => self.set_layout(crate::studio::UiLayout::Studio),
+            "View: Classic Layout" => self.set_layout(crate::studio::UiLayout::Classic),
+            "View: Toggle Live Inspector" => {
+                self.inspector_open = !self.inspector_open;
+                self.save_config();
+            }
+            _ => {
+                if let Some(name) = title.strip_prefix("Preferences: Color Theme -> ") {
+                    if let Some((_, kind)) = ThemeKind::all().iter().find(|(n, _)| *n == name) {
+                        self.select_theme(*kind);
+                    }
+                }
+            }
         }
         self.palette_open = false;
     }
@@ -1518,7 +1624,7 @@ impl OxideApp {
                 egui::Frame::side_top_panel(&ctx.style())
                     .fill(theme.titlebar)
                     .inner_margin(egui::Margin::symmetric(8, 0))
-                    .stroke(egui::Stroke::new(1.0, theme.border)),
+                    .stroke(egui::Stroke::new(1.0_f32, theme.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -1656,7 +1762,7 @@ impl OxideApp {
                 egui::Frame::side_top_panel(&ctx.style())
                     .fill(theme.status)
                     .inner_margin(egui::Margin::symmetric(10, 0))
-                    .stroke(egui::Stroke::new(1.0, theme.border)),
+                    .stroke(egui::Stroke::new(1.0_f32, theme.border)),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1797,30 +1903,125 @@ impl OxideApp {
                 }
             });
 
+        let horizon = self.layout.is_horizon();
+        let modal_w = if horizon { 620.0 } else { 560.0 };
+        let modal_h = if horizon { 454.0 } else { 420.0 };
         egui::Window::new("command_palette_modal")
             .title_bar(false)
             .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 48.0])
+            .anchor(
+                egui::Align2::CENTER_TOP,
+                [0.0, if horizon { 54.0 } else { 48.0 }],
+            )
             .resizable(false)
-            .fixed_size([560.0, 420.0])
+            .fixed_size([modal_w, modal_h])
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .fill(theme.widget_bg)
-                    .stroke(egui::Stroke::new(1.0, theme.widget_border))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(6)),
+                    .fill(if horizon {
+                        theme.sidebar
+                    } else {
+                        theme.widget_bg
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if horizon {
+                            crate::horizon::plane_edge(&theme)
+                        } else {
+                            theme.widget_border
+                        },
+                    ))
+                    .corner_radius(if horizon { 14.0 } else { 6.0 })
+                    .inner_margin(egui::Margin::same(if horizon { 12 } else { 6 })),
             )
             .show(ctx, |ui| {
+                if horizon {
+                    // Mode switcher pills for immediate discoverability out of the box.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let trimmed = self.palette_query.trim();
+                        let active_mode = if trimmed.starts_with('>') {
+                            1
+                        } else if trimmed.starts_with('@') {
+                            2
+                        } else if trimmed.starts_with(':') {
+                            3
+                        } else {
+                            0
+                        };
+                        for (idx, (lbl, prefix)) in [
+                            ("Files", ""),
+                            ("> Commands", ">"),
+                            ("@ Symbols", "@"),
+                            (": Line", ":"),
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            let sel = active_mode == idx;
+                            let fg = if sel { theme.text } else { theme.dim };
+                            let g = ui.painter().layout_no_wrap(
+                                (*lbl).to_string(),
+                                egui::FontId::proportional(11.0),
+                                fg,
+                            );
+                            let (pr, presp) = ui.allocate_exact_size(
+                                egui::vec2(g.size().x + 14.0, 22.0),
+                                egui::Sense::click(),
+                            );
+                            let presp = presp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let p = ui.painter();
+                            if sel {
+                                p.rect_filled(
+                                    pr,
+                                    6.0,
+                                    crate::theme::mix(theme.sidebar, theme.accent, 0.22),
+                                );
+                                icons::rect_outline(
+                                    p,
+                                    pr,
+                                    crate::horizon::with_alpha(theme.accent, 0.45),
+                                    1.0,
+                                    6.0,
+                                );
+                            } else if presp.hovered() {
+                                p.rect_filled(pr, 6.0, theme.raised());
+                            }
+                            p.galley(
+                                egui::pos2(
+                                    pr.center().x - g.size().x / 2.0,
+                                    pr.center().y - g.size().y / 2.0,
+                                ),
+                                g,
+                                fg,
+                            );
+                            if presp.clicked() {
+                                let bare = self
+                                    .palette_query
+                                    .trim_start_matches(['>', '@', ':'])
+                                    .to_string();
+                                self.palette_query = format!("{prefix}{bare}");
+                                self.palette_selected = 0;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.palette_query)
-                        .hint_text("file name, >command, :line, @symbol…")
+                        .hint_text("Type a file name, >command, @symbol, or :line…")
+                        .font(egui::FontId::proportional(if horizon {
+                            14.0
+                        } else {
+                            13.0
+                        }))
+                        .margin(egui::Margin::symmetric(10, if horizon { 8 } else { 4 }))
                         .desired_width(f32::INFINITY),
                 );
                 resp.request_focus();
                 if resp.changed() {
                     self.palette_selected = 0;
                 }
-                ui.add_space(4.0);
+                ui.add_space(if horizon { 8.0 } else { 4.0 });
 
                 use crate::search::{fuzzy_score, QuickMode};
                 let mode = crate::search::parse_query(self.palette_query.trim());
@@ -1951,12 +2152,13 @@ impl OxideApp {
 
                 egui::ScrollArea::vertical()
                     .id_salt("palette-scroll")
-                    .max_height(360.0)
+                    .max_height(if horizon { 330.0 } else { 360.0 })
                     .show(ui, |ui| {
-                        for (idx, (label, sub, _)) in rows.iter().enumerate() {
+                        let row_h = if horizon { 30.0 } else { 24.0 };
+                        for (idx, (label, sub, act)) in rows.iter().enumerate() {
                             let is_sel = idx == self.palette_selected;
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 24.0),
+                                egui::vec2(ui.available_width(), row_h),
                                 egui::Sense::click(),
                             );
                             if resp.hovered() {
@@ -1964,27 +2166,100 @@ impl OxideApp {
                             }
                             let p = ui.painter_at(rect);
                             if is_sel {
-                                p.rect_filled(rect, 4.0, theme.list_focus);
-                                if resp.clicked()
-                                    || (is_sel && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
-                                {
+                                p.rect_filled(
+                                    rect,
+                                    if horizon { 8.0 } else { 4.0 },
+                                    if horizon {
+                                        theme.list_active
+                                    } else {
+                                        theme.list_focus
+                                    },
+                                );
+                                if horizon {
+                                    p.rect_filled(
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(rect.left() + 2.0, rect.top() + 6.0),
+                                            egui::vec2(2.5, rect.height() - 12.0),
+                                        ),
+                                        1.5,
+                                        theme.accent,
+                                    );
+                                }
+                            }
+                            let mut tx = rect.left() + if horizon { 12.0 } else { 8.0 };
+                            if horizon {
+                                match act {
+                                    Act::Open(path) | Act::OpenAt(path, _, _) => {
+                                        let name = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        let ir = egui::Rect::from_center_size(
+                                            egui::pos2(tx + 7.0, rect.center().y),
+                                            egui::vec2(14.0, 14.0),
+                                        );
+                                        icons::draw_file_icon(&p, ir, &name);
+                                        tx += 22.0;
+                                    }
+                                    Act::Cmd(_) => {
+                                        icons::codicon(
+                                            &p,
+                                            egui::pos2(tx + 7.0, rect.center().y),
+                                            ci::SYMBOL_EVENT,
+                                            13.0,
+                                            if is_sel { theme.accent } else { theme.dim },
+                                        );
+                                        tx += 22.0;
+                                    }
+                                    Act::Sym(_) => {
+                                        icons::codicon(
+                                            &p,
+                                            egui::pos2(tx + 7.0, rect.center().y),
+                                            ci::SYMBOL_METHOD,
+                                            13.0,
+                                            theme.typ,
+                                        );
+                                        tx += 22.0;
+                                    }
+                                    Act::Goto(_, _) => {
+                                        icons::codicon(
+                                            &p,
+                                            egui::pos2(tx + 7.0, rect.center().y),
+                                            ci::TARGET,
+                                            13.0,
+                                            theme.accent,
+                                        );
+                                        tx += 22.0;
+                                    }
                                 }
                             }
                             p.text(
-                                egui::pos2(rect.left() + 8.0, rect.center().y),
+                                egui::pos2(tx, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 label,
-                                egui::FontId::proportional(12.0),
+                                egui::FontId::proportional(if horizon { 12.5 } else { 12.0 }),
                                 theme.text,
                             );
                             if !sub.is_empty() {
-                                p.text(
-                                    egui::pos2(rect.right() - 8.0, rect.center().y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    sub,
-                                    egui::FontId::proportional(11.0),
-                                    theme.dim,
-                                );
+                                if horizon && matches!(act, Act::Cmd(_)) {
+                                    let keys: Vec<&str> =
+                                        sub.split(['+', ' ']).filter(|s| !s.is_empty()).collect();
+                                    crate::horizon::keycaps(
+                                        &p,
+                                        rect.right() - 8.0,
+                                        rect.center().y,
+                                        &keys,
+                                        &theme,
+                                    );
+                                } else {
+                                    p.text(
+                                        egui::pos2(rect.right() - 8.0, rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        sub,
+                                        egui::FontId::proportional(11.0),
+                                        theme.dim,
+                                    );
+                                }
                             }
                             if resp.clicked() {
                                 self.palette_selected = idx;
@@ -2342,10 +2617,10 @@ pub(crate) fn menu_style_accent(ui: &mut egui::Ui, theme: &Theme) {
     v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
     v.widgets.hovered.weak_bg_fill = theme.accent;
     v.widgets.hovered.bg_fill = theme.accent;
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     v.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
     v.widgets.active.weak_bg_fill = theme.accent;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
 }
 
 fn text_w(ui: &egui::Ui, s: &str, size: f32) -> f32 {
@@ -2450,6 +2725,12 @@ fn secondary_button(ui: &mut egui::Ui, label: &str, theme: &Theme) -> egui::Resp
 }
 
 impl eframe::App for OxideApp {
+    /// The gaps between Studio islands show the window clear, so paint it
+    /// with the theme's ground instead of eframe's translucent grey.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         release_after_window_drag(ctx, raw_input);
     }
@@ -2462,6 +2743,11 @@ impl eframe::App for OxideApp {
             action(self);
         }
         self.ensure_style(ctx);
+        if !self.entered {
+            // GPU setup takes a while; the entrance starts when it can be seen.
+            self.entered = true;
+            self.started = Instant::now();
+        }
         if !self.quit_confirmed
             && ctx.input(|i| i.viewport().close_requested())
             && self
@@ -2651,11 +2937,29 @@ impl eframe::App for OxideApp {
         }
         self.update_title(ctx);
 
-        self.show_menu(ctx);
-        self.show_status(ctx);
-        crate::ui_sidebar::show(self, ctx);
-        crate::ui_bottom::show(self, ctx);
-        crate::ui_editor::show(self, ctx);
+        match self.layout {
+            crate::studio::UiLayout::Horizon => {
+                crate::horizon::bridge(self, ctx);
+                crate::horizon::dock(self, ctx);
+                crate::ui_sidebar::show(self, ctx);
+                crate::horizon::inspector::show(self, ctx);
+                crate::ui_bottom::show(self, ctx);
+                crate::ui_editor::show(self, ctx);
+            }
+            crate::studio::UiLayout::Studio => {
+                crate::studio::header(self, ctx);
+                crate::ui_sidebar::show(self, ctx);
+                crate::ui_bottom::show(self, ctx);
+                crate::ui_editor::show(self, ctx);
+            }
+            crate::studio::UiLayout::Classic => {
+                self.show_menu(ctx);
+                self.show_status(ctx);
+                crate::ui_sidebar::show(self, ctx);
+                crate::ui_bottom::show(self, ctx);
+                crate::ui_editor::show(self, ctx);
+            }
+        }
         self.show_palette(ctx);
         self.show_dialogs(ctx);
         if self.picker_task.is_some() {
@@ -2703,7 +3007,7 @@ impl eframe::App for OxideApp {
     }
 }
 
-fn title_drag_space(ui: &mut egui::Ui, width: f32) {
+pub(crate) fn title_drag_space(ui: &mut egui::Ui, width: f32) {
     if width > 0.0 {
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(width, ui.available_height()),
@@ -2780,7 +3084,13 @@ pub fn run(paths: Vec<PathBuf>) -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([960.0, 620.0])
-            .with_title("OxideCode"),
+            .with_title("OxideCode")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../packaging/icons/oxide-code-256.png"
+                ))
+                .unwrap_or_default(),
+            ),
         ..Default::default()
     };
     eframe::run_native(
@@ -2799,7 +3109,7 @@ mod interaction_tests {
         let ctx = egui::Context::default();
         let mut app = OxideApp::empty(&ctx);
         app.bottom_tab = BottomTab::Problems;
-        theme::apply(&ctx, &app.theme, app.font_size);
+        theme::apply(&ctx, &app.theme, app.font_size, false);
         let frame = |app: &mut OxideApp, events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2856,7 +3166,7 @@ mod interaction_tests {
         let ctx = egui::Context::default();
         let mut app = OxideApp::empty(&ctx);
         app.bottom_tab = BottomTab::Problems;
-        theme::apply(&ctx, &app.theme, app.font_size);
+        theme::apply(&ctx, &app.theme, app.font_size, false);
         let frame = |app: &mut OxideApp, events| {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

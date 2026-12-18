@@ -11,138 +11,204 @@ use eframe::egui;
 use crate::app::{menu_style_accent, Activity, ExplorerEdit, ExplorerEditKind, OxideApp};
 use crate::icons::{self, ci};
 use crate::project::FileEntry;
-use crate::theme::{Theme, ThemeKind};
+use crate::theme::Theme;
 
 pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
     let theme = app.theme.clone();
 
-    // --- Activity rail (48px) ---
-    egui::SidePanel::left("activity_rail")
-        .exact_width(48.0)
-        .resizable(false)
-        .frame(
-            egui::Frame::side_top_panel(&ctx.style())
-                .fill(theme.activity)
-                .inner_margin(egui::Margin::ZERO)
-                .stroke(egui::Stroke::new(1.0, theme.border)),
-        )
-        .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-            let modified = app
-                .workspace
-                .as_ref()
-                .map(|w| {
-                    app.tabs
-                        .iter()
-                        .filter(|t| w.get(t).is_some_and(|b| b.is_dirty()))
-                        .count()
-                })
-                .unwrap_or(0);
-            let changed = app
-                .git
-                .snapshot
-                .as_ref()
-                .map(|s| s.entries.len())
-                .unwrap_or(0);
-            let git_badge = if changed > 0 {
-                changed.to_string()
-            } else {
-                String::new()
-            };
-            let _ = modified;
+    let studio = app.layout.is_studio();
+    let horizon = app.layout.is_horizon();
+    let elevated = app.layout.is_elevated();
+    if !elevated {
+        // --- Activity rail (48px) ---
+        egui::SidePanel::left("activity_rail")
+            .exact_width(48.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(theme.activity)
+                    .inner_margin(egui::Margin::ZERO)
+                    .stroke(egui::Stroke::new(1.0_f32, theme.border)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let modified = app
+                    .workspace
+                    .as_ref()
+                    .map(|w| {
+                        app.tabs
+                            .iter()
+                            .filter(|t| w.get(t).is_some_and(|b| b.is_dirty()))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let changed = app
+                    .git
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.entries.len())
+                    .unwrap_or(0);
+                let git_badge = if changed > 0 {
+                    changed.to_string()
+                } else {
+                    String::new()
+                };
+                let _ = modified;
 
-            ui.vertical(|ui| {
-                rail_icon(
-                    ui,
-                    &theme,
-                    Activity::Explorer,
-                    app,
-                    "",
-                    ci::FILES,
-                    "Explorer (Ctrl+Shift+E)",
-                );
-                rail_icon(
-                    ui,
-                    &theme,
-                    Activity::Search,
-                    app,
-                    "",
-                    ci::SEARCH,
-                    "Search (Ctrl+Shift+F)",
-                );
-                rail_icon(
-                    ui,
-                    &theme,
-                    Activity::Git,
-                    app,
-                    &git_badge,
-                    ci::SOURCE_CONTROL,
-                    "Source Control (Ctrl+Shift+G)",
-                );
-                rail_icon(
-                    ui,
-                    &theme,
-                    Activity::Debug,
-                    app,
-                    "",
-                    ci::DEBUG_ALT,
-                    "Run and Debug (Ctrl+Shift+D)",
-                );
-                rail_icon(
-                    ui,
-                    &theme,
-                    Activity::Extensions,
-                    app,
-                    "",
-                    ci::EXTENSIONS,
-                    "Extensions (Ctrl+Shift+X)",
-                );
-
-                // Bottom cluster: account + manage gear
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    rail_bottom(
+                ui.vertical(|ui| {
+                    rail_icon(
                         ui,
-                        ci::SETTINGS_GEAR,
-                        "Manage",
-                        |app| {
-                            app.activity = Activity::Settings;
-                            app.sidebar_open = true;
-                        },
+                        &theme,
+                        Activity::Explorer,
                         app,
+                        "",
+                        ci::FILES,
+                        "Explorer (Ctrl+Shift+E)",
                     );
-                    rail_bottom(ui, ci::ACCOUNT, "Accounts", |_| {}, app);
+                    rail_icon(
+                        ui,
+                        &theme,
+                        Activity::Search,
+                        app,
+                        "",
+                        ci::SEARCH,
+                        "Search (Ctrl+Shift+F)",
+                    );
+                    rail_icon(
+                        ui,
+                        &theme,
+                        Activity::Git,
+                        app,
+                        &git_badge,
+                        ci::SOURCE_CONTROL,
+                        "Source Control (Ctrl+Shift+G)",
+                    );
+                    rail_icon(
+                        ui,
+                        &theme,
+                        Activity::Debug,
+                        app,
+                        "",
+                        ci::DEBUG_ALT,
+                        "Run and Debug (Ctrl+Shift+D)",
+                    );
+                    rail_icon(
+                        ui,
+                        &theme,
+                        Activity::Extensions,
+                        app,
+                        "",
+                        ci::EXTENSIONS,
+                        "Extensions (Ctrl+Shift+X)",
+                    );
+
+                    // Bottom cluster: account + manage gear
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        rail_bottom(
+                            ui,
+                            ci::SETTINGS_GEAR,
+                            "Manage",
+                            |app| {
+                                app.activity = Activity::Settings;
+                                app.sidebar_open = true;
+                            },
+                            app,
+                        );
+                        rail_bottom(ui, ci::ACCOUNT, "Accounts", |_| {}, app);
+                    });
                 });
             });
-        });
+    }
 
-    if !app.sidebar_open {
+    if !elevated && !app.sidebar_open {
         return;
     }
 
-    let (panel_id, width) = if app.activity == Activity::Git {
+    let (panel_id, width) = if horizon {
+        let w = if ctx.screen_rect().width() < 1120.0 {
+            224.0
+        } else {
+            256.0
+        };
+        ("horizon_nav", w)
+    } else if app.activity == Activity::Git {
         ("scm_sidebar", 300.0)
     } else {
         ("side_bar", 256.0)
     };
-    egui::SidePanel::left(panel_id)
+    let frame = if horizon {
+        crate::horizon::plane_frame(
+            &theme,
+            theme.sidebar,
+            egui::Margin {
+                left: crate::horizon::OUTER,
+                right: crate::horizon::GAP,
+                top: 0,
+                bottom: 0,
+            },
+        )
+    } else if studio {
+        crate::studio::island(
+            &theme,
+            theme.sidebar,
+            egui::Margin {
+                left: crate::studio::EDGE,
+                right: crate::studio::GAP,
+                top: 0,
+                bottom: crate::studio::EDGE,
+            },
+        )
+    } else {
+        egui::Frame::side_top_panel(&ctx.style())
+            .fill(theme.sidebar)
+            .inner_margin(egui::Margin::ZERO)
+            .stroke(egui::Stroke::new(1.0_f32, theme.border))
+    };
+    let fade = if horizon {
+        crate::horizon::entrance(app, ctx, 0.06)
+    } else if studio {
+        crate::studio::entrance(app, ctx, 0.08)
+    } else {
+        1.0
+    };
+    let open = app.sidebar_open;
+    let panel = egui::SidePanel::left(panel_id)
         .default_width(width)
         .min_width(210.0)
         .max_width(420.0)
-        .frame(
-            egui::Frame::side_top_panel(&ctx.style())
-                .fill(theme.sidebar)
-                .inner_margin(egui::Margin::ZERO)
-                .stroke(egui::Stroke::new(1.0, theme.border)),
-        )
-        .show(ctx, |ui| match app.activity {
-            Activity::Explorer => show_explorer(app, ui),
-            Activity::Search => show_search(app, ui),
-            Activity::Git => scm::show(app, ui),
-            Activity::Debug => show_debug(app, ui),
-            Activity::Extensions => show_extensions(app, ui),
-            Activity::Settings => show_settings(app, ui),
-        });
+        .show_separator_line(!elevated)
+        .frame(frame);
+    let body = |ui: &mut egui::Ui| {
+        ui.multiply_opacity(fade);
+        if horizon {
+            crate::horizon::left_mode_bar(app, ui);
+            match app.activity {
+                Activity::Explorer | Activity::Git => show_explorer(app, ui),
+                Activity::Search => show_search(app, ui),
+                Activity::Debug => show_debug(app, ui),
+                Activity::Extensions => show_extensions(app, ui),
+                Activity::Settings => show_settings(app, ui),
+            }
+        } else {
+            if studio {
+                crate::studio::nav_switch(app, ui);
+            }
+            match app.activity {
+                Activity::Explorer => show_explorer(app, ui),
+                Activity::Search => show_search(app, ui),
+                Activity::Git => scm::show(app, ui),
+                Activity::Debug => show_debug(app, ui),
+                Activity::Extensions => show_extensions(app, ui),
+                Activity::Settings => show_settings(app, ui),
+            }
+        }
+    };
+    if elevated {
+        panel.show_animated(ctx, open, body);
+    } else {
+        panel.show(ctx, body);
+    }
 }
 
 fn rail_icon(
@@ -244,7 +310,12 @@ fn sidebar_top_bar(
 
 fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
-    sidebar_top_bar(ui, &theme, "EXPLORER", |_ui| {});
+    let horizon = app.layout.is_horizon();
+    if !horizon {
+        sidebar_top_bar(ui, &theme, "EXPLORER", |_ui| {});
+    } else {
+        crate::horizon::working_set(app, ui);
+    }
 
     if app.workspace.is_none() {
         egui::Frame::default()
@@ -351,7 +422,7 @@ fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
 
     if section_open {
         let root = app.cwd();
-        let outline_h = 26.0;
+        let outline_h = if horizon { 6.0 } else { 26.0 };
         egui::ScrollArea::vertical()
             .id_salt("tree-scroll")
             .max_height((ui.available_height() - outline_h).max(120.0))
@@ -372,7 +443,9 @@ fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
             });
     }
 
-    show_outline(app, ui);
+    if !horizon {
+        show_outline(app, ui);
+    }
 }
 
 pub(crate) fn start_edit(app: &mut OxideApp, kind: ExplorerEditKind) {
@@ -475,8 +548,9 @@ fn folder_row(app: &mut OxideApp, ui: &mut egui::Ui, entry: &FileEntry, depth: u
         return;
     }
     let painter = ui.painter_at(rect);
+    let elevated = app.layout.is_elevated();
     if resp.hovered() {
-        painter.rect_filled(rect, 0.0, theme.list_hover);
+        row_fill(&painter, rect, theme.list_hover, elevated);
     }
     icons::codicon(
         &painter,
@@ -521,6 +595,15 @@ fn folder_row(app: &mut OxideApp, ui: &mut egui::Ui, entry: &FileEntry, depth: u
     }
 }
 
+/// Row highlight: edge to edge in Classic, an inset rounded pill in Studio.
+fn row_fill(p: &egui::Painter, rect: egui::Rect, color: egui::Color32, studio: bool) {
+    if studio {
+        p.rect_filled(rect.shrink2(egui::vec2(6.0, 0.0)), 6.0, color);
+    } else {
+        p.rect_filled(rect, 0.0, color);
+    }
+}
+
 fn file_row(app: &mut OxideApp, ui: &mut egui::Ui, entry: &FileEntry, depth: usize) {
     let theme = app.theme.clone();
     let selected = app.active.as_ref() == Some(&entry.path);
@@ -531,10 +614,11 @@ fn file_row(app: &mut OxideApp, ui: &mut egui::Ui, entry: &FileEntry, depth: usi
         return;
     }
     let painter = ui.painter_at(rect);
+    let elevated = app.layout.is_elevated();
     if selected {
-        painter.rect_filled(rect, 0.0, theme.list_active);
+        row_fill(&painter, rect, theme.list_active, elevated);
     } else if resp.hovered() {
-        painter.rect_filled(rect, 0.0, theme.list_hover);
+        row_fill(&painter, rect, theme.list_hover, elevated);
     }
 
     let icon_r = egui::Rect::from_center_size(
@@ -733,7 +817,9 @@ fn show_outline(app: &mut OxideApp, ui: &mut egui::Ui) {
 
 fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
-    sidebar_top_bar(ui, &theme, "SEARCH", |_ui| {});
+    if !app.layout.is_horizon() {
+        sidebar_top_bar(ui, &theme, "SEARCH", |_ui| {});
+    }
     egui::Frame::default()
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -935,7 +1021,9 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
 
 fn show_debug(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
-    sidebar_top_bar(ui, &theme, "RUN AND DEBUG", |_ui| {});
+    if !app.layout.is_horizon() {
+        sidebar_top_bar(ui, &theme, "RUN AND DEBUG", |_ui| {});
+    }
     egui::Frame::default()
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
@@ -966,11 +1054,14 @@ fn show_debug(app: &mut OxideApp, ui: &mut egui::Ui) {
 
 fn show_extensions(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
-    sidebar_top_bar(ui, &theme, "EXTENSIONS", |ui| {
-        if icons::icon_button(ui, ci::ADD, "Load VSIX or Extension Folder…", &theme).clicked() {
-            app.show_add_extension = true;
-        }
-    });
+    if !app.layout.is_horizon() {
+        sidebar_top_bar(ui, &theme, "EXTENSIONS", |ui| {
+            if icons::icon_button(ui, ci::ADD, "Load VSIX or Extension Folder…", &theme).clicked()
+            {
+                app.show_add_extension = true;
+            }
+        });
+    }
     egui::Frame::default()
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -1023,30 +1114,26 @@ fn show_extensions(app: &mut OxideApp, ui: &mut egui::Ui) {
 
 fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
-    sidebar_top_bar(ui, &theme, "SETTINGS", |_ui| {});
+    if !app.layout.is_horizon() {
+        sidebar_top_bar(ui, &theme, "SETTINGS", |_ui| {});
+    }
     egui::Frame::default()
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.label(egui::RichText::new("LAYOUT").color(theme.dim).size(11.0));
+                    ui.add_space(4.0);
+                    crate::studio::layout_picker(app, ui);
+                    ui.add_space(12.0);
                     ui.label(
                         egui::RichText::new("COLOR THEME")
                             .color(theme.dim)
                             .size(11.0),
                     );
-                    for (name, kind) in ThemeKind::all() {
-                        if ui
-                            .radio(
-                                app.extension_theme.is_none() && app.theme_kind == *kind,
-                                *name,
-                            )
-                            .clicked()
-                        {
-                            app.select_theme(*kind);
-                            app.save_config();
-                        }
-                    }
+                    ui.add_space(4.0);
+                    crate::studio::theme_picker(app, ui);
                     let mut selected = None;
                     for ext in &app.extensions {
                         for t in &ext.themes {

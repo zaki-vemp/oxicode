@@ -21,49 +21,105 @@ const PROB_WARNING: egui::Color32 = egui::Color32::from_rgb(0xcc, 0xa7, 0x00);
 const PROB_INFO: egui::Color32 = egui::Color32::from_rgb(0x37, 0x94, 0xff);
 
 pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
-    if !app.bottom_open {
+    let studio = app.layout.is_studio();
+    let horizon = app.layout.is_horizon();
+    let elevated = app.layout.is_elevated();
+    if !elevated && !app.bottom_open {
         return;
     }
     let theme = app.theme.clone();
+    let fade = if horizon {
+        crate::horizon::entrance(app, ctx, 0.14)
+    } else if studio {
+        crate::studio::entrance(app, ctx, 0.16)
+    } else {
+        1.0
+    };
+    let frame = if horizon {
+        crate::horizon::plane_frame(
+            &theme,
+            theme.panel,
+            egui::Margin {
+                left: if app.sidebar_open {
+                    0
+                } else {
+                    crate::horizon::OUTER
+                },
+                right: if app.inspector_open {
+                    0
+                } else {
+                    crate::horizon::OUTER
+                },
+                top: crate::horizon::GAP,
+                bottom: 0,
+            },
+        )
+    } else if studio {
+        crate::studio::island(
+            &theme,
+            theme.panel,
+            egui::Margin {
+                left: crate::studio::GAP,
+                right: crate::studio::EDGE,
+                top: 0,
+                bottom: crate::studio::EDGE,
+            },
+        )
+    } else {
+        egui::Frame::side_top_panel(&ctx.style())
+            .fill(theme.panel)
+            .inner_margin(egui::Margin::ZERO)
+            .stroke(egui::Stroke::new(1.0_f32, theme.border))
+    };
     let max_h = (ctx.screen_rect().height() - 160.0).max(200.0);
     // egui persists panel height by id. Keep the user's normal height when restoring.
     let mut panel =
         egui::TopBottomPanel::bottom(egui::Id::new(("bottom_panel", app.panel_maximized)))
             .resizable(!app.panel_maximized)
-            .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .fill(theme.panel)
-                    .inner_margin(egui::Margin::ZERO)
-                    .stroke(egui::Stroke::new(1.0, theme.border)),
-            );
+            .show_separator_line(!elevated)
+            .frame(frame);
     panel = if app.panel_maximized {
         panel.exact_height(max_h)
     } else {
         panel
-            .default_height(220.0)
+            .default_height(210.0)
             .min_height(130.0)
             .max_height(max_h)
     };
-    panel.show(ctx, |ui| {
+    let open = app.bottom_open;
+    let body = |ui: &mut egui::Ui| {
+        ui.multiply_opacity(fade);
         // Preserve the entire allocated height even on a close/resize pass or
         // when switching to a tab with very little content.
         ui.set_min_height(ui.available_height());
-        // 35px tab header.
-        let (header_rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 35.0), egui::Sense::hover());
-        let painter = ui.painter_at(header_rect);
-        painter.rect_filled(header_rect, 0.0, theme.panel);
-        painter.line_segment(
-            [
-                egui::pos2(header_rect.left(), header_rect.bottom() - 0.5),
-                egui::pos2(header_rect.right(), header_rect.bottom() - 0.5),
-            ],
-            egui::Stroke::new(1.0, theme.border),
+        // 35px tab header (40px in Studio/Horizon).
+        let (header_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), if elevated { 40.0 } else { 35.0 }),
+            egui::Sense::hover(),
         );
+        let painter = ui.painter_at(header_rect);
+        if horizon {
+            crate::horizon::paint_top_highlight(
+                &painter,
+                header_rect,
+                &theme,
+                crate::horizon::RADIUS as f32,
+            );
+        }
+        if !elevated {
+            painter.rect_filled(header_rect, 0.0, theme.panel);
+            painter.line_segment(
+                [
+                    egui::pos2(header_rect.left(), header_rect.bottom() - 0.5),
+                    egui::pos2(header_rect.right(), header_rect.bottom() - 0.5),
+                ],
+                egui::Stroke::new(1.0_f32, theme.border),
+            );
+        }
 
         let mut child_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(header_rect.shrink2(egui::vec2(16.0, 0.0)))
+                .max_rect(header_rect.shrink2(egui::vec2(if elevated { 8.0 } else { 16.0 }, 0.0)))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         child_ui.spacing_mut().item_spacing.x = 10.0;
@@ -75,7 +131,29 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             (BottomTab::Terminal, "TERMINAL"),
         ];
 
-        for &(tab, label) in tabs {
+        if elevated {
+            let segments: Vec<(BottomTab, &str, usize)> = if studio {
+                // The console column is narrow: three segments, terminal first.
+                vec![
+                    (BottomTab::Terminal, "Terminal", 0),
+                    (BottomTab::Problems, "Problems", app.diagnostics.len()),
+                    (BottomTab::Output, "Output", 0),
+                ]
+            } else {
+                vec![
+                    (BottomTab::Problems, "Problems", app.diagnostics.len()),
+                    (BottomTab::Output, "Output", 0),
+                    (BottomTab::DebugConsole, "Debug", 0),
+                    (BottomTab::Terminal, "Terminal", 0),
+                ]
+            };
+            if let Some(tab) =
+                crate::studio::segmented(&mut child_ui, &theme, &segments, app.bottom_tab)
+            {
+                app.show_panel(tab);
+            }
+        }
+        for &(tab, label) in tabs.iter().filter(|_| !elevated) {
             let selected = app.bottom_tab == tab;
             let problems = if tab == BottomTab::Problems {
                 app.diagnostics.len()
@@ -113,7 +191,11 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                     egui::Align2::CENTER_CENTER,
                     problems.to_string(),
                     egui::FontId::proportional(11.0),
-                    egui::Color32::WHITE,
+                    if theme.dark {
+                        egui::Color32::WHITE
+                    } else {
+                        theme.text
+                    },
                 );
             }
             if selected {
@@ -140,6 +222,22 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             if icons::icon_button(ui, ci::CLOSE, "Close Panel (Ctrl+J)", &theme).clicked() {
                 app.hide_panel();
                 ctx.request_discard("panel closed");
+            }
+            if studio {
+                // The console keeps two controls: new and kill terminal.
+                if app.bottom_tab == BottomTab::Terminal {
+                    if icons::icon_button(ui, ci::TRASH, "Kill Terminal", &theme).clicked() {
+                        if let Some(id) = app.pty.panes.target() {
+                            app.pty.kill(id);
+                        }
+                    }
+                    if icons::icon_button(ui, ci::ADD, "New Terminal (Ctrl+Shift+`)", &theme)
+                        .clicked()
+                    {
+                        app.pty.new_session();
+                    }
+                }
+                return;
             }
             let (glyph, tip) = if app.panel_maximized {
                 (ci::CHEVRON_DOWN, "Restore Panel Size")
@@ -185,16 +283,38 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
         if !app.bottom_open || ctx.will_discard() {
             return;
         }
-        // Content body, VS Code-like side padding.
+        // Content body, VS Code-like side padding. Studio keeps content
+        // off the island's rounded bottom corners.
         egui::Frame::default()
-            .inner_margin(egui::Margin::symmetric(8, 0))
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 0,
+                bottom: if elevated { 6 } else { 0 },
+            })
             .show(ui, |ui| match app.bottom_tab {
                 BottomTab::Problems => show_problems(app, ui),
                 BottomTab::Output => show_output(app, ui),
                 BottomTab::DebugConsole => {}
                 BottomTab::Terminal => show_terminal(app, ui),
             });
-    });
+    };
+    if studio {
+        // Studio puts the console beside the code, not under it.
+        let max_w = (ctx.screen_rect().width() * 0.55).max(320.0);
+        egui::SidePanel::right("studio_console")
+            .resizable(true)
+            .default_width(440.0)
+            .min_width(300.0)
+            .max_width(max_w)
+            .show_separator_line(false)
+            .frame(frame)
+            .show_animated(ctx, open, body);
+    } else if elevated {
+        panel.show_animated(ctx, open, body);
+    } else {
+        panel.show(ctx, body);
+    }
 }
 
 fn vscode_terminal_theme(theme: &Theme) -> egui_term::TerminalTheme {
@@ -455,7 +575,11 @@ fn file_problem_group(
         egui::Align2::CENTER_CENTER,
         diags.len().to_string(),
         egui::FontId::proportional(10.0),
-        egui::Color32::WHITE,
+        if theme.dark {
+            egui::Color32::WHITE
+        } else {
+            theme.text
+        },
     );
     if resp.clicked() {
         open = !open;

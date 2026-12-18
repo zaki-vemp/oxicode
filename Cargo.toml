@@ -5,6 +5,11 @@ edition = "2021"
 rust-version = "1.88"
 description = "OxideCode - a pure-Rust native desktop code editor (macOS, Linux, Windows)"
 license = "Apache-2.0"
+repository = "https://github.com/zaki-vemp/oxicode"
+homepage = "https://github.com/zaki-vemp/oxicode"
+readme = "README.md"
+keywords = ["editor", "ide", "egui", "lsp", "git"]
+categories = ["development-tools", "text-editors"]
 
 [[bin]]
 name = "oxide-code"
@@ -37,3 +42,43 @@ strip = true
 
 [profile.dev]
 opt-level = 1
+
+# Debian package: `cargo deb --no-build` after `cargo build --release`.
+[package.metadata.deb]
+name = "oxide-code"
+maintainer = "zaki-vemp <zaki-vemp@users.noreply.github.com>"
+copyright = "2026, OxideCode contributors"
+section = "editors"
+priority = "optional"
+depends = "$auto"
+extended-description = """\
+A native Rust code editor with language server IntelliSense for 25 \
+languages, built-in Git (staging, commits, history graph), an integrated \
+terminal and three window layouts: Studio, Horizon and Classic."""
+assets = [
+    ["target/release/oxide-code", "usr/bin/", "755"],
+    ["packaging/oxide-code.desktop", "usr/share/applications/", "644"],
+    ["packaging/oxide-code.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["packaging/icons/oxide-code-512.png", "usr/share/icons/hicolor/512x512/apps/oxide-code.png", "644"],
+    ["packaging/icons/oxide-code-256.png", "usr/share/icons/hicolor/256x256/apps/oxide-code.png", "644"],
+    ["packaging/icons/oxide-code-128.png", "usr/share/icons/hicolor/128x128/apps/oxide-code.png", "644"],
+    ["packaging/icons/oxide-code-64.png", "usr/share/icons/hicolor/64x64/apps/oxide-code.png", "644"],
+    ["packaging/icons/oxide-code-48.png", "usr/share/icons/hicolor/48x48/apps/oxide-code.png", "644"],
+    ["packaging/icons/oxide-code-32.png", "usr/share/icons/hicolor/32x32/apps/oxide-code.png", "644"],
+    ["README.md", "usr/share/doc/oxide-code/", "644"],
+    ["THIRD_PARTY_NOTICES.md", "usr/share/doc/oxide-code/", "644"],
+]
+
+# RPM package (Fedora, openSUSE, RHEL): `cargo generate-rpm`.
+[package.metadata.generate-rpm]
+summary = "Native Rust code editor with language servers and Git"
+assets = [
+    { source = "target/release/oxide-code", dest = "/usr/bin/oxide-code", mode = "755" },
+    { source = "packaging/oxide-code.desktop", dest = "/usr/share/applications/oxide-code.desktop", mode = "644" },
+    { source = "packaging/oxide-code.svg", dest = "/usr/share/icons/hicolor/scalable/apps/oxide-code.svg", mode = "644" },
+    { source = "packaging/icons/oxide-code-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/oxide-code.png", mode = "644" },
+    { source = "packaging/icons/oxide-code-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/oxide-code.png", mode = "644" },
+    { source = "packaging/icons/oxide-code-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/oxide-code.png", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/oxide-code/README.md", mode = "644", doc = true },
+    { source = "THIRD_PARTY_NOTICES.md", dest = "/usr/share/doc/oxide-code/THIRD_PARTY_NOTICES.md", mode = "644", doc = true },
+]

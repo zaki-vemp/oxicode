@@ -13,78 +13,137 @@ use crate::icons::{self, ci};
 use crate::theme::Theme;
 
 pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::central_panel(&ctx.style())
-                .fill(app.theme.bg)
-                .inner_margin(egui::Margin::ZERO),
+    let studio = app.layout.is_studio();
+    let horizon = app.layout.is_horizon();
+    let frame = if horizon {
+        crate::horizon::plane_frame(
+            &app.theme,
+            app.theme.bg,
+            egui::Margin {
+                left: if app.sidebar_open {
+                    0
+                } else {
+                    crate::horizon::OUTER
+                },
+                right: if app.inspector_open {
+                    0
+                } else {
+                    crate::horizon::OUTER
+                },
+                top: 0,
+                bottom: 0,
+            },
         )
-        .show(ctx, |ui| {
-            // A Git diff is independent of any editable file — render it
-            // even with no editor open (e.g. a deleted file).
-            if app.git_diff.is_some() {
-                show_git_diff(app, ui);
-                return;
-            }
-            if app.active.is_none() {
+    } else if studio {
+        use crate::studio::EDGE;
+        crate::studio::island(
+            &app.theme,
+            app.theme.bg,
+            egui::Margin {
+                left: if app.sidebar_open { 0 } else { EDGE },
+                right: if app.bottom_open { 0 } else { EDGE },
+                top: 0,
+                bottom: EDGE,
+            },
+        )
+    } else {
+        egui::Frame::central_panel(&ctx.style())
+            .fill(app.theme.bg)
+            .inner_margin(egui::Margin::ZERO)
+    };
+    let fade = if horizon {
+        crate::horizon::entrance(app, ctx, 0.09)
+    } else if studio {
+        crate::studio::entrance(app, ctx, 0.12)
+    } else {
+        1.0
+    };
+    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        ui.multiply_opacity(fade);
+        if studio {
+            egui::TopBottomPanel::bottom("studio_footer")
+                .exact_height(crate::studio::FOOTER_H)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show_inside(ui, |ui| crate::studio::footer(app, ui));
+        }
+        // A Git diff is independent of any editable file — render it
+        // even with no editor open (e.g. a deleted file).
+        if app.git_diff.is_some() {
+            show_git_diff(app, ui);
+            return;
+        }
+        if app.active.is_none() {
+            if horizon {
+                crate::horizon::launchpad(app, ui);
+            } else if studio {
+                crate::studio::welcome(app, ui);
+            } else {
                 show_watermark(app, ui);
-                return;
             }
+            return;
+        }
+        if horizon {
+            crate::horizon::stage_header(app, ui);
+            crate::horizon::file_context_ribbon(app, ui);
+        } else if studio {
+            // Tabs live in the Studio title bar; leave room under the
+            // island's rounded top edge.
+            ui.add_space(4.0);
+            show_breadcrumbs(app, ui);
+        } else {
             show_tabs(app, ui);
             show_breadcrumbs(app, ui);
-            if let Some(active) = app.active.clone() {
-                if app.active_language() == crate::languages::Language::Json {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut app.json_view.tree, false, "Source");
-                        ui.selectable_value(&mut app.json_view.tree, true, "JSON Tree");
-                        if ui.button("Beautify JSON").clicked() {
-                            app.format_json(false);
-                        }
-                        if ui.button("Minify JSON").clicked() {
-                            app.format_json(true);
-                        }
-                    });
-                    if app.json_view.tree {
-                        if let Some(buffer) = app.workspace.as_ref().and_then(|w| w.get(&active)) {
-                            app.json_view.show(
-                                ui,
-                                active.clone(),
-                                buffer.revision(),
-                                &buffer.text(),
-                            );
-                        }
-                        return;
+        }
+        if let Some(active) = app.active.clone() {
+            if app.active_language() == crate::languages::Language::Json {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut app.json_view.tree, false, "Source");
+                    ui.selectable_value(&mut app.json_view.tree, true, "JSON Tree");
+                    if ui.button("Beautify JSON").clicked() {
+                        app.format_json(false);
                     }
-                }
-                if app.preview.wants_preview(&active) {
-                    let source = app
-                        .workspace
-                        .as_ref()
-                        .and_then(|w| w.get(&active))
-                        .map(|b| b.text());
-                    if app.preview.show(ctx, ui, &active, source) {
-                        app.preview.source_paths.insert(active.clone());
-                        app.open_file(&active);
+                    if ui.button("Minify JSON").clicked() {
+                        app.format_json(true);
                     }
-                    return;
-                }
-                if crate::preview::has_source(&active) && ui.button("Open Preview").clicked() {
-                    app.preview.source_paths.remove(&active);
-                    app.preview.invalidate();
-                    return;
-                }
-            }
-            if app.diff_mode {
-                show_diff(app, ui);
-            } else if app.split_open {
-                ui.columns(2, |cols| {
-                    show_editor(app, ctx, &mut cols[0]);
-                    show_split_pane(app, &mut cols[1]);
                 });
-            } else {
-                show_editor(app, ctx, ui);
+                if app.json_view.tree {
+                    if let Some(buffer) = app.workspace.as_ref().and_then(|w| w.get(&active)) {
+                        app.json_view
+                            .show(ui, active.clone(), buffer.revision(), &buffer.text());
+                    }
+                    return;
+                }
             }
-        });
+            if app.preview.wants_preview(&active) {
+                let source = app
+                    .workspace
+                    .as_ref()
+                    .and_then(|w| w.get(&active))
+                    .map(|b| b.text());
+                if app.preview.show(ctx, ui, &active, source) {
+                    app.preview.source_paths.insert(active.clone());
+                    app.open_file(&active);
+                }
+                return;
+            }
+            if crate::preview::has_source(&active) && ui.button("Open Preview").clicked() {
+                app.preview.source_paths.remove(&active);
+                app.preview.invalidate();
+                return;
+            }
+        }
+        if app.diff_mode {
+            show_diff(app, ui);
+        } else if app.split_open {
+            ui.columns(2, |cols| {
+                show_editor(app, ctx, &mut cols[0]);
+                show_split_pane(app, &mut cols[1]);
+            });
+        } else {
+            show_editor(app, ctx, ui);
+        }
+    });
 }
 
 /// VS Code "watermark": a centered list of commands with key pills.
@@ -214,20 +273,27 @@ fn watermark_click(app: &mut OxideApp, label: &str) {
 
 // ---------- Tabs + breadcrumbs ----------
 
-fn show_tabs(app: &mut OxideApp, ui: &mut egui::Ui) {
+pub(crate) fn show_tabs(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
     let tabs = app.tabs.clone();
-    let (bar_rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 35.0), egui::Sense::hover());
-    let bp = ui.painter_at(bar_rect);
-    bp.rect_filled(bar_rect, 0.0, theme.tab_bg);
-    bp.line_segment(
-        [
-            egui::pos2(bar_rect.left(), bar_rect.bottom() - 0.5),
-            egui::pos2(bar_rect.right(), bar_rect.bottom() - 0.5),
-        ],
-        egui::Stroke::new(1.0, theme.border),
+    let studio = app.layout.is_studio();
+    let (bar_rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), if studio { 40.0 } else { 35.0 }),
+        egui::Sense::hover(),
     );
+    let bp = ui.painter_at(bar_rect);
+    if studio {
+        // Tabs sit in the Studio title bar on the ground: no bar fill.
+    } else {
+        bp.rect_filled(bar_rect, 0.0, theme.tab_bg);
+        bp.line_segment(
+            [
+                egui::pos2(bar_rect.left(), bar_rect.bottom() - 0.5),
+                egui::pos2(bar_rect.right(), bar_rect.bottom() - 0.5),
+            ],
+            egui::Stroke::new(1.0_f32, theme.border),
+        );
+    }
 
     // Right-side controls region (split + ellipsis), then tabs scroll area.
     let (right_rect, tabs_rect) = {
@@ -244,6 +310,11 @@ fn show_tabs(app: &mut OxideApp, ui: &mut egui::Ui) {
         )
     };
 
+    let tabs_rect = if studio {
+        tabs_rect.with_min_x(tabs_rect.left() + 6.0)
+    } else {
+        tabs_rect
+    };
     let mut tabs_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(tabs_rect)
@@ -317,56 +388,61 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
         .is_some_and(|b| b.is_dirty());
     let selected = app.active.as_deref() == Some(tab);
 
-    let name_g =
-        ui.painter()
-            .layout_no_wrap(name.clone(), egui::FontId::proportional(13.0), theme.text);
-    let w = 10.0 + 16.0 + 6.0 + name_g.size().x + 6.0 + 20.0 + 4.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 35.0), egui::Sense::click());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(
-        rect,
-        0.0,
-        if selected {
-            theme.tab_active
-        } else {
-            theme.tab_bg
-        },
-    );
-    painter.line_segment(
-        [
-            egui::pos2(rect.right() - 0.5, rect.top() + 6.0),
-            egui::pos2(rect.right() - 0.5, rect.bottom() - 6.0),
-        ],
-        egui::Stroke::new(1.0, theme.border),
-    );
-    if selected {
-        painter.rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 1.0)),
-            0.0,
-            theme.accent,
-        );
-    }
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 18.0, rect.center().y),
-        egui::vec2(14.0, 14.0),
-    );
-    icons::draw_file_icon(&painter, icon_rect, &name);
-    ui.painter().galley(
-        egui::pos2(
-            icon_rect.right() + 6.0,
-            rect.center().y - name_g.size().y / 2.0,
-        ),
-        name_g,
-        if selected { theme.text } else { theme.dim },
-    );
-
-    // Close slot: dirty dot, X on hover.
-    let close_center = egui::pos2(rect.right() - 14.0, rect.center().y);
-    if dirty && !resp.hovered() {
-        icons::codicon(&painter, close_center, ci::CIRCLE_FILLED, 10.0, theme.dim);
+    let (rect, resp) = if app.layout.is_studio() {
+        crate::studio::tab_pill(ui, theme, &name, selected, dirty)
     } else {
-        icons::codicon(&painter, close_center, ci::CLOSE, 14.0, theme.dim);
-    }
+        let name_g =
+            ui.painter()
+                .layout_no_wrap(name.clone(), egui::FontId::proportional(13.0), theme.text);
+        let w = 10.0 + 16.0 + 6.0 + name_g.size().x + 6.0 + 20.0 + 4.0;
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 35.0), egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            0.0,
+            if selected {
+                theme.tab_active
+            } else {
+                theme.tab_bg
+            },
+        );
+        painter.line_segment(
+            [
+                egui::pos2(rect.right() - 0.5, rect.top() + 6.0),
+                egui::pos2(rect.right() - 0.5, rect.bottom() - 6.0),
+            ],
+            egui::Stroke::new(1.0_f32, theme.border),
+        );
+        if selected {
+            painter.rect_filled(
+                egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 1.0)),
+                0.0,
+                theme.accent,
+            );
+        }
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            egui::vec2(14.0, 14.0),
+        );
+        icons::draw_file_icon(&painter, icon_rect, &name);
+        ui.painter().galley(
+            egui::pos2(
+                icon_rect.right() + 6.0,
+                rect.center().y - name_g.size().y / 2.0,
+            ),
+            name_g,
+            if selected { theme.text } else { theme.dim },
+        );
+
+        // Close slot: dirty dot, X on hover.
+        let close_center = egui::pos2(rect.right() - 14.0, rect.center().y);
+        if dirty && !resp.hovered() {
+            icons::codicon(&painter, close_center, ci::CIRCLE_FILLED, 10.0, theme.dim);
+        } else {
+            icons::codicon(&painter, close_center, ci::CLOSE, 14.0, theme.dim);
+        }
+        (rect, resp)
+    };
 
     if resp.middle_clicked() {
         app.close_tab(tab);
@@ -730,7 +806,7 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     );
     crate::editor_find::paint(&app.find, ui, &output, view, theme.find_match);
     if app.minimap_enabled {
-        paint_minimap(app, ui, view, &active);
+        paint_minimap(app, ui, &output, view, &active, &diag_lines);
     }
     crate::intellisense::after_edit(
         app,
@@ -750,7 +826,7 @@ fn show_split_pane(app: &mut OxideApp, ui: &mut egui::Ui) {
     ui.painter().rect_filled(split_rect, 0.0, theme.bg);
     ui.painter().line_segment(
         [split_rect.left_top(), split_rect.left_bottom()],
-        egui::Stroke::new(1.0, theme.border),
+        egui::Stroke::new(1.0_f32, theme.border),
     );
     let Some(active) = app.active.clone() else {
         return;
@@ -839,24 +915,43 @@ fn paint_gutter(
         }
         let is_cursor = line_no == cursor_line;
         if is_cursor {
-            // VS Code renders the current line as a 2px outline, not a fill.
             let hl = egui::Rect::from_min_max(
                 egui::pos2(gutter_rect.right(), row_top),
                 egui::pos2(clip.right() - minimap_w, row_top + row_h),
             );
-            painter.rect_stroke(
-                hl,
-                0.0,
-                egui::Stroke::new(2.0, theme.line_hi),
-                egui::StrokeKind::Inside,
-            );
+            if app.layout.is_horizon() {
+                // Soft architectural tonal wash + crisp 3px accent bar in the gutter.
+                let wash = egui::Color32::from_rgba_unmultiplied(
+                    theme.text.r(),
+                    theme.text.g(),
+                    theme.text.b(),
+                    if theme.dark { 10 } else { 8 },
+                );
+                painter.rect_filled(hl, 0.0, wash);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(gutter_rect.left() + 3.0, row_top + 2.0),
+                        egui::pos2(gutter_rect.left() + 6.0, row_top + row_h - 2.0),
+                    ),
+                    1.5,
+                    theme.accent,
+                );
+            } else {
+                // VS Code renders the current line as a 2px outline, not a fill.
+                painter.rect_stroke(
+                    hl,
+                    0.0,
+                    egui::Stroke::new(2.0_f32, theme.line_hi),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
 
         // Diagnostic squiggle marker in the gutter.
         if let Some((_, sev)) = diag_lines.iter().find(|(l, _)| *l == line_no) {
             icons::codicon(
                 &painter,
-                egui::pos2(gutter_rect.left() + 8.0, row_center),
+                egui::pos2(gutter_rect.left() + 10.0, row_center),
                 match sev {
                     crate::diagnostics::Severity::Error => ci::ERROR,
                     crate::diagnostics::Severity::Warning => ci::WARNING,
@@ -878,16 +973,24 @@ fn paint_gutter(
             .and_then(|m| m.iter().find(|(l, _)| *l == line_no).map(|(_, c)| *c))
         {
             let c = match mark {
-                'A' => egui::Color32::from_rgb(0x58, 0x7c, 0x0c),
+                'A' => {
+                    if app.layout.is_horizon() {
+                        theme.git_added
+                    } else {
+                        egui::Color32::from_rgb(0x58, 0x7c, 0x0c)
+                    }
+                }
                 'D' => theme.git_deleted,
                 _ => theme.git_modified,
             };
+            let bar_w = if app.layout.is_horizon() { 3.0 } else { 2.0 };
+            let r = if app.layout.is_horizon() { 1.5 } else { 0.0 };
             painter.rect_filled(
                 egui::Rect::from_min_max(
-                    egui::pos2(gutter_rect.right() - 2.0, row_top),
-                    egui::pos2(gutter_rect.right(), row_top + row_h),
+                    egui::pos2(gutter_rect.right() - bar_w - 1.0, row_top + 1.0),
+                    egui::pos2(gutter_rect.right() - 1.0, row_top + row_h - 1.0),
                 ),
-                0.0,
+                r,
                 c,
             );
         }
@@ -1008,8 +1111,10 @@ fn truncate(s: &str, max: usize) -> String {
 fn paint_minimap(
     app: &mut OxideApp,
     ui: &mut egui::Ui,
+    output: &egui::widgets::text_edit::TextEditOutput,
     clip: egui::Rect,
     active: &std::path::Path,
+    diag_lines: &[(usize, crate::diagnostics::Severity)],
 ) {
     let Some(lines) = app
         .workspace
@@ -1020,6 +1125,7 @@ fn paint_minimap(
         return;
     };
     let theme = &app.theme;
+    let horizon = app.layout.is_horizon();
     let w = 80.0;
     let rect = egui::Rect::from_min_max(
         egui::pos2(clip.right() - w, clip.top()),
@@ -1027,6 +1133,20 @@ fn paint_minimap(
     );
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme.bg);
+    if horizon {
+        painter.line_segment(
+            [rect.left_top(), rect.left_bottom()],
+            egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(
+                    theme.text.r(),
+                    theme.text.g(),
+                    theme.text.b(),
+                    14,
+                ),
+            ),
+        );
+    }
     if lines.is_empty() {
         return;
     }
@@ -1045,7 +1165,7 @@ fn paint_minimap(
             continue;
         }
         let indent = ((line.len() - trimmed.len()) as f32 * 0.6).min(20.0);
-        let len_px = (trimmed.chars().count() as f32 * 0.75).min(w - 10.0 - indent);
+        let len_px = (trimmed.chars().count() as f32 * 0.75).min(w - 14.0 - indent);
         let color = if trimmed.starts_with("//") {
             theme.comment.gamma_multiply(0.55)
         } else if trimmed.starts_with("use ")
@@ -1060,7 +1180,7 @@ fn paint_minimap(
         };
         painter.rect_filled(
             egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 6.0 + indent, y),
+                egui::pos2(rect.left() + 8.0 + indent, y),
                 egui::vec2(len_px.max(3.0), 1.8),
             ),
             0.5,
@@ -1068,21 +1188,76 @@ fn paint_minimap(
         );
     }
 
-    // Viewport slider box on top of the minimap.
+    // Horizon minimap radar: project Git hunks + diagnostics across the file rail.
+    let map_h = (rows as f32 * 3.2).max(20.0);
+    let total_lines = lines.len().max(1) as f32;
+    if horizon {
+        if let Some(marks) = &app.gutter_marks {
+            for &(line_no, kind) in marks {
+                let frac = (line_no.saturating_sub(1) as f32 / total_lines).clamp(0.0, 1.0);
+                let y = rect.top() + 8.0 + frac * map_h;
+                let c = match kind {
+                    'A' => theme.git_added,
+                    'D' => theme.git_deleted,
+                    _ => theme.git_modified,
+                };
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 2.0, y),
+                        egui::vec2(3.0, 3.0),
+                    ),
+                    1.0,
+                    c,
+                );
+            }
+        }
+        for &(line_no, sev) in diag_lines {
+            let frac = (line_no.saturating_sub(1) as f32 / total_lines).clamp(0.0, 1.0);
+            let y = rect.top() + 8.0 + frac * map_h;
+            let c = match sev {
+                crate::diagnostics::Severity::Error => theme.error,
+                crate::diagnostics::Severity::Warning => theme.warning,
+                crate::diagnostics::Severity::Info => theme.accent,
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(rect.right() - 5.0, y), egui::vec2(3.5, 3.5)),
+                1.5,
+                c,
+            );
+        }
+    }
+
+    // Scroll-accurate viewport thumb on the minimap.
+    let doc_h = output.galley.size().y.max(clip.height()).max(1.0);
+    let top_frac = ((clip.top() - output.galley_pos.y) / doc_h).clamp(0.0, 1.0);
+    let vis_frac = (clip.height() / doc_h).clamp(0.08, 1.0);
+    let thumb_h = (vis_frac * map_h).clamp(24.0, rect.height() - 12.0);
+    let thumb_y = (rect.top() + 6.0 + top_frac * map_h)
+        .min(rect.bottom() - thumb_h - 4.0)
+        .max(rect.top() + 4.0);
     let vp_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 2.0, rect.top() + 6.0),
-        egui::vec2(w - 4.0, 62.0),
+        egui::pos2(rect.left() + 2.0, thumb_y),
+        egui::vec2(w - 4.0, thumb_h),
     );
     painter.rect_filled(
         vp_rect,
-        2.0,
-        egui::Color32::from_rgba_unmultiplied(100, 100, 120, 45),
+        if horizon { 4.0 } else { 2.0 },
+        if horizon {
+            egui::Color32::from_rgba_unmultiplied(
+                theme.text.r(),
+                theme.text.g(),
+                theme.text.b(),
+                if theme.dark { 22 } else { 18 },
+            )
+        } else {
+            egui::Color32::from_rgba_unmultiplied(100, 100, 120, 45)
+        },
     );
 
     let resp = ui.interact(rect, ui.id().with("minimap"), egui::Sense::click_and_drag());
     if resp.clicked() || resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let frac = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            let frac = ((pos.y - rect.top()) / map_h.max(rect.height())).clamp(0.0, 1.0);
             let line = ((frac * lines.len() as f32) as usize + 1).clamp(1, lines.len());
             app.pending_goto = Some((active.to_path_buf(), line));
         }
@@ -1121,77 +1296,121 @@ fn show_git_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
         .and_then(|s| d.path.strip_prefix(&s.root).ok())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| d.path.clone());
-    egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(rel.to_string_lossy().into_owned())
-                        .color(theme.text)
-                        .size(12.0),
-                );
-                ui.label(
-                    egui::RichText::new(format!(" {old_label} / {new_label}"))
-                        .color(theme.dim)
-                        .size(11.0),
-                );
-                if let Some(err) = &d.error {
+    if app.layout.is_horizon() {
+        let (added, removed) = diff::summarize(&rows);
+        crate::horizon::git_diff_header(
+            app,
+            ui,
+            &rel,
+            d.staged,
+            added,
+            removed,
+            d.error.as_deref(),
+        );
+    } else {
+        egui::Frame::default()
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!(" — {err}"))
-                            .color(theme.error)
+                        egui::RichText::new(rel.to_string_lossy().into_owned())
+                            .color(theme.text)
+                            .size(12.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(" {old_label} / {new_label}"))
+                            .color(theme.dim)
                             .size(11.0),
                     );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close Diff").clicked() {
-                        app.git_diff = None;
-                        app.git.cancel_diff();
+                    if let Some(err) = &d.error {
+                        ui.label(
+                            egui::RichText::new(format!(" — {err}"))
+                                .color(theme.error)
+                                .size(11.0),
+                        );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close Diff").clicked() {
+                            app.git_diff = None;
+                            app.git.cancel_diff();
+                        }
+                    });
                 });
             });
-        });
-    ui.separator();
-    if d.error.is_some() {
+        ui.separator();
+    }
+    if let Some(err) = &d.error {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::same(24))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(err).color(theme.dim).size(13.0));
+            });
         return;
     }
     let font = egui::FontId::monospace(app.font_size);
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.columns(2, |cols| {
-                for (col, side) in [(0, true), (1, false)] {
-                    cols[col].vertical(|ui| {
-                        for row in &rows {
-                            let (text, bg, fg, no) = match (row.tag, side) {
-                                (crate::diff::DiffTag::Delete, true) => (
-                                    row.text.clone(),
-                                    Some(theme.removed),
-                                    theme.removed_text,
-                                    row.old_no,
-                                ),
-                                (crate::diff::DiffTag::Equal, _) => (
-                                    row.text.clone(),
-                                    None,
-                                    theme.text,
-                                    if side { row.old_no } else { row.new_no },
-                                ),
-                                (crate::diff::DiffTag::Insert, false) => (
-                                    row.text.clone(),
-                                    Some(theme.added),
-                                    theme.added_text,
-                                    row.new_no,
-                                ),
-                                _ => (String::new(), Some(theme.sidebar), theme.dim, None),
-                            };
-                            let no = no
-                                .map(|n| format!("{:>4} ", n + 1))
-                                .unwrap_or_else(|| "     ".to_string());
-                            paint_diff_row(ui, &font, &theme, &no, &text, bg, fg);
-                        }
-                    });
-                }
-            });
-        });
+    let row_h = ui.fonts(|f| f.row_height(&font)) + 4.0;
+    let scroll_key = ui.id().with(("git-diff-init", &d.path, d.staged));
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(("git-diff-scroll", &d.path, d.staged))
+        .auto_shrink([false, false]);
+    if !ui.data(|data| data.get_temp::<bool>(scroll_key).unwrap_or(false)) {
+        if let Some(first_change) = rows.iter().position(|r| r.tag != DiffTag::Equal) {
+            let offset = (first_change.saturating_sub(4) as f32 * row_h).max(0.0);
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        ui.data_mut(|data| data.insert_temp(scroll_key, true));
+    }
+    let total_w = ui.available_width();
+    let half_w = ((total_w - 1.0) * 0.5).max(120.0);
+    scroll.show_rows(ui, row_h, rows.len(), |ui, visible| {
+        for row in &rows[visible] {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
+            let left_r = egui::Rect::from_min_size(rect.min, egui::vec2(half_w, row_h));
+            let right_r =
+                egui::Rect::from_min_max(egui::pos2(left_r.right() + 1.0, rect.top()), rect.max);
+            for (col_r, side) in [(left_r, true), (right_r, false)] {
+                let (text, bg, fg, no) = match (row.tag, side) {
+                    (DiffTag::Delete, true) => (
+                        row.text.as_str(),
+                        Some(theme.removed),
+                        theme.removed_text,
+                        row.old_no,
+                    ),
+                    (DiffTag::Equal, _) => (
+                        row.text.as_str(),
+                        None,
+                        theme.text,
+                        if side { row.old_no } else { row.new_no },
+                    ),
+                    (DiffTag::Insert, false) => (
+                        row.text.as_str(),
+                        Some(theme.added),
+                        theme.added_text,
+                        row.new_no,
+                    ),
+                    _ => ("", Some(theme.sidebar), theme.dim, None),
+                };
+                paint_diff_cell(
+                    ui,
+                    col_r,
+                    &font,
+                    &theme,
+                    DiffCell {
+                        line_no: no,
+                        text,
+                        bg,
+                        fg,
+                    },
+                );
+            }
+            ui.painter().vline(
+                left_r.right() + 0.5,
+                rect.y_range(),
+                egui::Stroke::new(1.0_f32, theme.border),
+            );
+        }
+    });
 }
 
 // ---------- Split-pane diff view ----------
@@ -1260,100 +1479,118 @@ fn show_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
     ui.separator();
 
     let font = egui::FontId::monospace(app.font_size);
-    egui::ScrollArea::both()
+    let row_h = ui.fonts(|f| f.row_height(&font)) + 4.0;
+    let total_w = ui.available_width();
+    let half_w = ((total_w - 1.0) * 0.5).max(120.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("local-diff-scroll", &active))
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.columns(2, |cols| {
-                cols[0].vertical(|ui| {
-                    for row in &rows {
-                        let (text, bg, fg) = match row.tag {
-                            DiffTag::Delete => {
-                                (row.text.clone(), Some(theme.removed), theme.removed_text)
-                            }
-                            DiffTag::Equal => (row.text.clone(), None, theme.text),
-                            DiffTag::Insert => (String::new(), Some(theme.sidebar), theme.dim),
-                        };
-                        let no = row
-                            .old_no
-                            .map(|n| format!("{:>4} ", n + 1))
-                            .unwrap_or_else(|| "     ".to_string());
-                        paint_diff_row(ui, &font, &theme, &no, &text, bg, fg);
-                    }
-                });
-                cols[1].vertical(|ui| {
-                    for row in &rows {
-                        let (text, bg, fg) = match row.tag {
-                            DiffTag::Insert => {
-                                (row.text.clone(), Some(theme.added), theme.added_text)
-                            }
-                            DiffTag::Equal => (row.text.clone(), None, theme.text),
-                            DiffTag::Delete => (String::new(), Some(theme.sidebar), theme.dim),
-                        };
-                        let no = row
-                            .new_no
-                            .map(|n| format!("{:>4} ", n + 1))
-                            .unwrap_or_else(|| "     ".to_string());
-                        paint_diff_row(ui, &font, &theme, &no, &text, bg, fg);
-                    }
-                });
-            });
+        .show_rows(ui, row_h, rows.len(), |ui, visible| {
+            for row in &rows[visible] {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
+                let left_r = egui::Rect::from_min_size(rect.min, egui::vec2(half_w, row_h));
+                let right_r = egui::Rect::from_min_max(
+                    egui::pos2(left_r.right() + 1.0, rect.top()),
+                    rect.max,
+                );
+                let (l_txt, l_bg, l_fg) = match row.tag {
+                    DiffTag::Delete => (row.text.as_str(), Some(theme.removed), theme.removed_text),
+                    DiffTag::Equal => (row.text.as_str(), None, theme.text),
+                    DiffTag::Insert => ("", Some(theme.sidebar), theme.dim),
+                };
+                paint_diff_cell(
+                    ui,
+                    left_r,
+                    &font,
+                    &theme,
+                    DiffCell {
+                        line_no: row.old_no,
+                        text: l_txt,
+                        bg: l_bg,
+                        fg: l_fg,
+                    },
+                );
+                let (r_txt, r_bg, r_fg) = match row.tag {
+                    DiffTag::Insert => (row.text.as_str(), Some(theme.added), theme.added_text),
+                    DiffTag::Equal => (row.text.as_str(), None, theme.text),
+                    DiffTag::Delete => ("", Some(theme.sidebar), theme.dim),
+                };
+                paint_diff_cell(
+                    ui,
+                    right_r,
+                    &font,
+                    &theme,
+                    DiffCell {
+                        line_no: row.new_no,
+                        text: r_txt,
+                        bg: r_bg,
+                        fg: r_fg,
+                    },
+                );
+                ui.painter().vline(
+                    left_r.right() + 0.5,
+                    rect.y_range(),
+                    egui::Stroke::new(1.0_f32, theme.border),
+                );
+            }
         });
 }
 
-fn paint_diff_row(
-    ui: &mut egui::Ui,
-    font: &egui::FontId,
-    theme: &Theme,
-    line_no: &str,
-    text: &str,
+/// One side of a diff row: its line number, text and colours.
+struct DiffCell<'a> {
+    line_no: Option<usize>,
+    text: &'a str,
     bg: Option<egui::Color32>,
     fg: egui::Color32,
+}
+
+fn paint_diff_cell(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    font: &egui::FontId,
+    theme: &Theme,
+    cell: DiffCell<'_>,
 ) {
-    let display: std::borrow::Cow<'_, str> = if text.is_empty() {
-        std::borrow::Cow::Borrowed(" ")
-    } else if text.chars().count() > 140 {
-        let mut t: String = text.chars().take(140).collect();
-        t.push('…');
-        std::borrow::Cow::Owned(t)
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
-    let job = {
-        let mut job = egui::text::LayoutJob::default();
-        job.append(
-            line_no,
-            0.0,
-            egui::text::TextFormat {
-                font_id: font.clone(),
-                color: theme.gutter,
-                ..Default::default()
-            },
-        );
-        job.append(
-            display.as_ref(),
-            0.0,
-            egui::text::TextFormat {
-                font_id: font.clone(),
-                color: fg,
-                ..Default::default()
-            },
-        );
-        job
-    };
-    let galley = ui.fonts(|f| f.layout_job(job));
-    let mut frame = egui::Frame::default().inner_margin(egui::Margin {
-        left: 4,
-        right: 4,
-        top: 1,
-        bottom: 1,
-    });
+    let DiffCell {
+        line_no,
+        text,
+        bg,
+        fg,
+    } = cell;
+    let p = ui.painter_at(rect);
     if let Some(bg) = bg {
-        frame = frame.fill(bg);
+        p.rect_filled(rect, 0.0, bg);
     }
-    frame.show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(galley);
-    });
+    let no = line_no
+        .map(|n| format!("{:>4} ", n + 1))
+        .unwrap_or_else(|| "     ".to_string());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &no,
+        0.0,
+        egui::text::TextFormat {
+            font_id: font.clone(),
+            color: theme.gutter,
+            ..Default::default()
+        },
+    );
+    job.append(
+        text,
+        0.0,
+        egui::text::TextFormat {
+            font_id: font.clone(),
+            color: fg,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 10.0).max(20.0));
+    let galley = p.layout_job(job);
+    p.galley(
+        egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
 }
 
 #[cfg(test)]

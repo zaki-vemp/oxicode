@@ -53,7 +53,12 @@ def package(no_build=False):
         shutil.copy2(ROOT / file, stage / file)
     if (ROOT / "HARDENING_REPORT.md").is_file():
         shutil.copy2(ROOT / "HARDENING_REPORT.md", stage / "HARDENING_REPORT.md")
-    shutil.copytree(ROOT / "docs", stage / "docs")
+    # Ship the written docs, not the marketing page, demo video or screenshots.
+    shutil.copytree(
+        ROOT / "docs",
+        stage / "docs",
+        ignore=shutil.ignore_patterns("showcase", "demo", "screenshots", ".taste-skill"),
+    )
     licenses = stage / "licenses"
     licenses.mkdir()
     for source_file, target in [

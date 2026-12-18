@@ -20,6 +20,7 @@ enum Entry {
     Item(&'static str, Binding, Action),
     Separator,
     Recent,
+    Layouts,
     Themes,
 }
 use Entry::*;
@@ -173,6 +174,11 @@ const MENUS: &[(&str, &[Entry])] = &[
                 a.save_config();
             }),
             item("Toggle Diff vs Saved", |a| a.diff_mode = !a.diff_mode),
+            item("Toggle Live Inspector", |a| {
+                a.inspector_open = !a.inspector_open;
+                a.save_config();
+            }),
+            Layouts,
             Themes,
         ],
     ),
@@ -399,66 +405,96 @@ impl OxideApp {
             buttons.push(response);
         }
         for ((name, items), button) in MENUS.iter().zip(buttons) {
-            Popup::menu(&button).id(id(name)).show(|ui| {
-                menu_style_accent(ui, &self.theme);
-                ui.set_min_width(308.0);
-                ui.spacing_mut().interact_size.y = 23.0;
-                ui.spacing_mut().button_padding.x = 18.0;
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for entry in *items {
-                    match entry {
-                        Separator => {
-                            ui.separator();
-                        }
-                        Recent => {
-                            ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
-                        }
-                        Themes => {
-                            ui.menu_button("Color Theme", |ui| {
-                                menu_style_accent(ui, &self.theme);
-                                for (name, kind) in ThemeKind::all() {
-                                    if ui
-                                        .selectable_label(
-                                            self.extension_theme.is_none()
-                                                && self.theme_kind == *kind,
-                                            *name,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.select_theme(*kind);
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        }
-                        Item(label, binding, action) => {
-                            let keys = match binding {
-                                Binding::Key(k) | Binding::Editor(k) => ui.ctx().format_shortcut(k),
-                                Binding::Chord(k) => format!(
-                                    "{} {}",
-                                    ui.ctx()
-                                        .format_shortcut(&KeyboardShortcut::new(CMD, Key::K)),
-                                    ui.ctx().format_shortcut(k)
-                                ),
-                                Binding::None => String::new(),
-                            };
-                            let button = egui::Button::new(*label).shortcut_text(
-                                keys.replace("Comma", ",")
-                                    .replace("Backtick", "`")
-                                    .replace("Backslash", "\\"),
-                            );
-                            if ui
-                                .add_enabled(self.command_enabled(label), button)
-                                .clicked()
-                            {
+            Popup::menu(&button)
+                .id(id(name))
+                .show(|ui| self.menu_entries(ui, items));
+        }
+    }
+
+    /// The rows of one menu, shared by the menu bar and the Studio menu.
+    fn menu_entries(&mut self, ui: &mut Ui, items: &[Entry]) {
+        menu_style_accent(ui, &self.theme);
+        ui.set_min_width(308.0);
+        ui.spacing_mut().interact_size.y = 23.0;
+        ui.spacing_mut().button_padding.x = 18.0;
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for entry in items {
+            match entry {
+                Separator => {
+                    ui.separator();
+                }
+                Recent => {
+                    ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
+                }
+                Layouts => {
+                    ui.menu_button("Layout", |ui| {
+                        menu_style_accent(ui, &self.theme);
+                        for (layout, label) in [
+                            (crate::studio::UiLayout::Horizon, "Horizon (3-Plane + Dock)"),
+                            (crate::studio::UiLayout::Studio, "Studio (Floating Islands)"),
+                            (crate::studio::UiLayout::Classic, "Classic (VS Code)"),
+                        ] {
+                            if ui.selectable_label(self.layout == layout, label).clicked() {
+                                self.set_layout(layout);
                                 ui.close();
-                                self.menu_action = Some(*action);
-                                ui.ctx().request_repaint();
                             }
                         }
+                    });
+                }
+                Themes => {
+                    ui.menu_button("Color Theme", |ui| {
+                        menu_style_accent(ui, &self.theme);
+                        for (name, kind) in ThemeKind::all() {
+                            if ui
+                                .selectable_label(
+                                    self.extension_theme.is_none() && self.theme_kind == *kind,
+                                    *name,
+                                )
+                                .clicked()
+                            {
+                                self.select_theme(*kind);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                Item(label, binding, action) => {
+                    let keys = match binding {
+                        Binding::Key(k) | Binding::Editor(k) => ui.ctx().format_shortcut(k),
+                        Binding::Chord(k) => format!(
+                            "{} {}",
+                            ui.ctx()
+                                .format_shortcut(&KeyboardShortcut::new(CMD, Key::K)),
+                            ui.ctx().format_shortcut(k)
+                        ),
+                        Binding::None => String::new(),
+                    };
+                    let button = egui::Button::new(*label).shortcut_text(
+                        keys.replace("Comma", ",")
+                            .replace("Backtick", "`")
+                            .replace("Backslash", "\\"),
+                    );
+                    if ui
+                        .add_enabled(self.command_enabled(label), button)
+                        .clicked()
+                    {
+                        ui.close();
+                        self.menu_action = Some(*action);
+                        ui.ctx().request_repaint();
                     }
                 }
-            });
+            }
+        }
+    }
+
+    /// Studio header menu: every top-level menu as a submenu of one button.
+    pub(crate) fn studio_menu(&mut self, ui: &mut Ui) {
+        menu_style_accent(ui, &self.theme);
+        ui.set_min_width(180.0);
+        ui.spacing_mut().interact_size.y = 26.0;
+        ui.spacing_mut().button_padding.x = 12.0;
+        for (name, items) in MENUS {
+            ui.menu_button(*name, |ui| self.menu_entries(ui, items));
         }
     }
 
@@ -480,6 +516,11 @@ impl OxideApp {
     }
 
     fn show_activity(&mut self, activity: Activity) {
+        if self.layout.is_horizon() && activity == Activity::Git {
+            self.inspector_tab = crate::horizon::InspectorTab::Git;
+            self.inspector_open = true;
+            return;
+        }
         self.activity = activity;
         self.sidebar_open = true;
     }
@@ -520,7 +561,7 @@ impl OxideApp {
         }
     }
 
-    pub(super) fn toggle_panel(&mut self) {
+    pub(crate) fn toggle_panel(&mut self) {
         if self.bottom_open {
             self.hide_panel();
         } else {

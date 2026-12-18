@@ -21,7 +21,8 @@ pub enum DiffTag {
     Insert,
 }
 
-const MYERS_LIMIT: usize = 4_000_000; // cells of the edit graph
+const MYERS_MAX_LINES: usize = 20_000;
+const MYERS_MAX_EDIT_DIST: isize = 1_200;
 
 /// Diff `old` against `new`, returning rows in display order.
 pub fn diff_lines(old: &[String], new: &[String]) -> Vec<DiffRow> {
@@ -53,10 +54,10 @@ pub fn diff_lines(old: &[String], new: &[String]) -> Vec<DiffRow> {
     let mid_old = &old[pre..old.len() - suf];
     let mid_new = &new[pre..new.len() - suf];
 
-    let mid = if mid_old.len() * mid_new.len() > MYERS_LIMIT {
+    let mid = if mid_old.len() + mid_new.len() > MYERS_MAX_LINES {
         naive_rows(mid_old, mid_new)
     } else {
-        myers_rows(mid_old, mid_new)
+        myers_rows(mid_old, mid_new).unwrap_or_else(|| naive_rows(mid_old, mid_new))
     };
 
     let mut rows = Vec::with_capacity(old.len().max(new.len()));
@@ -137,34 +138,37 @@ fn naive_rows(old: &[String], new: &[String]) -> Vec<DiffRow> {
     rows
 }
 
-/// Myers greedy diff on the trimmed middle. Returns rows with local numbering.
-fn myers_rows(a: &[String], b: &[String]) -> Vec<DiffRow> {
+/// Myers greedy diff on the trimmed middle. Returns `None` if edit distance
+/// exceeds `MYERS_MAX_EDIT_DIST`, allowing a fast bounded fallback.
+fn myers_rows(a: &[String], b: &[String]) -> Option<Vec<DiffRow>> {
     let n = a.len();
     let m = b.len();
     if n == 0 {
-        return b
-            .iter()
-            .map(|l| DiffRow {
-                tag: DiffTag::Insert,
-                old_no: None,
-                new_no: None,
-                text: l.clone(),
-            })
-            .collect();
+        return Some(
+            b.iter()
+                .map(|l| DiffRow {
+                    tag: DiffTag::Insert,
+                    old_no: None,
+                    new_no: None,
+                    text: l.clone(),
+                })
+                .collect(),
+        );
     }
     if m == 0 {
-        return a
-            .iter()
-            .map(|l| DiffRow {
-                tag: DiffTag::Delete,
-                old_no: None,
-                new_no: None,
-                text: l.clone(),
-            })
-            .collect();
+        return Some(
+            a.iter()
+                .map(|l| DiffRow {
+                    tag: DiffTag::Delete,
+                    old_no: None,
+                    new_no: None,
+                    text: l.clone(),
+                })
+                .collect(),
+        );
     }
 
-    let max = n + m;
+    let max = (n + m).min(MYERS_MAX_EDIT_DIST as usize);
     let size = 2 * max + 1;
     let idx = |k: isize| (k + max as isize) as usize;
     let mut v = vec![0isize; size];
@@ -194,7 +198,7 @@ fn myers_rows(a: &[String], b: &[String]) -> Vec<DiffRow> {
         trace.push(cur.clone());
         v = cur;
     }
-    let d = found.unwrap_or(max as isize);
+    let d = found?;
 
     // Backtrack.
     let mut x = n as isize;
@@ -265,7 +269,7 @@ fn myers_rows(a: &[String], b: &[String]) -> Vec<DiffRow> {
             }
         }
     }
-    rows
+    Some(rows)
 }
 
 /// (added_lines, removed_lines) for the status display.

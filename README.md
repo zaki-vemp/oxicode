@@ -5,6 +5,25 @@ A native Rust desktop code editor with a VS Code inspired workbench, built with
 This is an independent editor under development, not a feature-complete or
 pixel-identical VS Code replacement.
 
+## Download
+
+Installers are built by GitHub Actions for every tagged release (see
+[Releases](https://github.com/zaki-vemp/oxicode/releases)); the latest
+untagged builds are attached to runs of the `release` workflow under
+[Actions](https://github.com/zaki-vemp/oxicode/actions/workflows/release.yml).
+
+| Platform | Files |
+| --- | --- |
+| Debian, Ubuntu, Mint, Pop!_OS | `oxide-code_<version>_amd64.deb` / `_arm64.deb` — `sudo apt install ./oxide-code_*.deb` |
+| Fedora, openSUSE, RHEL | `oxide-code-<version>.x86_64.rpm` / `.aarch64.rpm` — `sudo dnf install ./oxide-code-*.rpm` |
+| Any Linux | `OxideCode-<version>-x86_64.AppImage` / `-aarch64.AppImage` — `chmod +x` and run; or the portable `.tar.gz` |
+| Windows 10/11 | `OxideCode-<version>-windows-x64-setup.exe` (per-user or all-users install, optional PATH and "Open with OxideCode" menu), or the portable `.zip` |
+| macOS 11+ (Apple silicon and Intel) | `OxideCode-<version>-macos-universal.dmg` or `.zip` |
+
+The macOS build is ad-hoc signed, not notarized: on first launch right-click
+OxideCode in Applications and choose **Open**. Every release has a
+`SHA256SUMS` file. To cut a release, push a tag such as `v0.1.0`.
+
 ## Build a runnable package
 
 Install a current stable Rust toolchain and Python 3.11 or newer, then run:
@@ -105,7 +124,11 @@ disable servers entirely.
 
 ## Available features
 
-- Activity bar, explorer, tabs, breadcrumbs, outline, status bar, menus, command
+- **Three switchable window layouts** (`Horizon`, `Studio`, and `Classic`):
+  - **Horizon**: three-plane architecture with a Left Navigator (pinned open files + workspace tree), Center Code Canvas (pill tabs, contextual Git delta ribbon, scroll-accurate minimap hunk radar), simultaneous Right Live Inspector (`Git` with curved-lane commit timeline, cursor-tracking `Symbols` map, and `Checks`), Top Omnibar Bridge, and a centered Floating Bottom Command Dock. Switch anytime via the bottom-right dock pill, `View → Layout`, Settings, or `OXIDE_LAYOUT=horizon|studio|classic`. See the [30 fps demo recording](docs/demo/oxide-horizon-demo.mp4) and [interactive showcase](docs/showcase/index.html).
+  - **Studio**: floating island layout with a left pill rail and segmented panel controls.
+  - **Classic**: edge-to-edge VS Code inspired layout.
+- Activity bar / dock, explorer, tabs, breadcrumbs, outline, status bar, menus, command
   palette, quick-open, and resizable side/bottom panels.
 - Native text editing, undo/redo, per-file cursor state, regex find/replace,
   syntax highlighting for nearly 40 languages, and LSP IntelliSense (see above).

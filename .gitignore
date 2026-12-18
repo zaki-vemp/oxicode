@@ -6,3 +6,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 oxide-backups/
+
+# Design checker caches (headless Chrome profiles, screenshots)
+.taste-skill/

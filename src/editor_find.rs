@@ -225,7 +225,7 @@ pub fn paint(
                     egui::pos2(b.right().max(a.left() + 2.0), a.bottom()),
                 ),
                 0.0,
-                egui::Stroke::new(1.0, color),
+                egui::Stroke::new(1.0_f32, color),
                 egui::StrokeKind::Inside,
             );
         }
