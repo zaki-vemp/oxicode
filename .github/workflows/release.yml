@@ -1,32 +1,42 @@
 name: release
 
-# Builds installers for every platform.
-#   - Run it by hand (Actions > release > Run workflow), or push a change to
-#     the packaging on master: installers are attached to the run as
+# Builds installers for every platform:
+#   macOS  .dmg (universal) + .zip
+#   Windows setup.exe (Inno Setup) + portable .zip
+#   Linux  .deb, .rpm, .AppImage, .tar.gz (x86_64 and aarch64)
+#
+#   - Every push to master (docs-only changes excepted) and manual runs
+#     (Actions > release > Run workflow) attach the installers to the run as
 #     downloadable artifacts.
 #   - Push a tag like v0.1.0: the same installers are published as a
 #     GitHub Release with a SHA256SUMS file.
 on:
   push:
-    tags: ["v*"]
     branches: [master]
-    paths:
-      - ".github/workflows/release.yml"
-      - "packaging/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
+    tags: ["v*"]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to master replaces an unfinished build; tag builds always finish.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   linux:
     name: Linux ${{ matrix.arch }} (deb, rpm, AppImage, tar.gz)
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -38,11 +48,18 @@ jobs:
           - arch: aarch64
             runner: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Install cargo-deb and cargo-generate-rpm
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
 
       - name: Install build dependencies
         run: |
@@ -64,14 +81,11 @@ jobs:
 
       - name: Debian package (.deb)
         run: |
-          cargo install cargo-deb --locked
           mkdir -p dist
           cargo deb --no-build --no-strip --output dist/
 
       - name: RPM package (.rpm)
-        run: |
-          cargo install cargo-generate-rpm --locked
-          cargo generate-rpm --output dist/
+        run: cargo generate-rpm --output dist/
 
       - name: AppImage
         env:
@@ -101,7 +115,7 @@ jobs:
           test -x /usr/bin/oxide-code
           dpkg -L oxide-code | grep -q oxide-code.desktop
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: oxicode-linux-${{ matrix.arch }}
           if-no-files-found: error
@@ -114,10 +128,14 @@ jobs:
   windows:
     name: Windows x64 (setup.exe, zip)
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -145,7 +163,7 @@ jobs:
           }
           iscc "/DAppVersion=${{ steps.meta.outputs.version }}" "/DSourceDir=$env:GITHUB_WORKSPACE" packaging\windows\oxide-code.iss
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: oxicode-windows-x64
           if-no-files-found: error
@@ -156,11 +174,15 @@ jobs:
   macos:
     name: macOS universal (dmg, zip)
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-universal
 
       - name: Build Apple silicon and Intel
         run: |
@@ -228,7 +250,7 @@ jobs:
             "dist/OxideCode-${VERSION}-macos-universal.dmg"
           ditto -c -k --keepParent stage/OxideCode.app "dist/OxideCode-${VERSION}-macos-universal.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: oxicode-macos-universal
           if-no-files-found: error
@@ -244,7 +266,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
