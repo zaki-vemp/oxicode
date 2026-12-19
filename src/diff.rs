@@ -272,20 +272,6 @@ fn myers_rows(a: &[String], b: &[String]) -> Option<Vec<DiffRow>> {
     Some(rows)
 }
 
-/// (added_lines, removed_lines) for the status display.
-pub fn summarize(rows: &[DiffRow]) -> (usize, usize) {
-    let mut a = 0;
-    let mut r = 0;
-    for row in rows {
-        match row.tag {
-            DiffTag::Insert => a += 1,
-            DiffTag::Delete => r += 1,
-            DiffTag::Equal => {}
-        }
-    }
-    (a, r)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,8 +289,8 @@ mod tests {
     #[test]
     fn detects_insert_and_delete() {
         let rows = diff_lines(&s(&["a", "b", "c"]), &s(&["a", "x", "c", "d"]));
-        let (added, removed) = summarize(&rows);
-        assert_eq!((added, removed), (2, 1));
+        let count = |t: DiffTag| rows.iter().filter(|r| r.tag == t).count();
+        assert_eq!((count(DiffTag::Insert), count(DiffTag::Delete)), (2, 1));
         // Reconstruct new text from Equal+Insert rows.
         let rebuilt: Vec<&str> = rows
             .iter()

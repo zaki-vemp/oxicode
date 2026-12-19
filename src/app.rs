@@ -135,6 +135,16 @@ pub struct OxideApp {
     pub git: GitState,
     pub git_refresh: std::time::Instant,
     pub git_diff: Option<crate::git::GitDiff>,
+    /// Bumped whenever `git_diff` is replaced; keys the diff model cache.
+    pub git_diff_gen: u64,
+    /// Reopen this (relative path, staged) diff after the next status.
+    pub git_diff_follow: Option<(PathBuf, bool)>,
+    /// Set once the action behind `git_diff_follow` has finished.
+    git_diff_follow_armed: bool,
+    pub diff_cache: crate::diff_view::Cache,
+    pub diff_prefs: crate::diff_view::Prefs,
+    /// Open git dialog (branch name, pick list, confirmation).
+    pub git_prompt: Option<crate::git_menu::Prompt>,
     pub git_index: std::collections::HashMap<std::path::PathBuf, Option<String>>,
     git_index_pending: HashSet<PathBuf>,
     index_active: Option<PathBuf>,
@@ -356,6 +366,12 @@ impl OxideApp {
             git: GitState::new(ctx.clone()),
             git_refresh: std::time::Instant::now(),
             git_diff: None,
+            git_diff_gen: 0,
+            git_diff_follow: None,
+            git_diff_follow_armed: false,
+            diff_cache: Default::default(),
+            diff_prefs: Default::default(),
+            git_prompt: None,
             git_index: std::collections::HashMap::new(),
             git_index_pending: HashSet::new(),
             index_active: None,
@@ -646,6 +662,72 @@ impl OxideApp {
         self.diag_rx = None;
         self.diag_busy = false;
         self.blame = None;
+    }
+
+    /// After a git command rewrote files: refresh every open buffer that has
+    /// no unsaved edits. Buffers with edits keep them.
+    pub fn reload_from_disk(&mut self) {
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
+        let changed = ws.reload_clean();
+        if let Some(active) = self.active.clone() {
+            if changed.contains(&active) {
+                if let Some(b) = ws.get(&active) {
+                    self.editor_text = b.text();
+                    self.editor_for = Some(active);
+                }
+            }
+        }
+    }
+
+    /// Reload specific paths (relative to the repository root) from disk.
+    fn reload_paths(&mut self, rels: &[PathBuf]) {
+        let root = self.git.snapshot.as_ref().map(|s| s.root.clone());
+        for rel in rels {
+            let abs = root
+                .as_ref()
+                .map(|r| r.join(rel))
+                .unwrap_or_else(|| rel.clone());
+            if let (Some(ws), Ok(text)) = (self.workspace.as_mut(), std::fs::read_to_string(&abs)) {
+                if let Some(buf) = ws.get_mut(&abs) {
+                    buf.set_text(&text);
+                    buf.mark_saved();
+                }
+                if self.active.as_ref() == Some(&abs) {
+                    self.editor_text = text;
+                    self.editor_for = Some(abs);
+                }
+            }
+        }
+    }
+
+    /// Show the diff for `rel` again after a stage/unstage changed it: the
+    /// same side while it still has changes, else the other side, else close.
+    fn follow_diff(&mut self, snap: &crate::git::GitSnapshot, rel: &Path, staged: bool) {
+        let entry = snap.entries.iter().find(|e| e.path == rel).cloned();
+        let has = |e: &crate::git::GitEntry, staged: bool| {
+            if staged {
+                e.is_staged()
+            } else {
+                e.is_unstaged() || e.is_untracked()
+            }
+        };
+        match entry {
+            Some(e) if has(&e, staged) => {
+                self.git
+                    .request_diff(&snap.root, &e, staged, snap.head.is_some())
+            }
+            Some(e) if has(&e, !staged) => {
+                self.git
+                    .request_diff(&snap.root, &e, !staged, snap.head.is_some())
+            }
+            _ => {
+                self.git_diff = None;
+                self.git.cancel_diff();
+                self.status("No changes left in this file.".into());
+            }
+        }
     }
 
     pub fn open_file(&mut self, path: &Path) {
@@ -1515,6 +1597,10 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
 
 impl OxideApp {
     fn run_palette_item(&mut self, title: &str) {
+        if let Some(cmd) = crate::git_menu::palette_cmd(title) {
+            crate::git_menu::run(self, cmd);
+            return;
+        }
         match title {
             "Snippets: Insert Snippet…" => self.show_snippets = true,
             "Trigger Suggest" => self.intellisense.completion_requested = true,
@@ -1768,9 +1854,39 @@ impl OxideApp {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.horizontal_centered(|ui| {
                     if let Some(branch) = &branch {
-                        if status_icon_text(ui, &theme, ci::GIT_BRANCH, branch, "").clicked() {
-                            self.activity = Activity::Git;
-                            self.sidebar_open = true;
+                        if status_icon_text(ui, &theme, ci::GIT_BRANCH, branch, "Checkout to…")
+                            .clicked()
+                        {
+                            crate::git_menu::run(self, crate::git_menu::Cmd::Checkout);
+                        }
+                    }
+                    // Sync state: running command, or behind/ahead counts.
+                    let sync = self.git.snapshot.as_ref().and_then(|s| {
+                        if let Some(t) = self.git.running.first() {
+                            Some((format!("{t}…"), "Running"))
+                        } else if s.upstream.is_some() {
+                            Some((format!("{}↓ {}↑", s.behind, s.ahead), "Synchronize Changes"))
+                        } else if s.has_remote && s.head.is_some() {
+                            Some((String::new(), "Publish Branch"))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((text, tip)) = sync {
+                        let glyph = if tip == "Publish Branch" {
+                            '\u{eac3}'
+                        } else {
+                            ci::SYNC
+                        };
+                        if status_icon_text(ui, &theme, glyph, &text, tip).clicked() {
+                            let cmd = if tip == "Publish Branch" {
+                                crate::git_menu::Cmd::Publish
+                            } else {
+                                crate::git_menu::Cmd::Sync
+                            };
+                            if tip != "Running" {
+                                crate::git_menu::run(self, cmd);
+                            }
                         }
                     }
                     let problems = format!("{errors}  {warnings}");
@@ -2047,6 +2163,20 @@ impl OxideApp {
                                 shortcut.to_string(),
                                 Act::Cmd(title),
                             ));
+                        }
+                        for cmd in crate::git_menu::PALETTE {
+                            let title = cmd.title();
+                            if ql.is_empty()
+                                || "git".contains(&ql)
+                                || title.to_lowercase().contains(&ql)
+                                || format!("git: {}", title.to_lowercase()).contains(&ql)
+                            {
+                                rows.push((
+                                    format!("Git: {title}"),
+                                    String::new(),
+                                    Act::Cmd(title),
+                                ));
+                            }
                         }
                     }
                     QuickMode::Goto { line, col } => {
@@ -2531,6 +2661,8 @@ impl OxideApp {
             }
         }
 
+        crate::git_menu::show_prompt(self, ctx);
+
         // Replace-all explicit preview-count confirmation.
         if let Some((res, _repl)) = self.replace_confirm.clone() {
             let mut open = true;
@@ -2836,6 +2968,12 @@ impl eframe::App for OxideApp {
                                 }
                             }
                         }
+                        if self.git_diff_follow_armed {
+                            self.git_diff_follow_armed = false;
+                            if let Some((rel, staged)) = self.git_diff_follow.take() {
+                                self.follow_diff(&snap, &rel, staged);
+                            }
+                        }
                         self.git.snapshot = Some(snap.into());
                     }
                     Err(e) => {
@@ -2845,10 +2983,61 @@ impl eframe::App for OxideApp {
                 },
                 crate::git::GitResult::Action { kind, ok, message } => {
                     use crate::git::ActionKind;
+                    if self.git_diff_follow.is_some() {
+                        self.git_diff_follow_armed = true;
+                    }
+                    if let ActionKind::Op { title, .. } = &kind {
+                        self.output_lines.push(format!(
+                            "[git] {title}: {}",
+                            if ok { "done" } else { "failed" }
+                        ));
+                        self.output_lines
+                            .extend(message.lines().map(|l| format!("      {l}")));
+                    }
                     if !ok {
-                        self.status(format!("git: {message}"));
+                        let first = message.lines().next().unwrap_or_default();
+                        let more = if message.lines().count() > 1 {
+                            " (details in Output)"
+                        } else {
+                            ""
+                        };
+                        let what = match &kind {
+                            ActionKind::Op { title, .. } => format!("{title} failed"),
+                            _ => "git".into(),
+                        };
+                        self.status(format!("{what}: {first}{more}"));
+                        if matches!(kind, ActionKind::Op { .. }) {
+                            self.reload_from_disk();
+                        }
                     } else {
                         match &kind {
+                            ActionKind::Op {
+                                title,
+                                message: recorded,
+                                open_url,
+                                restore,
+                            } => {
+                                if recorded.as_ref() == Some(&self.scm_msg) {
+                                    self.scm_msg.clear();
+                                }
+                                if let Some(r) = restore {
+                                    if self.scm_msg.trim().is_empty() {
+                                        self.scm_msg = r.clone();
+                                    }
+                                }
+                                if let Some(url) = open_url {
+                                    crate::git_menu::open_url(url);
+                                }
+                                self.reload_from_disk();
+                                self.status(format!("{title}: done"));
+                            }
+                            ActionKind::Hunk {
+                                path,
+                                worktree: true,
+                            } => {
+                                let path = path.clone();
+                                self.reload_paths(&[path]);
+                            }
                             // Clear the box only if the submitted message
                             // is still what's typed there.
                             ActionKind::Commit { message } => {
@@ -2886,7 +3075,9 @@ impl eframe::App for OxideApp {
                 }
                 crate::git::GitResult::Diff { diff, .. } => {
                     self.git_diff = diff.ok();
+                    self.git_diff_gen += 1;
                 }
+                crate::git::GitResult::Refs(_) => {}
                 crate::git::GitResult::Index { path, text } => {
                     self.git_index_pending.remove(&path);
                     self.git_index.insert(path, text);

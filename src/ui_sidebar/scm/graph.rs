@@ -145,6 +145,8 @@ pub(super) fn show(
     if reveal {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
+    let idle = !app.git.action_pending();
+    let mut pending = None;
     scroll.show_rows(ui, ROW, commits.len(), |ui, visible| {
         let mut lanes = Lanes::default();
         // Walk the hidden prefix to recover the lanes at the top of the viewport.
@@ -233,16 +235,29 @@ pub(super) fn show(
             if !view.hide_authors && text.width() > 14.0 {
                 label(ui, text, &c.author, FontId::proportional(12.0), theme.dim);
             }
-            egui::Popup::menu(&resp).show(|ui| commit_menu(ui, c, theme));
+            if let Some(Some(act)) = egui::Popup::menu(&resp)
+                .show(|ui| commit_menu(ui, c, theme, idle))
+                .map(|r| r.inner)
+            {
+                pending = Some(act);
+            }
             resp.on_hover_text(format!(
                 "{}\n{} • {}\n{}",
                 c.subject, c.author, c.date, c.id
             ));
         }
     });
+    if let Some(act) = pending {
+        crate::git_menu::apply_commit_act(app, act);
+    }
 }
 
-fn commit_menu(ui: &mut Ui, c: &Commit, theme: &Theme) {
+fn commit_menu(
+    ui: &mut Ui,
+    c: &Commit,
+    theme: &Theme,
+    idle: bool,
+) -> Option<crate::git_menu::CommitAct> {
     menu_style_accent(ui, theme);
     ui.set_width(240.0);
     ui.label(egui::RichText::new(&c.subject).strong());
@@ -255,6 +270,8 @@ fn commit_menu(ui: &mut Ui, c: &Commit, theme: &Theme) {
     if ui.button("Copy Commit Subject").clicked() {
         ui.ctx().copy_text(c.subject.clone());
     }
+    ui.separator();
+    crate::git_menu::commit_menu(ui, &c.id, idle)
 }
 
 #[cfg(test)]

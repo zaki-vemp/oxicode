@@ -7,10 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui;
 
 use crate::app::{menu_style_accent, OxideApp};
-use crate::diff::{self, DiffTag};
 use crate::highlight;
 use crate::icons::{self, ci};
 use crate::theme::Theme;
+use std::path::Path;
 
 pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
     let studio = app.layout.is_studio();
@@ -1264,163 +1264,125 @@ fn paint_minimap(
     }
 }
 
-/// Side-by-side Git diff: HEAD->index (staged) or index->worktree.
-/// `split('\n')` keeps a trailing empty row so newline-only changes show;
-/// a missing side yields zero lines, not one empty line.
-fn split_lines_preserve(text: Option<&str>) -> Vec<String> {
-    match text {
-        None => Vec::new(),
-        Some(t) => t.split('\n').map(|l| l.to_string()).collect(),
-    }
-}
-
+/// Git diff: HEAD -> index (staged) or index -> working tree.
 fn show_git_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
-    let Some(d) = app.git_diff.clone() else {
-        app.git_diff = None;
+    use crate::diff_view::{self, Kind, Model, Spec};
+    let Some(d) = app.git_diff.as_ref() else {
         return;
     };
-    let theme = app.theme.clone();
-    let (old_label, new_label) = if d.staged {
-        ("< HEAD", "index >")
-    } else {
-        ("< index", "disk >")
-    };
-    let rows = crate::diff::diff_lines(
-        &split_lines_preserve(d.old_text.as_deref()),
-        &split_lines_preserve(d.new_text.as_deref()),
-    );
-    let rel = app
-        .git
-        .snapshot
+    let root = app.git.snapshot.as_ref().map(|s| s.root.clone());
+    let rel = root
         .as_ref()
-        .and_then(|s| d.path.strip_prefix(&s.root).ok())
-        .map(|p| p.to_path_buf())
+        .and_then(|r| d.path.strip_prefix(r).ok())
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| d.path.clone());
-    if app.layout.is_horizon() {
-        let (added, removed) = diff::summarize(&rows);
-        crate::horizon::git_diff_header(
-            app,
-            ui,
-            &rel,
-            d.staged,
-            added,
-            removed,
-            d.error.as_deref(),
-        );
-    } else {
-        egui::Frame::default()
-            .inner_margin(egui::Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(rel.to_string_lossy().into_owned())
-                            .color(theme.text)
-                            .size(12.0),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(" {old_label} / {new_label}"))
-                            .color(theme.dim)
-                            .size(11.0),
-                    );
-                    if let Some(err) = &d.error {
-                        ui.label(
-                            egui::RichText::new(format!(" — {err}"))
-                                .color(theme.error)
-                                .size(11.0),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close Diff").clicked() {
-                            app.git_diff = None;
-                            app.git.cancel_diff();
-                        }
-                    });
-                });
-            });
-        ui.separator();
-    }
-    if let Some(err) = &d.error {
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::same(24))
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new(err).color(theme.dim).size(13.0));
-            });
-        return;
-    }
-    let font = egui::FontId::monospace(app.font_size);
-    let row_h = ui.fonts(|f| f.row_height(&font)) + 4.0;
-    let scroll_key = ui.id().with(("git-diff-init", &d.path, d.staged));
-    let mut scroll = egui::ScrollArea::vertical()
-        .id_salt(("git-diff-scroll", &d.path, d.staged))
-        .auto_shrink([false, false]);
-    if !ui.data(|data| data.get_temp::<bool>(scroll_key).unwrap_or(false)) {
-        if let Some(first_change) = rows.iter().position(|r| r.tag != DiffTag::Equal) {
-            let offset = (first_change.saturating_sub(4) as f32 * row_h).max(0.0);
-            scroll = scroll.vertical_scroll_offset(offset);
-        }
-        ui.data_mut(|data| data.insert_temp(scroll_key, true));
-    }
-    let total_w = ui.available_width();
-    let half_w = ((total_w - 1.0) * 0.5).max(120.0);
-    scroll.show_rows(ui, row_h, rows.len(), |ui, visible| {
-        for row in &rows[visible] {
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
-            let left_r = egui::Rect::from_min_size(rect.min, egui::vec2(half_w, row_h));
-            let right_r =
-                egui::Rect::from_min_max(egui::pos2(left_r.right() + 1.0, rect.top()), rect.max);
-            for (col_r, side) in [(left_r, true), (right_r, false)] {
-                let (text, bg, fg, no) = match (row.tag, side) {
-                    (DiffTag::Delete, true) => (
-                        row.text.as_str(),
-                        Some(theme.removed),
-                        theme.removed_text,
-                        row.old_no,
-                    ),
-                    (DiffTag::Equal, _) => (
-                        row.text.as_str(),
-                        None,
-                        theme.text,
-                        if side { row.old_no } else { row.new_no },
-                    ),
-                    (DiffTag::Insert, false) => (
-                        row.text.as_str(),
-                        Some(theme.added),
-                        theme.added_text,
-                        row.new_no,
-                    ),
-                    _ => ("", Some(theme.sidebar), theme.dim, None),
-                };
-                paint_diff_cell(
-                    ui,
-                    col_r,
-                    &font,
-                    &theme,
-                    DiffCell {
-                        line_no: no,
-                        text,
-                        bg,
-                        fg,
-                    },
-                );
-            }
-            ui.painter().vline(
-                left_r.right() + 0.5,
-                rect.y_range(),
-                egui::Stroke::new(1.0_f32, theme.border),
-            );
-        }
+    let staged = d.staged;
+    let error = d.error.clone();
+    let hunk_actions = d.new_text.is_some() && error.is_none();
+    let can_discard = !staged && d.old_text.is_some();
+    let lang = crate::languages::Language::from_path(&d.path.to_string_lossy());
+    let model = app.diff_cache.get(app.git_diff_gen, || {
+        Model::build(
+            diff_view::lines(d.old_text.as_deref()),
+            diff_view::lines(d.new_text.as_deref()),
+            lang,
+        )
     });
+    let theme = app.theme.clone();
+    let spec = Spec {
+        id: egui::Id::new(("git-diff", &rel, staged)),
+        rel: &rel,
+        kind: if staged { Kind::Staged } else { Kind::Unstaged },
+        hunk_actions,
+        can_discard,
+        error: error.as_deref(),
+    };
+    let font_size = app.font_size;
+    if let Some(action) = diff_view::show(ui, &model, &theme, font_size, &mut app.diff_prefs, &spec)
+    {
+        git_diff_action(app, action, &model, &rel, staged);
+    }
 }
 
-// ---------- Split-pane diff view ----------
+fn git_diff_action(
+    app: &mut OxideApp,
+    action: crate::diff_view::Action,
+    model: &crate::diff_view::Model,
+    rel: &Path,
+    staged: bool,
+) {
+    use crate::diff_view::Action;
+    let Some(snap) = app.git.snapshot.clone() else {
+        return;
+    };
+    let (base_old, base_new) = app
+        .git_diff
+        .as_ref()
+        .map(|d| (d.old_text.clone(), d.new_text.clone()))
+        .unwrap_or_default();
+    let rel_buf = rel.to_path_buf();
+    match action {
+        Action::Close => {
+            app.git_diff = None;
+            app.git.cancel_diff();
+        }
+        Action::OpenFile => {
+            app.git_diff = None;
+            app.git.cancel_diff();
+            app.open_file(&snap.root.join(rel));
+        }
+        Action::StageFile | Action::UnstageFile => {
+            if let Some(e) = snap.entries.iter().find(|e| e.path == rel) {
+                let mut paths = vec![e.path.clone()];
+                if let Some(orig) = &e.original_path {
+                    paths.push(orig.clone());
+                }
+                if staged {
+                    app.git.unstage(&snap.root, paths, snap.head.is_some());
+                } else {
+                    app.git.stage(&snap.root, paths);
+                }
+                app.git_diff_follow = Some((rel_buf, !staged));
+            }
+        }
+        Action::DiscardFile => {
+            app.confirm_discard = Some(rel_buf.clone());
+            app.git_diff_follow = Some((rel_buf, false));
+        }
+        Action::StageHunk(h) => {
+            app.git
+                .write_index(&snap.root, rel_buf.clone(), base_old, model.apply_hunk(h));
+            app.git_diff_follow = Some((rel_buf, false));
+        }
+        Action::UnstageHunk(h) => {
+            if let Some(base) = base_new {
+                app.git.write_index(
+                    &snap.root,
+                    rel_buf.clone(),
+                    Some(base),
+                    model.revert_hunk(h),
+                );
+                app.git_diff_follow = Some((rel_buf, true));
+            }
+        }
+        Action::RevertHunk(h) => {
+            if let Some(base) = base_new {
+                app.git
+                    .write_worktree(&snap.root, rel_buf.clone(), base, model.revert_hunk(h));
+                app.git_diff_follow = Some((rel_buf, false));
+            }
+        }
+    }
+}
+
+// ---------- Diff against the last save ----------
 
 fn show_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
+    use crate::diff_view::{self, Action, Kind, Model, Spec};
+    use std::hash::{Hash, Hasher};
     let Some(active) = app.active.clone() else {
         return;
     };
-    let theme = app.theme.clone();
-
     if app.editor_for.as_ref() == Some(&active) {
         if let Some(ws) = app.workspace.as_mut() {
             if let Some(buf) = ws.get_mut(&active) {
@@ -1428,169 +1390,54 @@ fn show_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
             }
         }
     }
-    let (saved, current) = app
+    let Some(buf) = app.workspace.as_ref().and_then(|w| w.get(&active)) else {
+        return;
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    active.hash(&mut h);
+    buf.saved_lines().hash(&mut h);
+    buf.lines().hash(&mut h);
+    let key = h.finish() | (1 << 63);
+    let lang = crate::languages::Language::from_path(&active.to_string_lossy());
+    let model = app.diff_cache.get(key, || {
+        Model::build(buf.saved_lines().to_vec(), buf.lines().to_vec(), lang)
+    });
+    let rel = app
         .workspace
         .as_ref()
-        .and_then(|w| w.get(&active))
-        .map(|b| (b.saved_lines().to_vec(), b.lines().to_vec()))
-        .unwrap_or_default();
-
-    let rows = diff::diff_lines(&saved, &current);
-    let (added, removed) = diff::summarize(&rows);
-
-    egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("< last saved")
-                        .color(theme.dim)
-                        .monospace()
-                        .small(),
-                );
-                ui.label(
-                    egui::RichText::new(format!(" -{removed} / +{added} "))
-                        .color(egui::Color32::WHITE)
-                        .background_color(theme.badge_bg)
-                        .small()
-                        .monospace(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Exit Diff").clicked() {
-                        app.diff_mode = false;
-                    }
-                    if ui.button("Revert to saved").clicked() {
-                        if let Some(ws) = app.workspace.as_mut() {
-                            if let Some(buf) = ws.get_mut(&active) {
-                                buf.revert();
-                                app.editor_text = buf.text();
-                            }
-                        }
-                    }
-                    ui.label(
-                        egui::RichText::new("current >")
-                            .color(theme.dim)
-                            .monospace()
-                            .small(),
-                    );
-                });
-            });
-        });
-    ui.separator();
-
-    let font = egui::FontId::monospace(app.font_size);
-    let row_h = ui.fonts(|f| f.row_height(&font)) + 4.0;
-    let total_w = ui.available_width();
-    let half_w = ((total_w - 1.0) * 0.5).max(120.0);
-    egui::ScrollArea::vertical()
-        .id_salt(("local-diff-scroll", &active))
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, rows.len(), |ui, visible| {
-            for row in &rows[visible] {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
-                let left_r = egui::Rect::from_min_size(rect.min, egui::vec2(half_w, row_h));
-                let right_r = egui::Rect::from_min_max(
-                    egui::pos2(left_r.right() + 1.0, rect.top()),
-                    rect.max,
-                );
-                let (l_txt, l_bg, l_fg) = match row.tag {
-                    DiffTag::Delete => (row.text.as_str(), Some(theme.removed), theme.removed_text),
-                    DiffTag::Equal => (row.text.as_str(), None, theme.text),
-                    DiffTag::Insert => ("", Some(theme.sidebar), theme.dim),
-                };
-                paint_diff_cell(
-                    ui,
-                    left_r,
-                    &font,
-                    &theme,
-                    DiffCell {
-                        line_no: row.old_no,
-                        text: l_txt,
-                        bg: l_bg,
-                        fg: l_fg,
-                    },
-                );
-                let (r_txt, r_bg, r_fg) = match row.tag {
-                    DiffTag::Insert => (row.text.as_str(), Some(theme.added), theme.added_text),
-                    DiffTag::Equal => (row.text.as_str(), None, theme.text),
-                    DiffTag::Delete => ("", Some(theme.sidebar), theme.dim),
-                };
-                paint_diff_cell(
-                    ui,
-                    right_r,
-                    &font,
-                    &theme,
-                    DiffCell {
-                        line_no: row.new_no,
-                        text: r_txt,
-                        bg: r_bg,
-                        fg: r_fg,
-                    },
-                );
-                ui.painter().vline(
-                    left_r.right() + 0.5,
-                    rect.y_range(),
-                    egui::Stroke::new(1.0_f32, theme.border),
-                );
-            }
-        });
-}
-
-/// One side of a diff row: its line number, text and colours.
-struct DiffCell<'a> {
-    line_no: Option<usize>,
-    text: &'a str,
-    bg: Option<egui::Color32>,
-    fg: egui::Color32,
-}
-
-fn paint_diff_cell(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    font: &egui::FontId,
-    theme: &Theme,
-    cell: DiffCell<'_>,
-) {
-    let DiffCell {
-        line_no,
-        text,
-        bg,
-        fg,
-    } = cell;
-    let p = ui.painter_at(rect);
-    if let Some(bg) = bg {
-        p.rect_filled(rect, 0.0, bg);
+        .and_then(|w| active.strip_prefix(&w.root).ok())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| active.clone());
+    let theme = app.theme.clone();
+    let spec = Spec {
+        id: egui::Id::new(("saved-diff", &active)),
+        rel: &rel,
+        kind: Kind::Saved,
+        hunk_actions: true,
+        can_discard: true,
+        error: None,
+    };
+    let font_size = app.font_size;
+    let Some(action) = diff_view::show(ui, &model, &theme, font_size, &mut app.diff_prefs, &spec)
+    else {
+        return;
+    };
+    let Some(buf) = app.workspace.as_mut().and_then(|w| w.get_mut(&active)) else {
+        return;
+    };
+    match action {
+        Action::Close => app.diff_mode = false,
+        Action::DiscardFile => {
+            buf.revert();
+            app.editor_text = buf.text();
+        }
+        Action::RevertHunk(h) => {
+            let text = model.revert_hunk(h);
+            buf.set_text(&text);
+            app.editor_text = text;
+        }
+        _ => {}
     }
-    let no = line_no
-        .map(|n| format!("{:>4} ", n + 1))
-        .unwrap_or_else(|| "     ".to_string());
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &no,
-        0.0,
-        egui::text::TextFormat {
-            font_id: font.clone(),
-            color: theme.gutter,
-            ..Default::default()
-        },
-    );
-    job.append(
-        text,
-        0.0,
-        egui::text::TextFormat {
-            font_id: font.clone(),
-            color: fg,
-            ..Default::default()
-        },
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 10.0).max(20.0));
-    let galley = p.layout_job(job);
-    p.galley(
-        egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        fg,
-    );
 }
 
 #[cfg(test)]

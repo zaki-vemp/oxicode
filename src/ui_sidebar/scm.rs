@@ -212,17 +212,7 @@ fn changes_view(
     let staged: Vec<_> = snap.staged().collect();
     let changed: Vec<_> = snap.changed().collect();
     egui::Popup::menu(&more).show(|ui| {
-        menu_style_accent(ui, theme);
-        ui.set_min_width(170.0);
-        for (entries, is_staged) in [(&changed, false), (&staged, true)] {
-            let (_, tip) = stage_action(is_staged, true);
-            if ui
-                .add_enabled(!entries.is_empty(), egui::Button::new(tip))
-                .clicked()
-            {
-                stage(app, snap, entries, is_staged);
-            }
-        }
+        crate::git_menu::more_menu(app, ui, snap, theme);
         ui.separator();
         if ui.button("Collapse All").clicked() {
             view.staged_closed = true;
@@ -245,10 +235,19 @@ fn changes_view(
     if let Ok(which) = std::env::var("OXIDE_DIFF") {
         let done = ui.id().with("oxdiff-done");
         if app.git_diff.is_none() && !ui.data(|d| d.get_temp::<bool>(done).unwrap_or(false)) {
-            let pick = if which == "staged" { &staged } else { &changed };
-            if let Some(e) = pick.first() {
+            // "staged", "unstaged", or a path suffix (unstaged side first).
+            let found = match which.as_str() {
+                "staged" => staged.first().map(|e| (*e, true)),
+                "unstaged" => changed.first().map(|e| (*e, false)),
+                suffix => changed
+                    .iter()
+                    .map(|e| (*e, false))
+                    .chain(staged.iter().map(|e| (*e, true)))
+                    .find(|(e, _)| e.path.ends_with(suffix)),
+            };
+            if let Some((e, is_staged)) = found {
                 app.git
-                    .request_diff(&snap.root, e, which == "staged", snap.head.is_some());
+                    .request_diff(&snap.root, e, is_staged, snap.head.is_some());
                 ui.data_mut(|d| d.insert_temp(done, true));
             }
         }
@@ -303,7 +302,7 @@ fn commit_editor(
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(11, 5))
         .show(ui, |ui| {
-            let height = (ui.available_height() - 94.0).clamp(26.0, 112.0);
+            let height = (ui.available_height() - 126.0).clamp(26.0, 112.0);
             let edit = egui::ScrollArea::vertical()
                 .id_salt("message-scroll")
                 .max_height(height)
@@ -329,7 +328,20 @@ fn commit_editor(
                 edit.on_hover_text(hint);
             }
             ui.add_space(9.0);
-            commit |= commit_button(ui, theme, message_id, app.git.action_pending(), has_staged);
+            let (clicked, menu) = commit_button(ui, theme, message_id, app.git.action_pending());
+            commit |= clicked;
+            if let Some(menu) = menu {
+                egui::Popup::menu(&menu).show(|ui| {
+                    menu_style_accent(ui, theme);
+                    ui.set_min_width(170.0);
+                    crate::git_menu::commit_entries(app, ui, snap);
+                    ui.separator();
+                    if ui.button("Edit Commit Message").clicked() {
+                        ui.memory_mut(|m| m.request_focus(message_id));
+                    }
+                });
+            }
+            crate::git_menu::sync_bar(app, ui, snap, theme);
         });
     if commit && !app.git.action_pending() {
         if !has_staged || app.scm_msg.trim().is_empty() {
@@ -343,13 +355,13 @@ fn commit_editor(
     }
 }
 
+/// The Commit button and its options arrow (whose menu the caller fills).
 fn commit_button(
     ui: &mut Ui,
     theme: &Theme,
-    message_id: egui::Id,
+    _message_id: egui::Id,
     busy: bool,
-    staged: bool,
-) -> bool {
+) -> (bool, Option<Response>) {
     let r = row(ui, 26.0);
     let mut main = r;
     main.max.x -= 26.0;
@@ -395,21 +407,7 @@ fn commit_button(
         (1.0_f32, fg.gamma_multiply(0.4)),
     );
     icons::codicon(p, arrow.center(), ci::CHEVRON_DOWN, 16.0, fg);
-    let mut commit = button.clicked();
-    egui::Popup::menu(&menu).show(|ui| {
-        menu_style_accent(ui, theme);
-        ui.set_min_width(160.0);
-        if ui
-            .add_enabled(staged && !busy, egui::Button::new("Commit Staged"))
-            .clicked()
-        {
-            commit = true;
-        }
-        if ui.button("Edit Commit Message").clicked() {
-            ui.memory_mut(|m| m.request_focus(message_id));
-        }
-    });
-    commit
+    (button.clicked(), Some(menu))
 }
 
 fn stage_action(staged: bool, all: bool) -> (char, &'static str) {

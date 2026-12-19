@@ -96,6 +96,25 @@ impl Workspace {
         self.buffers.get_mut(&key)
     }
 
+    /// Re-read every open buffer without unsaved edits whose file changed
+    /// on disk; returns the paths that were refreshed.
+    pub fn reload_clean(&mut self) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
+        for (path, buf) in &mut self.buffers {
+            if buf.is_dirty() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if text != buf.text() {
+                    buf.set_text(&text);
+                    buf.mark_saved();
+                    changed.push(path.clone());
+                }
+            }
+        }
+        changed
+    }
+
     pub fn dirty_paths(&self) -> Vec<PathBuf> {
         self.buffers
             .iter()

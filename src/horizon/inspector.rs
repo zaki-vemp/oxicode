@@ -363,7 +363,7 @@ fn repo_pulse_card(
     changed: &[&GitEntry],
     theme: &Theme,
 ) {
-    let (slot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), Sense::hover());
     let card = slot.shrink2(Vec2::new(10.0, 6.0));
     let p = ui.painter();
     p.rect_filled(
@@ -387,7 +387,7 @@ fn repo_pulse_card(
     );
     let mut bjob =
         egui::text::LayoutJob::simple_singleline(snap.branch.clone(), bold(12.5), theme.text);
-    bjob.wrap = egui::text::TextWrapping::truncate_at_width((card.width() - 92.0).max(40.0));
+    bjob.wrap = egui::text::TextWrapping::truncate_at_width((card.width() - 140.0).max(40.0));
     let bg = p.layout_job(bjob);
     p.galley(
         egui::pos2(card.left() + 26.0, card.top() + 14.0 - bg.size().y / 2.0),
@@ -396,7 +396,10 @@ fn repo_pulse_card(
     );
 
     // Summary stat row underneath.
-    let summary = format!("{} staged  ·  {} unstaged", staged.len(), changed.len());
+    let mut summary = format!("{} staged  ·  {} unstaged", staged.len(), changed.len());
+    if snap.upstream.is_some() {
+        summary.push_str(&format!("  ·  {}↓ {}↑", snap.behind, snap.ahead));
+    }
     p.text(
         egui::pos2(card.left() + 11.0, card.bottom() - 10.0),
         Align2::LEFT_CENTER,
@@ -405,10 +408,35 @@ fn repo_pulse_card(
         theme.dim,
     );
 
-    // Right action pills: Stage All & Refresh.
+    // Right action pills: More, Push, Pull, Fetch, Refresh, Stage All.
     let mut right_x = card.right() - 6.0;
+    let more_r = Rect::from_center_size(
+        egui::pos2(right_x - 11.0, card.top() + 14.0),
+        Vec2::new(22.0, 22.0),
+    );
+    let more = small_tool_btn(
+        ui,
+        more_r,
+        "hz-git-more",
+        ci::ELLIPSIS,
+        "Git Actions",
+        theme,
+    );
+    egui::Popup::menu(&more).show(|ui| crate::git_menu::more_menu(app, ui, snap, theme));
+    let mut gx = more_r.left() - 2.0;
+    for (glyph, tip, cmd) in crate::git_menu::header_glyphs().into_iter().rev() {
+        let r = Rect::from_center_size(
+            egui::pos2(gx - 11.0, card.top() + 14.0),
+            Vec2::new(22.0, 22.0),
+        );
+        gx -= 24.0;
+        if small_tool_btn(ui, r, ("hz-git", tip), glyph, tip, theme).clicked() {
+            crate::git_menu::run(app, cmd);
+        }
+    }
+    let _ = gx;
     let refresh_r = Rect::from_center_size(
-        egui::pos2(right_x - 11.0, card.center().y),
+        egui::pos2(right_x - 11.0, card.bottom() - 12.0),
         Vec2::new(22.0, 22.0),
     );
     right_x -= 24.0;
@@ -427,7 +455,7 @@ fn repo_pulse_card(
     }
     if !changed.is_empty() {
         let stage_r = Rect::from_center_size(
-            egui::pos2(right_x - 11.0, card.center().y),
+            egui::pos2(right_x - 11.0, card.bottom() - 12.0),
             Vec2::new(22.0, 22.0),
         );
         if small_tool_btn(
@@ -551,6 +579,11 @@ fn commit_composer(
             if resp.clicked() {
                 do_commit = true;
             }
+            egui::Popup::context_menu(&resp).show(|ui| {
+                menu_style_accent(ui, theme);
+                crate::git_menu::commit_entries(app, ui, snap);
+            });
+            crate::git_menu::sync_bar(app, ui, snap, theme);
         });
 
     if do_commit && !app.git.action_pending() {

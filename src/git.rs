@@ -48,6 +48,117 @@ pub struct GitSnapshot {
     pub branch: String,
     pub head: Option<String>,
     pub entries: Vec<GitEntry>,
+    /// Tracking branch (`origin/main`), None when unset or gone.
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// A merge, rebase, cherry-pick or revert waiting to be finished.
+    pub state: RepoState,
+    /// At least one remote is configured.
+    pub has_remote: bool,
+}
+
+/// Multi-step operation git has paused, usually on a conflict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoState {
+    #[default]
+    Clean,
+    Merging,
+    Rebasing,
+    CherryPicking,
+    Reverting,
+}
+
+impl RepoState {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            RepoState::Clean => None,
+            RepoState::Merging => Some("Merge"),
+            RepoState::Rebasing => Some("Rebase"),
+            RepoState::CherryPicking => Some("Cherry-pick"),
+            RepoState::Reverting => Some("Revert"),
+        }
+    }
+    /// Subcommand that takes `--continue` / `--abort` for this state.
+    pub fn command(self) -> Option<&'static str> {
+        match self {
+            RepoState::Clean => None,
+            RepoState::Merging => Some("merge"),
+            RepoState::Rebasing => Some("rebase"),
+            RepoState::CherryPicking => Some("cherry-pick"),
+            RepoState::Reverting => Some("revert"),
+        }
+    }
+}
+
+/// Branches, tags, stashes and remotes, loaded on demand for menus.
+#[derive(Clone, Debug, Default)]
+pub struct GitRefs {
+    pub branches: Vec<String>,
+    pub remote_branches: Vec<String>,
+    pub tags: Vec<String>,
+    /// `stash@{n}` subjects, newest first.
+    pub stashes: Vec<String>,
+    /// (name, fetch url)
+    pub remotes: Vec<(String, String)>,
+}
+
+/// One user-level git command: steps run in order and stop at the first
+/// failure. Every argument is passed as-is (never through a shell).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitOp {
+    pub title: String,
+    pub steps: Vec<Vec<OsString>>,
+    /// Talks to a remote: runs on its own thread with a longer timeout.
+    pub network: bool,
+    /// Commit message this op records; the composer clears it on success.
+    pub message: Option<String>,
+    /// Web page to open once every step succeeded (pull requests).
+    pub open_url: Option<String>,
+    /// Undo the last commit, restoring its message to the composer.
+    pub undo_commit: bool,
+}
+
+impl GitOp {
+    pub fn new(title: impl Into<String>, args: &[&str]) -> Self {
+        Self {
+            title: title.into(),
+            steps: vec![args.iter().map(OsString::from).collect()],
+            network: false,
+            message: None,
+            open_url: None,
+            undo_commit: false,
+        }
+    }
+    /// Owned arguments, for values typed by the user (branch names, messages).
+    pub fn args(title: impl Into<String>, args: Vec<String>) -> Self {
+        let mut op = Self::new(title, &[]);
+        op.steps = vec![args.into_iter().map(OsString::from).collect()];
+        op
+    }
+    pub fn then(mut self, args: &[&str]) -> Self {
+        self.steps.push(args.iter().map(OsString::from).collect());
+        self
+    }
+    pub fn then_args(mut self, args: Vec<String>) -> Self {
+        self.steps
+            .push(args.into_iter().map(OsString::from).collect());
+        self
+    }
+    pub fn net(mut self) -> Self {
+        self.network = true;
+        self
+    }
+    pub fn records(mut self, message: &str) -> Self {
+        self.message = Some(message.to_owned());
+        self
+    }
+    pub fn undo_last_commit() -> Self {
+        let mut op = Self::new("Undo Last Commit", &[]);
+        op.steps.clear();
+        op.undo_commit = true;
+        op
+    }
 }
 
 impl GitSnapshot {
@@ -82,8 +193,24 @@ pub struct GitDiff {
 pub enum ActionKind {
     Stage,
     Unstage,
-    Commit { message: String },
-    Discard { path: PathBuf },
+    Commit {
+        message: String,
+    },
+    Discard {
+        path: PathBuf,
+    },
+    Op {
+        title: String,
+        message: Option<String>,
+        open_url: Option<String>,
+        /// Message of an undone commit, for the composer.
+        restore: Option<String>,
+    },
+    /// A hunk was written to the index or (`worktree`) to disk.
+    Hunk {
+        path: PathBuf,
+        worktree: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -114,6 +241,7 @@ pub enum GitResult {
         path: PathBuf,
         text: Option<String>,
     },
+    Refs(Result<GitRefs, String>),
 }
 
 enum GitRequest {
@@ -123,6 +251,9 @@ enum GitRequest {
     },
     Status {
         dir: PathBuf,
+    },
+    Refs {
+        root: PathBuf,
     },
     Index {
         root: PathBuf,
@@ -157,6 +288,25 @@ enum GitAction {
         root: PathBuf,
         path: PathBuf,
     },
+    Op {
+        root: PathBuf,
+        op: GitOp,
+    },
+    /// Replace a path's index blob with `content` if the index still holds
+    /// `base` (None = not in the index).
+    WriteIndex {
+        root: PathBuf,
+        rel: PathBuf,
+        base: Option<String>,
+        content: String,
+    },
+    /// Replace a file on disk with `content` if it still reads `base`.
+    WriteWorktree {
+        root: PathBuf,
+        rel: PathBuf,
+        base: String,
+        content: String,
+    },
 }
 
 /// Owns the worker thread; the channel serialises operations — requests
@@ -168,6 +318,12 @@ pub struct GitState {
     pending_actions: usize,
     tx: Sender<GitRequest>,
     rx: Receiver<GitResult>,
+    /// Network operations report here from their own threads.
+    result_tx: Sender<GitResult>,
+    /// Titles of network operations still running.
+    pub running: Vec<String>,
+    pub refs: Option<GitRefs>,
+    refs_pending: bool,
     pending: usize,
     diff_tag: u64,
     pub last_error: Option<String>,
@@ -178,6 +334,7 @@ impl GitState {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, wrx) = channel::<GitRequest>();
         let (wtx, rx) = channel::<GitResult>();
+        let result_tx = wtx.clone();
         let wctx = ctx.clone();
         thread::spawn(move || {
             while let Ok(req) = wrx.recv() {
@@ -187,6 +344,7 @@ impl GitState {
                         head,
                     },
                     GitRequest::Status { dir } => GitResult::Snapshot(Box::new(status(&dir))),
+                    GitRequest::Refs { root } => GitResult::Refs(refs(&root)),
                     GitRequest::Action(a) => {
                         let (kind, ok, message) = run_action(a);
                         GitResult::Action { kind, ok, message }
@@ -222,6 +380,10 @@ impl GitState {
             pending_actions: 0,
             tx,
             rx,
+            result_tx,
+            running: Vec::new(),
+            refs: None,
+            refs_pending: false,
             pending: 0,
             diff_tag: 0,
             last_error: None,
@@ -302,6 +464,66 @@ impl GitState {
         }));
     }
 
+    /// Run a user-level command. Network commands get their own thread so a
+    /// slow push never blocks status or diffs.
+    pub fn run(&mut self, root: &Path, op: GitOp) {
+        self.refs = None;
+        if !op.network {
+            self.send(GitRequest::Action(GitAction::Op {
+                root: root.to_path_buf(),
+                op,
+            }));
+            return;
+        }
+        self.pending_actions += 1;
+        self.pending += 1;
+        self.running.push(op.title.clone());
+        let tx = self.result_tx.clone();
+        let ctx = self.ctx.clone();
+        let root = root.to_path_buf();
+        thread::spawn(move || {
+            let (kind, ok, message) = run_action(GitAction::Op { root, op });
+            let _ = tx.send(GitResult::Action { kind, ok, message });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Load branches, tags, stashes and remotes once; `run` invalidates.
+    pub fn request_refs(&mut self, root: &Path) {
+        if self.refs.is_none() && !self.refs_pending {
+            self.refs_pending = true;
+            self.send(GitRequest::Refs {
+                root: root.to_path_buf(),
+            });
+        }
+    }
+
+    /// Write one hunk's result into the index.
+    pub fn write_index(
+        &mut self,
+        root: &Path,
+        rel: PathBuf,
+        base: Option<String>,
+        content: String,
+    ) {
+        self.send(GitRequest::Action(GitAction::WriteIndex {
+            root: root.to_path_buf(),
+            rel,
+            base,
+            content,
+        }));
+    }
+
+    /// Write one hunk's result to the working tree.
+    pub fn write_worktree(&mut self, root: &Path, rel: PathBuf, base: String, content: String) {
+        self.send(GitRequest::Action(GitAction::WriteWorktree {
+            root: root.to_path_buf(),
+            rel,
+            base,
+            content,
+        }));
+    }
+
     /// Invalidate any pending diff result (navigating away).
     pub fn cancel_diff(&mut self) {
         self.diff_tag += 1;
@@ -333,8 +555,17 @@ impl GitState {
             match self.rx.try_recv() {
                 Ok(r) => {
                     self.pending = self.pending.saturating_sub(1);
-                    if matches!(r, GitResult::Action { .. }) {
+                    if let GitResult::Action { kind, .. } = &r {
                         self.pending_actions -= 1;
+                        if let ActionKind::Op { title, .. } = kind {
+                            if let Some(i) = self.running.iter().position(|t| t == title) {
+                                self.running.remove(i);
+                            }
+                        }
+                    }
+                    if let GitResult::Refs(refs) = &r {
+                        self.refs_pending = false;
+                        self.refs = refs.as_ref().ok().cloned();
                     }
                     if let GitResult::Diff { id, .. } = &r {
                         if *id != self.diff_tag {
@@ -354,10 +585,19 @@ impl GitState {
 }
 
 fn git_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    git_output_for(command, 120)
+}
+
+fn git_output_for(command: &mut Command, secs: u64) -> std::io::Result<std::process::Output> {
+    // Never wait on a credential prompt nobody can see; helpers still work.
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    // No editor can open here: accept the default message (merge, revert,
+    // rebase --continue). ":" is git's own "skip the editor" value.
+    command.env("GIT_EDITOR", ":");
     crate::process::capture(
         command,
         crate::process::Limits {
-            timeout: std::time::Duration::from_secs(120),
+            timeout: std::time::Duration::from_secs(secs),
             stdout: 16 * 1024 * 1024,
             stderr: 256 * 1024,
         },
@@ -477,12 +717,20 @@ fn status(dir: &Path) -> Result<GitSnapshot, String> {
             "status",
             "--porcelain=v1",
             "-z",
+            "--branch",
             "--untracked-files=all",
         ],
     )?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    let (upstream, ahead, behind) = out
+        .stdout
+        .split(|b| *b == 0)
+        .next()
+        .and_then(parse_branch_header)
+        .unwrap_or_default();
+    let (state, has_remote) = repo_state(&root);
     // Porcelain puts untracked files last. Sort once on the worker so they
     // appear alongside tracked files in the Source Control list.
     let mut entries = parse_porcelain(&out.stdout);
@@ -492,7 +740,119 @@ fn status(dir: &Path) -> Result<GitSnapshot, String> {
         branch,
         head,
         entries,
+        upstream,
+        ahead,
+        behind,
+        state,
+        has_remote,
     })
+}
+
+/// `## main...origin/main [ahead 1, behind 2]` -> (upstream, ahead, behind).
+fn parse_branch_header(rec: &[u8]) -> Option<(Option<String>, u32, u32)> {
+    let s = std::str::from_utf8(rec.strip_prefix(b"## ")?).ok()?;
+    let (head, track) = match s.split_once(" [") {
+        Some((h, t)) => (h, t.trim_end_matches(']')),
+        None => (s, ""),
+    };
+    if track == "gone" {
+        return Some((None, 0, 0));
+    }
+    let upstream = head.split_once("...").map(|(_, u)| u.to_string());
+    let (mut ahead, mut behind) = (0, 0);
+    for part in track.split(", ") {
+        if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.parse().unwrap_or(0);
+        } else if let Some(n) = part.strip_prefix("behind ") {
+            behind = n.parse().unwrap_or(0);
+        }
+    }
+    Some((upstream, ahead, behind))
+}
+
+/// Paused multi-step operation, and whether any remote is configured.
+fn repo_state(root: &Path) -> (RepoState, bool) {
+    let Ok(out) = git(
+        root,
+        &["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    ) else {
+        return (RepoState::Clean, false);
+    };
+    if !out.status.success() {
+        return (RepoState::Clean, false);
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = text.lines();
+    let git_dir = PathBuf::from(lines.next().unwrap_or_default());
+    let common = lines
+        .next()
+        .map(|c| {
+            let p = PathBuf::from(c);
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        })
+        .unwrap_or_else(|| git_dir.clone());
+    let state = if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+        RepoState::Rebasing
+    } else if git_dir.join("MERGE_HEAD").is_file() {
+        RepoState::Merging
+    } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+        RepoState::CherryPicking
+    } else if git_dir.join("REVERT_HEAD").is_file() {
+        RepoState::Reverting
+    } else {
+        RepoState::Clean
+    };
+    let has_remote =
+        std::fs::read_to_string(common.join("config")).is_ok_and(|c| c.contains("[remote \""));
+    (state, has_remote)
+}
+
+fn refs(root: &Path) -> Result<GitRefs, String> {
+    let out = git(
+        root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let mut r = GitRefs::default();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(b) = line.strip_prefix("refs/heads/") {
+            r.branches.push(b.to_owned());
+        } else if let Some(b) = line.strip_prefix("refs/remotes/") {
+            if !b.ends_with("/HEAD") {
+                r.remote_branches.push(b.to_owned());
+            }
+        } else if let Some(t) = line.strip_prefix("refs/tags/") {
+            r.tags.push(t.to_owned());
+        }
+    }
+    if let Ok(o) = git(root, &["stash", "list", "--format=%gs"]) {
+        r.stashes = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Ok(o) = git(root, &["remote", "-v"]) {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(name), Some(url), Some("(fetch)")) = (it.next(), it.next(), it.next()) {
+                r.remotes.push((name.to_owned(), url.to_owned()));
+            }
+        }
+    }
+    Ok(r)
 }
 
 /// Parse `git status --porcelain=v1 -z` output.
@@ -501,7 +861,8 @@ pub fn parse_porcelain(bytes: &[u8]) -> Vec<GitEntry> {
     let mut it = bytes.split(|b| *b == 0);
     let mut out = Vec::new();
     while let Some(rec) = it.next() {
-        if rec.len() < 4 {
+        // `--branch` header ("## main...origin/main"), never a path record.
+        if rec.len() < 4 || rec.starts_with(b"## ") {
             continue;
         }
         let index = rec[0] as char;
@@ -598,11 +959,182 @@ fn run_action(a: GitAction) -> (ActionKind, bool, String) {
             );
             (ActionKind::Discard { path }, ok, m)
         }
+        GitAction::Op { root, op } => {
+            let mut kind = ActionKind::Op {
+                title: op.title.clone(),
+                message: op.message.clone(),
+                open_url: op.open_url.clone(),
+                restore: None,
+            };
+            if op.undo_commit {
+                let (ok, m, restore) = undo_commit(&root);
+                if let ActionKind::Op { restore: r, .. } = &mut kind {
+                    *r = restore;
+                }
+                return (kind, ok, m);
+            }
+            let secs = if op.network { 600 } else { 120 };
+            let mut last = String::new();
+            for step in &op.steps {
+                let (ok, m) = run_args_for(&root, step, secs);
+                if !ok {
+                    return (kind, false, m);
+                }
+                if !m.is_empty() {
+                    last = m;
+                }
+            }
+            (kind, true, last)
+        }
+        GitAction::WriteIndex {
+            root,
+            rel,
+            base,
+            content,
+        } => {
+            let r = write_index(&root, &rel, base.as_deref(), &content);
+            let ok = r.is_ok();
+            (
+                ActionKind::Hunk {
+                    path: rel,
+                    worktree: false,
+                },
+                ok,
+                r.err().unwrap_or_default(),
+            )
+        }
+        GitAction::WriteWorktree {
+            root,
+            rel,
+            base,
+            content,
+        } => {
+            let abs = root.join(&rel);
+            let r = match std::fs::read(&abs) {
+                Ok(b) if b == base.as_bytes() => {
+                    std::fs::write(&abs, content.as_bytes()).map_err(|e| e.to_string())
+                }
+                Ok(_) => Err("the file changed on disk since this diff was opened".into()),
+                Err(e) => Err(e.to_string()),
+            };
+            let ok = r.is_ok();
+            (
+                ActionKind::Hunk {
+                    path: rel,
+                    worktree: true,
+                },
+                ok,
+                r.err().unwrap_or_default(),
+            )
+        }
+    }
+}
+
+/// `reset --soft HEAD~1`, or drop HEAD entirely when it is the root commit;
+/// returns the undone message so the composer can offer it again.
+fn undo_commit(root: &Path) -> (bool, String, Option<String>) {
+    let message = git(root, &["log", "-1", "--format=%B"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_owned());
+    let has_parent = git(root, &["rev-parse", "-q", "--verify", "HEAD~1^{commit}"])
+        .is_ok_and(|o| o.status.success());
+    let args: &[&str] = if has_parent {
+        &["reset", "--soft", "HEAD~1"]
+    } else {
+        &["update-ref", "-d", "HEAD"]
+    };
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let (ok, m) = run_args(root, &args);
+    (ok, m, message.filter(|_| ok))
+}
+
+/// Store `content` as the index blob of `rel`, keeping its file mode, but
+/// only if the index still holds `base`: a stale diff never overwrites.
+fn write_index(root: &Path, rel: &Path, base: Option<&str>, content: &str) -> Result<(), String> {
+    let current = show_blob_limited(root, &spec(":", rel)).ok();
+    if current.as_deref() != base {
+        return Err("the index changed since this diff was opened; refresh and try again".into());
+    }
+    let staged = git_output(
+        Command::new("git")
+            .current_dir(root)
+            .args(["ls-files", "-s", "--"])
+            .arg(rel),
+    )
+    .map_err(|e| e.to_string())?;
+    let listed = String::from_utf8_lossy(&staged.stdout).into_owned();
+    let mode = match listed.split_whitespace().next() {
+        Some(m) => m.to_owned(),
+        None => file_mode(&root.join(rel)).to_owned(),
+    };
+    let tmp = std::env::temp_dir().join(format!(
+        "oxide-hunk-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::write(&tmp, content.as_bytes()).map_err(|e| e.to_string())?;
+    let hashed = git_output(
+        Command::new("git")
+            .current_dir(root)
+            .args(["hash-object", "-w", "--no-filters", "--"])
+            .arg(&tmp),
+    );
+    let _ = std::fs::remove_file(&tmp);
+    let hashed = hashed.map_err(|e| e.to_string())?;
+    if !hashed.status.success() {
+        return Err(String::from_utf8_lossy(&hashed.stderr).trim().to_owned());
+    }
+    let sha = String::from_utf8_lossy(&hashed.stdout).trim().to_owned();
+    let mut info = OsString::from(format!("{mode},{sha},"));
+    info.push(index_path(rel));
+    let (ok, m) = run_args(
+        root,
+        &[
+            "update-index".into(),
+            "--add".into(),
+            "--cacheinfo".into(),
+            info,
+        ],
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(m)
+    }
+}
+
+#[cfg(unix)]
+fn file_mode(abs: &Path) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(abs) {
+        Ok(m) if m.permissions().mode() & 0o111 != 0 => "100755",
+        _ => "100644",
+    }
+}
+#[cfg(not(unix))]
+fn file_mode(_abs: &Path) -> &'static str {
+    "100644"
+}
+
+/// Index paths always use `/`.
+fn index_path(rel: &Path) -> OsString {
+    if cfg!(windows) {
+        OsString::from(rel.to_string_lossy().replace('\\', "/"))
+    } else {
+        rel.as_os_str().to_owned()
     }
 }
 
 fn run_args(root: &Path, args: &[OsString]) -> (bool, String) {
-    match git_output(Command::new("git").current_dir(root).args(args)) {
+    run_args_for(root, args, 120)
+}
+
+fn run_args_for(root: &Path, args: &[OsString], secs: u64) -> (bool, String) {
+    match git_output_for(Command::new("git").current_dir(root).args(args), secs) {
         Ok(o) if o.status.success() => {
             (true, String::from_utf8_lossy(&o.stdout).trim().to_string())
         }
@@ -1093,6 +1625,162 @@ mod tests {
         let e = r.entry("a.rs");
         let d = diff(&r.0, &e, false, true).unwrap();
         assert!(d.error.is_some());
+    }
+
+    #[test]
+    fn branch_header_reads_tracking_state() {
+        assert_eq!(
+            parse_branch_header(b"## main...origin/main [ahead 2, behind 1]"),
+            Some((Some("origin/main".into()), 2, 1))
+        );
+        assert_eq!(parse_branch_header(b"## main"), Some((None, 0, 0)));
+        assert_eq!(
+            parse_branch_header(b"## topic...origin/topic [gone]"),
+            Some((None, 0, 0))
+        );
+        assert_eq!(parse_branch_header(b"MM file"), None);
+        // The header is never mistaken for a file record.
+        assert!(parse_porcelain(b"## main...origin/main\0 M a.rs\0").len() == 1);
+    }
+
+    #[test]
+    fn hunk_writes_go_to_index_or_disk_only_when_unchanged() {
+        let r = Repo::new();
+        r.write("a.rs", "one\ntwo\n");
+        r.commit_all("init");
+        r.write("a.rs", "one\nTWO\nthree\n");
+        // Stage a result the index did not have: only the first edit.
+        let (kind, ok, m) = run_action(GitAction::WriteIndex {
+            root: r.0.clone(),
+            rel: PathBuf::from("a.rs"),
+            base: Some("one\ntwo\n".into()),
+            content: "one\nTWO\n".into(),
+        });
+        assert!(ok, "{m}");
+        assert!(matches!(
+            kind,
+            ActionKind::Hunk {
+                worktree: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            show_blob_limited(&r.0, &spec(":", Path::new("a.rs"))).unwrap(),
+            "one\nTWO\n"
+        );
+        // Disk is untouched by staging.
+        assert_eq!(
+            fs::read_to_string(r.0.join("a.rs")).unwrap(),
+            "one\nTWO\nthree\n"
+        );
+        // A stale base is refused.
+        let (_, ok, _) = run_action(GitAction::WriteIndex {
+            root: r.0.clone(),
+            rel: PathBuf::from("a.rs"),
+            base: Some("one\ntwo\n".into()),
+            content: "x\n".into(),
+        });
+        assert!(!ok);
+        // Reverting on disk needs the disk text to match too.
+        let (_, ok, _) = run_action(GitAction::WriteWorktree {
+            root: r.0.clone(),
+            rel: PathBuf::from("a.rs"),
+            base: "stale".into(),
+            content: "y\n".into(),
+        });
+        assert!(!ok);
+        let (_, ok, m) = run_action(GitAction::WriteWorktree {
+            root: r.0.clone(),
+            rel: PathBuf::from("a.rs"),
+            base: "one\nTWO\nthree\n".into(),
+            content: "one\nTWO\n".into(),
+        });
+        assert!(ok, "{m}");
+        assert_eq!(fs::read_to_string(r.0.join("a.rs")).unwrap(), "one\nTWO\n");
+        // A new file can be staged hunk by hunk.
+        r.write("new.rs", "a\nb\n");
+        let (_, ok, m) = run_action(GitAction::WriteIndex {
+            root: r.0.clone(),
+            rel: PathBuf::from("new.rs"),
+            base: None,
+            content: "a\n".into(),
+        });
+        assert!(ok, "{m}");
+        assert!(r
+            .snap()
+            .entries
+            .iter()
+            .any(|e| e.path == Path::new("new.rs") && e.index == 'A'));
+    }
+
+    #[test]
+    fn ops_run_in_order_and_undo_restores_message() {
+        let r = Repo::new();
+        r.write("a.rs", "x\n");
+        r.commit_all("first");
+        r.write("a.rs", "y\n");
+        let op = GitOp::new("Commit All", &["add", "-A", "--", "."]).then_args(vec![
+            "commit".into(),
+            "-m".into(),
+            "second".into(),
+        ]);
+        let (_, ok, m) = run_action(GitAction::Op {
+            root: r.0.clone(),
+            op,
+        });
+        assert!(ok, "{m}");
+        let (kind, ok, m) = run_action(GitAction::Op {
+            root: r.0.clone(),
+            op: GitOp::undo_last_commit(),
+        });
+        assert!(ok, "{m}");
+        match kind {
+            ActionKind::Op { restore, .. } => assert_eq!(restore.as_deref(), Some("second")),
+            other => panic!("{other:?}"),
+        }
+        // Soft reset: the change is staged again, HEAD is the first commit.
+        let s = r.snap();
+        assert!(s.entries.iter().any(|e| e.index == 'M'));
+        // Undo on the root commit empties HEAD instead of failing.
+        let (_, ok, m) = run_action(GitAction::Op {
+            root: r.0.clone(),
+            op: GitOp::undo_last_commit(),
+        });
+        assert!(ok, "{m}");
+        assert!(r.snap().head.is_none());
+        // A failing step stops the rest.
+        let bad = GitOp::new("x", &["switch", "does-not-exist"]).then(&["tag", "never"]);
+        let (_, ok, _) = run_action(GitAction::Op {
+            root: r.0.clone(),
+            op: bad,
+        });
+        assert!(!ok);
+    }
+
+    #[test]
+    fn merge_conflict_is_reported_as_in_progress() {
+        let r = Repo::new();
+        r.write("a.rs", "base\n");
+        r.commit_all("base");
+        let run = |args: &[&str]| {
+            run_action(GitAction::Op {
+                root: r.0.clone(),
+                op: GitOp::new("t", args),
+            })
+        };
+        assert!(run(&["switch", "-c", "other"]).1);
+        r.write("a.rs", "theirs\n");
+        r.commit_all("theirs");
+        assert!(run(&["switch", "main"]).1);
+        r.write("a.rs", "ours\n");
+        r.commit_all("ours");
+        let (_, ok, _) = run(&["merge", "--no-edit", "other"]);
+        assert!(!ok);
+        let s = r.snap();
+        assert_eq!(s.state, RepoState::Merging);
+        assert!(s.entries.iter().any(|e| e.is_conflicted()));
+        assert!(run(&["merge", "--abort"]).1);
+        assert_eq!(r.snap().state, RepoState::Clean);
     }
 
     #[test]
