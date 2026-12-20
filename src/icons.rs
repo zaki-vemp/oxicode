@@ -96,6 +96,132 @@ pub mod ci {
     pub const SYMBOL_ENUM_MEMBER: char = '\u{eb5e}';
     pub const SYMBOL_PARAMETER: char = '\u{ea92}';
     pub const SYMBOL_RULER: char = '\u{ea96}';
+    pub const ARROW_SWAP: char = '\u{ebcb}';
+    pub const GIT_COMPARE: char = '\u{ebfd}';
+    pub const GIT_PULL_REQUEST: char = '\u{ea64}';
+    pub const LINK_EXTERNAL: char = '\u{eb14}';
+    pub const PIN: char = '\u{eb2b}';
+    pub const PINNED: char = '\u{eba0}';
+    pub const UNLOCK: char = '\u{eb72}';
+    pub const HISTORY: char = '\u{ea82}';
+    pub const REPO: char = '\u{ea62}';
+}
+
+/// Draw crisp vector GitLens toolbar glyphs matching the editor title bar:
+/// - `prev_rev`: `←○-` (Open Previous Revision)
+/// - `commit_info`: `-○-` (Inspect Commit / Blame Details)
+/// - `next_rev`: `-○→` (Open Next Revision)
+/// - `gitlens_mark`: circle with branch node inside (Toggle Inline Blame / GitLens)
+pub fn paint_prev_rev(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.35, color);
+    let c = egui::pos2(center.x + 1.5, center.y);
+    let r = 3.2;
+    p.circle_stroke(c, r, s);
+    p.line_segment(
+        [egui::pos2(c.x + r, c.y), egui::pos2(center.x + 7.5, c.y)],
+        s,
+    );
+    p.line_segment(
+        [egui::pos2(center.x - 7.5, c.y), egui::pos2(c.x - r, c.y)],
+        s,
+    );
+    p.line_segment(
+        [
+            egui::pos2(center.x - 7.5, c.y),
+            egui::pos2(center.x - 4.7, c.y - 2.6),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            egui::pos2(center.x - 7.5, c.y),
+            egui::pos2(center.x - 4.7, c.y + 2.6),
+        ],
+        s,
+    );
+}
+
+pub fn paint_commit_info(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.35, color);
+    let r = 3.2;
+    p.circle_stroke(center, r, s);
+    p.line_segment(
+        [
+            egui::pos2(center.x - 7.2, center.y),
+            egui::pos2(center.x - r, center.y),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            egui::pos2(center.x + r, center.y),
+            egui::pos2(center.x + 7.2, center.y),
+        ],
+        s,
+    );
+}
+
+pub fn paint_next_rev(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.35, color);
+    let c = egui::pos2(center.x - 1.5, center.y);
+    let r = 3.2;
+    p.circle_stroke(c, r, s);
+    p.line_segment(
+        [egui::pos2(center.x - 7.5, c.y), egui::pos2(c.x - r, c.y)],
+        s,
+    );
+    p.line_segment(
+        [egui::pos2(c.x + r, c.y), egui::pos2(center.x + 7.5, c.y)],
+        s,
+    );
+    p.line_segment(
+        [
+            egui::pos2(center.x + 7.5, c.y),
+            egui::pos2(center.x + 4.7, c.y - 2.6),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            egui::pos2(center.x + 7.5, c.y),
+            egui::pos2(center.x + 4.7, c.y + 2.6),
+        ],
+        s,
+    );
+}
+
+pub fn paint_gitlens(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    p.circle_stroke(center, 6.8, s);
+    let top = egui::pos2(center.x - 1.8, center.y - 3.2);
+    let bot = egui::pos2(center.x - 1.8, center.y + 3.2);
+    let side = egui::pos2(center.x + 2.4, center.y - 0.6);
+    p.line_segment([top, bot], s);
+    p.line_segment([bot, side], s);
+    p.circle_filled(top, 1.45, color);
+    p.circle_filled(bot, 1.45, color);
+    p.circle_filled(side, 1.45, color);
+}
+
+pub fn paint_fork_compare(p: &egui::Painter, center: Pos2, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    let l = egui::pos2(center.x - 3.6, center.y - 4.0);
+    let r = egui::pos2(center.x + 3.6, center.y - 4.0);
+    let b = egui::pos2(center.x, center.y + 4.2);
+    p.circle_stroke(l, 1.8, s);
+    p.circle_stroke(r, 1.8, s);
+    p.circle_stroke(b, 1.8, s);
+    let mid_y = center.y + 0.1;
+    p.line_segment(
+        [egui::pos2(l.x, l.y + 1.8), egui::pos2(l.x, mid_y - 0.8)],
+        s,
+    );
+    p.line_segment(
+        [egui::pos2(r.x, r.y + 1.8), egui::pos2(r.x, mid_y - 0.8)],
+        s,
+    );
+    p.line_segment([egui::pos2(l.x, mid_y), egui::pos2(r.x, mid_y)], s);
+    p.line_segment([egui::pos2(b.x, mid_y), egui::pos2(b.x, b.y - 1.8)], s);
 }
 
 pub fn rect_outline(p: &egui::Painter, r: Rect, c: Color32, w: f32, rounding: f32) {

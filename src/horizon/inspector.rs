@@ -9,11 +9,12 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Rect, Response, Sense, Stroke, Vec2,
 };
 
-use crate::app::{menu_style_accent, OxideApp, Picker};
+use crate::app::{OxideApp, Picker};
 use crate::diagnostics::Severity;
 use crate::git::{Commit, GitEntry, GitSnapshot};
 use crate::icons::{self, ci};
 use crate::theme::{mix, Theme};
+use crate::ui_menu;
 
 use super::{
     entrance, hover_t, on_accent, paint_top_highlight, plane_edge, plane_frame, pressed_rect,
@@ -31,6 +32,9 @@ struct GitPanelState {
     graph_height: Option<f32>,
     hide_authors: bool,
     first_parent: bool,
+    expanded_commit: Option<String>,
+    compare_to_head: bool,
+    selected_commit_file: Option<(String, bool, PathBuf)>,
 }
 
 fn bold(size: f32) -> FontId {
@@ -422,7 +426,8 @@ fn repo_pulse_card(
         "Git Actions",
         theme,
     );
-    egui::Popup::menu(&more).show(|ui| crate::git_menu::more_menu(app, ui, snap, theme));
+    ui_menu::popup_menu_end(&more, theme)
+        .show(|ui| crate::git_menu::more_menu(app, ui, snap, theme));
     let mut gx = more_r.left() - 2.0;
     for (glyph, tip, cmd) in crate::git_menu::header_glyphs().into_iter().rev() {
         let r = Rect::from_center_size(
@@ -579,9 +584,10 @@ fn commit_composer(
             if resp.clicked() {
                 do_commit = true;
             }
-            egui::Popup::context_menu(&resp).show(|ui| {
-                menu_style_accent(ui, theme);
-                crate::git_menu::commit_entries(app, ui, snap);
+            ui_menu::context_menu(&resp, theme).show(|ui| {
+                ui_menu::apply_style(ui, theme);
+                ui.set_min_width(204.0);
+                crate::git_menu::commit_entries(app, ui, snap, theme);
             });
             crate::git_menu::sync_bar(app, ui, snap, theme);
         });
@@ -723,7 +729,7 @@ fn git_file_row(
     let selected = app
         .git_diff
         .as_ref()
-        .is_some_and(|d| d.path == abs && d.staged == staged);
+        .is_some_and(|d| d.labels.is_none() && d.path == abs && d.staged == staged);
     let hover = ui.rect_contains_pointer(r);
     let p = ui.painter();
     if selected {
@@ -885,26 +891,25 @@ fn git_file_row(
     }
 
     let mut open_diff = resp.clicked();
-    resp.context_menu(|ui| {
-        menu_style_accent(ui, theme);
-        ui.set_min_width(155.0);
-        if ui.button("Open Diff").clicked() {
+    ui_menu::context_menu(&resp, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(190.0);
+        if ui_menu::item(ui, theme, Some(ci::DIFF), "Open Diff", "", true).clicked() {
             open_diff = true;
             ui.close();
         }
-        if ui
-            .add_enabled(can_open, egui::Button::new("Open File"))
-            .clicked()
-        {
+        if ui_menu::item(ui, theme, Some(ci::GO_TO_FILE), "Open File", "", can_open).clicked() {
             app.open_file(&abs);
             ui.close();
         }
-        ui.separator();
-        if ui.button(act_tip).clicked() {
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(ui, theme, Some(act_glyph), act_tip, "", true).clicked() {
             stage_entries(app, snap, &[entry], staged);
             ui.close();
         }
-        if can_discard && ui.button("Discard Changes").clicked() {
+        if can_discard
+            && ui_menu::danger_item(ui, theme, ci::DISCARD, "Discard Changes", true).clicked()
+        {
             app.confirm_discard = Some(entry.path.clone());
             ui.close();
         }
@@ -989,28 +994,20 @@ fn curved_history_graph(
         "Graph Options",
         theme,
     );
-    egui::Popup::menu(&opt_resp).show(|ui| {
-        menu_style_accent(ui, theme);
-        ui.set_min_width(160.0);
-        if ui
-            .selectable_label(!state.first_parent, "All Parents (Graph)")
-            .clicked()
+    ui_menu::popup_menu_end(&opt_resp, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(196.0);
+        if ui_menu::check_item(ui, theme, !state.first_parent, "All Parents (Graph)", "").clicked()
         {
             state.first_parent = false;
             ui.close();
         }
-        if ui
-            .selectable_label(state.first_parent, "First Parent Only")
-            .clicked()
-        {
+        if ui_menu::check_item(ui, theme, state.first_parent, "First Parent Only", "").clicked() {
             state.first_parent = true;
             ui.close();
         }
-        ui.separator();
-        if ui
-            .selectable_label(!state.hide_authors, "Show Authors")
-            .clicked()
-        {
+        ui_menu::separator(ui, theme);
+        if ui_menu::check_item(ui, theme, !state.hide_authors, "Show Authors", "").clicked() {
             state.hide_authors = !state.hide_authors;
             ui.close();
         }
@@ -1068,152 +1065,814 @@ fn curved_history_graph(
     };
 
     let list = visible_commits(commits, state.first_parent);
+    // Collect owned metadata for the currently expanded commit so we can draw
+    // without borrowing `app.git.history` while requesting files/diffs.
+    let expanded_id = state.expanded_commit.clone();
+    let head_id = snap.head.clone().unwrap_or_default();
+    let idle = !app.git.action_pending();
     // Palette strictly violet-free (accent, teal, amber, emerald).
     let lane_colors = [theme.accent, theme.typ, theme.warning, theme.git_added];
+
+    struct DrawRow {
+        id: String,
+        parents: Vec<String>,
+        subject: String,
+        author: String,
+        date: String,
+        time: i64,
+        lane: usize,
+        edges: Vec<(usize, usize)>,
+        lane_count: usize,
+        active_lanes: Vec<usize>,
+        max_lane: usize,
+    }
+    let mut rows: Vec<DrawRow> = Vec::with_capacity(list.len());
+    {
+        let mut lanes = Lanes::default();
+        for c in &list {
+            let parents = if state.first_parent {
+                &c.parents[..c.parents.len().min(1)]
+            } else {
+                &c.parents
+            };
+            let (lane, edges) = lanes.advance(&c.id, parents);
+            let max_lane = edges
+                .iter()
+                .flat_map(|&(f, t)| [f, t])
+                .fold(lane.max(lanes.0.len().saturating_sub(1)), usize::max);
+            let active_lanes: Vec<usize> = (0..lanes.0.len()).collect();
+            rows.push(DrawRow {
+                id: c.id.clone(),
+                parents: c.parents.clone(),
+                subject: c.subject.clone(),
+                author: c.author.clone(),
+                date: c.date.clone(),
+                time: c.time,
+                lane,
+                edges,
+                lane_count: lanes.0.len(),
+                active_lanes,
+                max_lane,
+            });
+        }
+    }
+
+    if let Some(ref cid) = expanded_id {
+        let is_head = cid == &head_id;
+        let to_head = state.compare_to_head && !is_head;
+        app.git.request_commit_files(&snap.root, cid, to_head);
+    }
+
+    let mut pending_act: Option<crate::git_menu::CommitAct> = None;
+    let mut pending_diff: Option<(crate::git::Commit, crate::git::CommitFile, bool)> = None;
+    let mut pending_open: Option<PathBuf> = None;
+    let mut toggle_expand: Option<String> = None;
+    let mut set_mode: Option<bool> = None;
 
     egui::ScrollArea::vertical()
         .id_salt("hz-history-scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_H, list.len(), |ui, visible| {
-            let mut lanes = Lanes::default();
-            for (i, c) in list.iter().enumerate().take(visible.end) {
-                let parents = if state.first_parent {
-                    &c.parents[..c.parents.len().min(1)]
-                } else {
-                    &c.parents
-                };
-                let (lane, edges) = lanes.advance(&c.id, parents);
-                if i < visible.start {
-                    continue;
-                }
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, row) in rows.iter().enumerate() {
+                let is_head = row.id == head_id;
+                let is_expanded = expanded_id.as_deref() == Some(row.id.as_str());
                 let (slot, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
-                let r = slot.shrink2(Vec2::new(6.0, 0.5));
-                let resp = ui
-                    .interact(r, ui.id().with(("hz-commit", &c.id)), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let p = ui.painter_at(r);
-                if resp.hovered() {
-                    p.rect_filled(r, 6.0, theme.list_hover);
-                }
+                if ui.is_rect_visible(slot) {
+                    let r = slot.shrink2(Vec2::new(6.0, 0.5));
+                    let resp = ui
+                        .interact(r, ui.id().with(("hz-commit", &row.id)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let hov = resp.hovered();
+                    let p = ui.painter_at(r);
+                    if is_expanded {
+                        p.rect_filled(r, 6.0, theme.list_active);
+                    } else if hov {
+                        p.rect_filled(r, 6.0, theme.list_hover);
+                    }
 
-                let lane_x = |n: usize| r.left() + 12.0 + 13.0 * n as f32;
-                let mid = r.center().y;
-                let col = lane_colors[lane % lane_colors.len()];
+                    let lane_x = |n: usize| r.left() + 12.0 + 13.0 * n as f32;
+                    let mid = r.center().y;
+                    let col = lane_colors[row.lane % lane_colors.len()];
 
-                if i > 0 {
-                    p.line_segment(
-                        [
-                            egui::pos2(lane_x(lane), r.top()),
-                            egui::pos2(lane_x(lane), mid),
-                        ],
-                        Stroke::new(1.75_f32, col),
-                    );
-                }
-                for (from, to) in edges {
-                    let ec = lane_colors[to % lane_colors.len()];
-                    let start_y = if from == lane { mid } else { r.top() };
-                    let p0 = egui::pos2(lane_x(from), start_y);
-                    let p3 = egui::pos2(lane_x(to), r.bottom());
-                    if from == to {
-                        p.line_segment([p0, p3], Stroke::new(1.75_f32, ec));
-                    } else {
-                        // Smooth cubic Bézier lane curve.
-                        let cy = (start_y + r.bottom()) * 0.5;
-                        let curve = egui::epaint::CubicBezierShape::from_points_stroke(
-                            [p0, egui::pos2(p0.x, cy), egui::pos2(p3.x, cy), p3],
-                            false,
-                            Color32::TRANSPARENT,
-                            Stroke::new(1.75_f32, ec),
+                    if i > 0 {
+                        p.line_segment(
+                            [
+                                egui::pos2(lane_x(row.lane), r.top()),
+                                egui::pos2(lane_x(row.lane), mid),
+                            ],
+                            Stroke::new(1.75_f32, col),
                         );
-                        p.add(curve);
                     }
-                }
-                let dot = egui::pos2(lane_x(lane), mid);
-                if i == 0 {
-                    p.circle_filled(dot, 7.0, with_alpha(col, 0.22));
-                    p.circle(dot, 4.4, theme.sidebar, Stroke::new(2.0_f32, col));
-                } else {
-                    p.circle_filled(dot, 3.6, col);
-                }
-
-                let max_lane = lane.max(lanes.0.len().saturating_sub(1));
-                let mut tx = lane_x(max_lane) + 12.0;
-                let mut tright = r.right() - 6.0;
-
-                if i == 0 {
-                    let bname = "HEAD";
-                    let bg = p.layout_no_wrap(bname.into(), bold(9.5), on_accent(theme));
-                    let bw = bg.size().x + 12.0;
-                    let br = Rect::from_center_size(
-                        egui::pos2(tright - bw / 2.0, mid),
-                        Vec2::new(bw, 16.0),
-                    );
-                    p.rect_filled(br, 8.0, theme.accent);
-                    p.galley(
-                        egui::pos2(br.center().x - bg.size().x / 2.0, mid - bg.size().y / 2.0),
-                        bg,
-                        on_accent(theme),
-                    );
-                    tright = br.left() - 6.0;
-                }
-
-                let subj_w = (tright - tx).max(20.0);
-                let mut sjob = egui::text::LayoutJob::simple_singleline(
-                    c.subject.clone(),
+                    for &(from, to) in &row.edges {
+                        let ec = lane_colors[to % lane_colors.len()];
+                        let start_y = if from == row.lane { mid } else { r.top() };
+                        let p0 = egui::pos2(lane_x(from), start_y);
+                        let p3 = egui::pos2(lane_x(to), r.bottom());
+                        if from == to {
+                            p.line_segment([p0, p3], Stroke::new(1.75_f32, ec));
+                        } else {
+                            let cy = (start_y + r.bottom()) * 0.5;
+                            let curve = egui::epaint::CubicBezierShape::from_points_stroke(
+                                [p0, egui::pos2(p0.x, cy), egui::pos2(p3.x, cy), p3],
+                                false,
+                                Color32::TRANSPARENT,
+                                Stroke::new(1.75_f32, ec),
+                            );
+                            p.add(curve);
+                        }
+                    }
+                    let dot = egui::pos2(lane_x(row.lane), mid);
                     if i == 0 {
-                        bold(12.0)
+                        p.circle_filled(dot, 7.0, with_alpha(col, 0.22));
+                        p.circle(dot, 4.4, theme.sidebar, Stroke::new(2.0_f32, col));
                     } else {
-                        FontId::proportional(12.0)
-                    },
-                    if i == 0 {
-                        theme.text
-                    } else {
-                        mix(theme.text, theme.dim, 0.15)
-                    },
-                );
-                sjob.wrap = egui::text::TextWrapping::truncate_at_width(subj_w);
-                let sg = p.layout_job(sjob);
-                let sw = sg.size().x;
-                p.galley(egui::pos2(tx, mid - sg.size().y / 2.0), sg, theme.text);
-                tx += sw + 6.0;
+                        p.circle_filled(dot, 3.6, col);
+                    }
 
-                if !state.hide_authors && tright - tx > 32.0 {
-                    let mut ajob = egui::text::LayoutJob::simple_singleline(
-                        c.author.clone(),
-                        FontId::proportional(11.0),
-                        theme.dim,
+                    let mut tx = lane_x(row.max_lane) + 12.0;
+                    let mut tright = r.right() - 6.0;
+
+                    if i == 0 {
+                        let bname = "HEAD";
+                        let bg = p.layout_no_wrap(bname.into(), bold(9.5), on_accent(theme));
+                        let bw = bg.size().x + 12.0;
+                        let br = Rect::from_center_size(
+                            egui::pos2(tright - bw / 2.0, mid),
+                            Vec2::new(bw, 16.0),
+                        );
+                        p.rect_filled(br, 8.0, theme.accent);
+                        p.galley(
+                            egui::pos2(br.center().x - bg.size().x / 2.0, mid - bg.size().y / 2.0),
+                            bg,
+                            on_accent(theme),
+                        );
+                        tright = br.left() - 6.0;
+                    }
+
+                    if hov || is_expanded {
+                        let chev = if is_expanded {
+                            ci::CHEVRON_DOWN
+                        } else {
+                            ci::CHEVRON_RIGHT
+                        };
+                        icons::codicon(
+                            &p,
+                            egui::pos2(tx + 4.0, mid),
+                            chev,
+                            11.5,
+                            if is_expanded { theme.accent } else { theme.dim },
+                        );
+                        tx += 12.0;
+                    }
+
+                    let subj_w = (tright - tx).max(20.0);
+                    let mut sjob = egui::text::LayoutJob::simple_singleline(
+                        row.subject.clone(),
+                        if i == 0 || is_expanded {
+                            bold(12.0)
+                        } else {
+                            FontId::proportional(12.0)
+                        },
+                        if i == 0 || is_expanded {
+                            theme.text
+                        } else {
+                            mix(theme.text, theme.dim, 0.15)
+                        },
                     );
-                    ajob.wrap = egui::text::TextWrapping::truncate_at_width(tright - tx);
-                    let ag = p.layout_job(ajob);
-                    p.galley(egui::pos2(tx, mid - ag.size().y / 2.0), ag, theme.dim);
+                    sjob.wrap = egui::text::TextWrapping::truncate_at_width(subj_w);
+                    let sg = p.layout_job(sjob);
+                    let sw = sg.size().x;
+                    p.galley(egui::pos2(tx, mid - sg.size().y / 2.0), sg, theme.text);
+                    tx += sw + 6.0;
+
+                    if !state.hide_authors && tright - tx > 32.0 {
+                        let mut ajob = egui::text::LayoutJob::simple_singleline(
+                            row.author.clone(),
+                            FontId::proportional(11.0),
+                            theme.dim,
+                        );
+                        ajob.wrap = egui::text::TextWrapping::truncate_at_width(tright - tx);
+                        let ag = p.layout_job(ajob);
+                        p.galley(egui::pos2(tx, mid - ag.size().y / 2.0), ag, theme.dim);
+                    }
+
+                    if resp.clicked() {
+                        toggle_expand = Some(row.id.clone());
+                    }
+
+                    ui_menu::context_menu(&resp, theme).show(|ui| {
+                        ui_menu::apply_style(ui, theme);
+                        ui.set_width(256.0);
+                        let short_id: String = row.id.chars().take(12).collect();
+                        let sub = format!("{} · {}", row.author, row.date);
+                        ui_menu::info_header(ui, theme, &row.subject, Some(&sub), Some(&short_id));
+                        ui_menu::separator(ui, theme);
+                        if ui_menu::item(
+                            ui,
+                            theme,
+                            Some(ci::GIT_COMMIT),
+                            "Commit & PR Details…",
+                            "",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.git.request_commit_details(&snap.root, &row.id);
+                            app.gitlens_commit = Some(row.id.clone());
+                            ui.close();
+                        }
+                        if ui_menu::item(
+                            ui,
+                            theme,
+                            Some(ci::HISTORY),
+                            "Surgical Un-Patch This Commit…",
+                            "",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            crate::ui_patch::open_for_git_commit(app, &row.id);
+                            ui.close();
+                        }
+                        if let Some(web) = crate::git_menu::repo_web_url(app) {
+                            let c_url = crate::git_menu::commit_url(&web, &row.id);
+                            if ui_menu::item(
+                                ui,
+                                theme,
+                                Some(ci::LINK_EXTERNAL),
+                                "Open Commit on Web",
+                                "",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                crate::git_menu::open_url(&c_url);
+                                ui.close();
+                            }
+                            let pr = app
+                                .git
+                                .commit_details(&row.id)
+                                .and_then(|r| r.as_ref().ok())
+                                .and_then(|d| d.pr_number)
+                                .or_else(|| crate::git_menu::extract_pr_number(&row.subject, ""));
+                            if let Some(n) = pr {
+                                let p_url = crate::git_menu::pr_url(&web, n);
+                                if ui_menu::item(
+                                    ui,
+                                    theme,
+                                    Some(ci::GIT_PULL_REQUEST),
+                                    &format!("Open Pull Request #{n}"),
+                                    "",
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    crate::git_menu::open_url(&p_url);
+                                    ui.close();
+                                }
+                            }
+                            if ui_menu::item(
+                                ui,
+                                theme,
+                                Some(ci::COPY),
+                                "Copy Commit Link",
+                                "",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                ui.ctx().copy_text(c_url);
+                                ui.close();
+                            }
+                        }
+                        if !is_head
+                            && ui_menu::item(
+                                ui,
+                                theme,
+                                Some(ci::DIFF),
+                                "Show Changes to Latest (HEAD)",
+                                "",
+                                true,
+                            )
+                            .clicked()
+                        {
+                            state.expanded_commit = Some(row.id.clone());
+                            set_mode = Some(true);
+                            ui.close();
+                        }
+                        if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Commit Hash", "", true)
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(row.id.clone());
+                            ui.close();
+                        }
+                        if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Commit Subject", "", true)
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(row.subject.clone());
+                            ui.close();
+                        }
+                        ui_menu::separator(ui, theme);
+                        if let Some(act) = crate::git_menu::commit_menu(ui, theme, &row.id, idle) {
+                            pending_act = Some(act);
+                        }
+                    });
+                    resp.on_hover_text(format!(
+                        "{}\n{} · {}\n{}\nClick to view changed files · Right-click for actions",
+                        row.subject,
+                        row.author,
+                        row.date,
+                        row.id.chars().take(12).collect::<String>()
+                    ));
                 }
 
-                egui::Popup::menu(&resp).show(|ui| {
-                    menu_style_accent(ui, theme);
-                    ui.set_width(240.0);
-                    ui.label(egui::RichText::new(&c.subject).strong());
-                    ui.label(format!("{} · {}", c.author, c.date));
-                    ui.monospace(c.id.chars().take(12).collect::<String>());
-                    ui.separator();
-                    if ui.button("Copy Commit Hash").clicked() {
-                        ui.ctx().copy_text(c.id.clone());
-                        ui.close();
+                if is_expanded {
+                    let to_head = state.compare_to_head && !is_head;
+                    let gutter_x = 12.0 + 13.0 * row.lane_count.max(1) as f32 + 4.0;
+                    let start_y = ui.cursor().top();
+                    let full_w = ui.available_width();
+                    let inner_x = (6.0 + gutter_x).min(full_w * 0.35);
+                    let card_w = (full_w - inner_x - 8.0).max(80.0);
+
+                    let commit_obj = crate::git::Commit {
+                        id: row.id.clone(),
+                        parents: row.parents.clone(),
+                        subject: row.subject.clone(),
+                        author: row.author.clone(),
+                        date: row.date.clone(),
+                        time: row.time,
+                    };
+
+                    let card_resp = ui.horizontal(|ui| {
+                        ui.add_space(inner_x);
+                        egui::Frame::NONE
+                            .fill(mix(
+                                theme.sidebar,
+                                theme.raised(),
+                                if theme.dark { 0.45 } else { 0.4 },
+                            ))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(theme.text, 0.08)))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(6, 5))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width((card_w - 12.0).max(60.0));
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+
+                                    // Meta line + optional "In Commit" / "To HEAD" toggle + web/PR link.
+                                    let short_id = &row.id[..row.id.len().min(7)];
+                                    let web_base = crate::git_menu::repo_web_url(app);
+                                    let card_pr = app
+                                        .git
+                                        .commit_details(&row.id)
+                                        .and_then(|r| r.as_ref().ok())
+                                        .and_then(|d| d.pr_number)
+                                        .or_else(|| {
+                                            crate::git_menu::extract_pr_number(&row.subject, "")
+                                        });
+                                    app.git.request_commit_details(&snap.root, &row.id);
+                                    ui.horizontal(|ui| {
+                                        let meta_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!(
+                                                        "{short_id} · {}",
+                                                        row.date
+                                                    ))
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(theme.dim),
+                                                )
+                                                .sense(Sense::click())
+                                                .truncate(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Show commit & PR details");
+                                        if meta_resp.clicked() {
+                                            app.gitlens_commit = Some(row.id.clone());
+                                        }
+                                        if let (Some(web), Some(pr)) = (&web_base, card_pr) {
+                                            let g = ui.painter().layout_no_wrap(
+                                                format!("#{pr}"),
+                                                FontId::proportional(9.5),
+                                                theme.accent,
+                                            );
+                                            let (prr, prresp) = ui.allocate_exact_size(
+                                                Vec2::new(g.size().x + 8.0, 15.0),
+                                                Sense::click(),
+                                            );
+                                            let prresp = prresp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(format!(
+                                                    "Open Pull Request #{pr} on web"
+                                                ));
+                                            ui.painter().rect_filled(
+                                                prr,
+                                                4.0,
+                                                with_alpha(
+                                                    theme.accent,
+                                                    if prresp.hovered() { 0.24 } else { 0.14 },
+                                                ),
+                                            );
+                                            ui.painter().galley(
+                                                egui::pos2(
+                                                    prr.center().x - g.size().x / 2.0,
+                                                    prr.center().y - g.size().y / 2.0,
+                                                ),
+                                                g,
+                                                theme.accent,
+                                            );
+                                            if prresp.clicked() {
+                                                crate::git_menu::open_url(
+                                                    &crate::git_menu::pr_url(web, pr),
+                                                );
+                                            }
+                                        }
+                                        if !is_head {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                    for (label, mode) in
+                                                        [("To HEAD", true), ("In Commit", false)]
+                                                    {
+                                                        let on = state.compare_to_head == mode;
+                                                        let g = ui.painter().layout_no_wrap(
+                                                            label.into(),
+                                                            FontId::proportional(9.5),
+                                                            if on {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.dim
+                                                            },
+                                                        );
+                                                        let (pr, presp) = ui.allocate_exact_size(
+                                                            Vec2::new(g.size().x + 10.0, 16.0),
+                                                            Sense::click(),
+                                                        );
+                                                        let presp = presp.on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                        if on {
+                                                            ui.painter().rect_filled(
+                                                                pr,
+                                                                4.0,
+                                                                with_alpha(theme.accent, 0.16),
+                                                            );
+                                                        } else if presp.hovered() {
+                                                            ui.painter().rect_filled(
+                                                                pr,
+                                                                4.0,
+                                                                theme.list_hover,
+                                                            );
+                                                        }
+                                                        ui.painter().galley(
+                                                            egui::pos2(
+                                                                pr.center().x - g.size().x / 2.0,
+                                                                pr.center().y - g.size().y / 2.0,
+                                                            ),
+                                                            g,
+                                                            if on {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.dim
+                                                            },
+                                                        );
+                                                        if presp.clicked() && !on {
+                                                            set_mode = Some(mode);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+
+                                    let (sep_r, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 4.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(sep_r.left(), sep_r.center().y),
+                                            egui::pos2(sep_r.right(), sep_r.center().y),
+                                        ],
+                                        Stroke::new(1.0_f32, with_alpha(theme.text, 0.08)),
+                                    );
+
+                                    match app.git.commit_files(&row.id, to_head) {
+                                        None => {
+                                            ui.label(
+                                                egui::RichText::new("Loading changed files…")
+                                                    .size(11.0)
+                                                    .color(theme.dim),
+                                            );
+                                        }
+                                        Some(Err(err)) => {
+                                            ui.label(
+                                                egui::RichText::new(err.as_str())
+                                                    .size(11.0)
+                                                    .color(theme.error),
+                                            );
+                                        }
+                                        Some(Ok(files)) if files.is_empty() => {
+                                            ui.label(
+                                                egui::RichText::new("No file changes.")
+                                                    .size(11.0)
+                                                    .color(theme.dim),
+                                            );
+                                        }
+                                        Some(Ok(files)) => {
+                                            const MAX_INLINE_FILES: usize = 30;
+                                            let show_all_id =
+                                                ui.id().with(("hz-commit-all", &row.id, to_head));
+                                            let show_all = ui.data(|d| {
+                                                d.get_temp::<bool>(show_all_id).unwrap_or(false)
+                                            });
+                                            let shown_len = if show_all {
+                                                files.len()
+                                            } else {
+                                                files.len().min(MAX_INLINE_FILES)
+                                            };
+                                            let hidden = files.len().saturating_sub(shown_len);
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            for file in &files[..shown_len] {
+                                                let (fslot, fresp) = ui.allocate_exact_size(
+                                                    Vec2::new(ui.available_width(), 22.0),
+                                                    Sense::click(),
+                                                );
+                                                let fresp = fresp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                                let selected = state
+                                                    .selected_commit_file
+                                                    .as_ref()
+                                                    .is_some_and(|(id, th, p)| {
+                                                        id == &row.id
+                                                            && *th == to_head
+                                                            && p == &file.path
+                                                    });
+                                                let fp = ui.painter_at(fslot);
+                                                if selected {
+                                                    fp.rect_filled(fslot, 5.0, theme.list_active);
+                                                } else if fresp.hovered() {
+                                                    fp.rect_filled(fslot, 5.0, theme.list_hover);
+                                                }
+                                                let (sc, scol) = match file.status {
+                                                    'A' => ('A', theme.git_untracked_fg),
+                                                    'D' => ('D', theme.git_deleted_fg),
+                                                    'R' => ('R', theme.git_untracked_fg),
+                                                    'C' => ('C', theme.git_untracked_fg),
+                                                    _ => ('M', theme.git_modified_fg),
+                                                };
+                                                let br = Rect::from_center_size(
+                                                    egui::pos2(
+                                                        fslot.right() - 10.0,
+                                                        fslot.center().y,
+                                                    ),
+                                                    Vec2::new(15.0, 14.0),
+                                                );
+                                                fp.rect_filled(br, 3.5, with_alpha(scol, 0.15));
+                                                fp.text(
+                                                    br.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    sc,
+                                                    bold(9.0),
+                                                    scol,
+                                                );
+                                                let fname = file
+                                                    .path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                                    .into_owned();
+                                                let icon_r = Rect::from_center_size(
+                                                    egui::pos2(
+                                                        fslot.left() + 10.0,
+                                                        fslot.center().y,
+                                                    ),
+                                                    Vec2::new(12.0, 12.0),
+                                                );
+                                                icons::draw_file_icon(&fp, icon_r, &fname);
+                                                let avail =
+                                                    (br.left() - icon_r.right() - 10.0).max(20.0);
+                                                let mut nj =
+                                                    egui::text::LayoutJob::simple_singleline(
+                                                        fname,
+                                                        FontId::proportional(11.5),
+                                                        if file.status == 'D' {
+                                                            theme.dim
+                                                        } else {
+                                                            theme.text
+                                                        },
+                                                    );
+                                                nj.wrap =
+                                                    egui::text::TextWrapping::truncate_at_width(
+                                                        avail,
+                                                    );
+                                                let ng = fp.layout_job(nj);
+                                                let nw = ng.size().x;
+                                                let tx = icon_r.right() + 5.0;
+                                                fp.galley(
+                                                    egui::pos2(
+                                                        tx,
+                                                        fslot.center().y - ng.size().y / 2.0,
+                                                    ),
+                                                    ng,
+                                                    theme.text,
+                                                );
+                                                if let Some(dir) = file
+                                                    .path
+                                                    .parent()
+                                                    .filter(|d| !d.as_os_str().is_empty())
+                                                {
+                                                    let dx = tx + nw + 5.0;
+                                                    let dw = br.left() - dx - 4.0;
+                                                    if dw > 24.0 {
+                                                        let mut dj =
+                                                        egui::text::LayoutJob::simple_singleline(
+                                                            dir.to_string_lossy().into_owned(),
+                                                            FontId::proportional(10.5),
+                                                            theme.dim,
+                                                        );
+                                                        dj.wrap =
+                                                        egui::text::TextWrapping::truncate_at_width(
+                                                            dw,
+                                                        );
+                                                        let dg = fp.layout_job(dj);
+                                                        fp.galley(
+                                                            egui::pos2(
+                                                                dx,
+                                                                fslot.center().y
+                                                                    - dg.size().y / 2.0,
+                                                            ),
+                                                            dg,
+                                                            theme.dim,
+                                                        );
+                                                    }
+                                                }
+                                                if file.status == 'D' {
+                                                    fp.hline(
+                                                        tx..=(tx + nw).min(br.left() - 4.0),
+                                                        fslot.center().y,
+                                                        Stroke::new(1.0_f32, theme.dim),
+                                                    );
+                                                }
+                                                if fresp.clicked() {
+                                                    state.selected_commit_file = Some((
+                                                        row.id.clone(),
+                                                        to_head,
+                                                        file.path.clone(),
+                                                    ));
+                                                    pending_diff = Some((
+                                                        commit_obj.clone(),
+                                                        file.clone(),
+                                                        to_head,
+                                                    ));
+                                                }
+                                                let abs = snap.root.join(&file.path);
+                                                let tip = match &file.original_path {
+                                                    Some(orig) => format!(
+                                                        "{} → {}",
+                                                        orig.display(),
+                                                        file.path.display()
+                                                    ),
+                                                    None => file.path.display().to_string(),
+                                                };
+                                                ui_menu::context_menu(&fresp, theme).show(|ui| {
+                                                    ui_menu::apply_style(ui, theme);
+                                                    ui.set_min_width(214.0);
+                                                    if ui_menu::item(
+                                                        ui,
+                                                        theme,
+                                                        Some(ci::DIFF),
+                                                        "Open Changes in Commit",
+                                                        "",
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        pending_diff = Some((
+                                                            commit_obj.clone(),
+                                                            file.clone(),
+                                                            false,
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if !is_head
+                                                        && ui_menu::item(
+                                                            ui,
+                                                            theme,
+                                                            Some(ci::DIFF),
+                                                            "Compare with Latest (HEAD)",
+                                                            "",
+                                                            true,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        pending_diff = Some((
+                                                            commit_obj.clone(),
+                                                            file.clone(),
+                                                            true,
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui_menu::item(
+                                                        ui,
+                                                        theme,
+                                                        Some(ci::GO_TO_FILE),
+                                                        "Open File",
+                                                        "",
+                                                        abs.is_file(),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        pending_open = Some(abs.clone());
+                                                        ui.close();
+                                                    }
+                                                });
+                                                fresp.on_hover_text(tip);
+                                            }
+                                            if hidden > 0 {
+                                                let (mrect, mresp) = ui.allocate_exact_size(
+                                                    Vec2::new(ui.available_width(), 20.0),
+                                                    Sense::click(),
+                                                );
+                                                let mresp = mresp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                                if mresp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        mrect,
+                                                        4.0,
+                                                        theme.list_hover,
+                                                    );
+                                                }
+                                                ui.painter().text(
+                                                    egui::pos2(
+                                                        mrect.left() + 8.0,
+                                                        mrect.center().y,
+                                                    ),
+                                                    Align2::LEFT_CENTER,
+                                                    format!("Show {hidden} more files…"),
+                                                    FontId::proportional(10.5),
+                                                    theme.accent,
+                                                );
+                                                if mresp.clicked() {
+                                                    ui.data_mut(|d| {
+                                                        d.insert_temp(show_all_id, true)
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                    // Keep active lane lines continuous down through the expanded drawer.
+                    let end_y = card_resp.response.rect.bottom() + 4.0;
+                    ui.add_space(4.0);
+                    let p = ui.painter();
+                    let left_base = card_resp.response.rect.left() + 6.0;
+                    for &li in &row.active_lanes {
+                        let lx = left_base + 12.0 + 13.0 * li as f32;
+                        p.line_segment(
+                            [egui::pos2(lx, start_y - 0.5), egui::pos2(lx, end_y)],
+                            Stroke::new(1.75_f32, lane_colors[li % lane_colors.len()]),
+                        );
                     }
-                    if ui.button("Copy Commit Subject").clicked() {
-                        ui.ctx().copy_text(c.subject.clone());
-                        ui.close();
-                    }
-                });
-                resp.on_hover_text(format!(
-                    "{}\n{} · {}\n{}",
-                    c.subject,
-                    c.author,
-                    c.date,
-                    c.id.chars().take(12).collect::<String>()
-                ));
+                }
             }
         });
+
+    if let Some(mode) = set_mode {
+        state.compare_to_head = mode;
+        if let Some(ref cid) = state.expanded_commit {
+            if cid != &head_id {
+                app.git.request_commit_files(&snap.root, cid, mode);
+            }
+        }
+    }
+    if let Some(cid) = toggle_expand {
+        if state.expanded_commit.as_deref() == Some(cid.as_str()) {
+            state.expanded_commit = None;
+        } else {
+            let is_head = cid == head_id;
+            app.git
+                .request_commit_files(&snap.root, &cid, state.compare_to_head && !is_head);
+            state.expanded_commit = Some(cid);
+        }
+    }
+    if let Some((commit, file, to_head)) = pending_diff {
+        crate::git_menu::open_commit_file_diff(app, snap, &commit, &file, to_head);
+    }
+    if let Some(abs) = pending_open {
+        app.open_file(&abs);
+    }
+    if let Some(act) = pending_act {
+        crate::git_menu::apply_commit_act(app, act);
+    }
 }
 
 // ---------- Symbols Tab (Live Code Map) ----------

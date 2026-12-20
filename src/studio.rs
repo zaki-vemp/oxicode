@@ -283,7 +283,7 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                     theme.accent,
                     theme.ground(),
                 );
-                egui::Popup::menu(&resp)
+                crate::ui_menu::popup_menu(&resp, &theme)
                     .id(egui::Id::new("studio-main-menu"))
                     .show(|ui| app.studio_menu(ui));
                 resp.on_hover_text("Menu");
@@ -299,20 +299,31 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                     30.0,
                     12.5,
                 );
-                egui::Popup::menu(&project)
+                crate::ui_menu::popup_menu(&project, &theme)
                     .id(egui::Id::new("studio-project-menu"))
                     .show(|ui| {
-                        crate::app::menu_style_accent(ui, &theme);
-                        ui.set_min_width(240.0);
-                        if ui.button("Open Folder…").clicked() {
+                        crate::ui_menu::apply_style(ui, &theme);
+                        ui.set_min_width(248.0);
+                        if crate::ui_menu::item(
+                            ui,
+                            &theme,
+                            Some(ci::FOLDER_OPENED),
+                            "Open Folder…",
+                            "",
+                            true,
+                        )
+                        .clicked()
+                        {
                             app.pick(Picker::Folder);
                             ui.close();
                         }
-                        if ui.button("Open File…").clicked() {
+                        if crate::ui_menu::item(ui, &theme, Some(ci::FILE), "Open File…", "", true)
+                            .clicked()
+                        {
                             app.pick(Picker::Files);
                             ui.close();
                         }
-                        ui.separator();
+                        crate::ui_menu::separator(ui, &theme);
                         app.recent_menu(ui);
                     });
                 project.on_hover_text("Switch project");
@@ -356,11 +367,10 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                         ui.allocate_exact_size(egui::vec2(room - 8.0, 40.0), Sense::hover());
                     let mut tabs_ui = ui.new_child(
                         egui::UiBuilder::new()
-                            // The tab strip centres pills in a taller bar; lift
-                            // it so they sit on the header's centre line.
-                            .max_rect(strip.translate(egui::vec2(0.0, -10.0)))
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            .max_rect(strip)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
+                    tabs_ui.shrink_clip_rect(strip);
                     crate::ui_editor::show_tabs(app, &mut tabs_ui);
                 }
 
@@ -848,14 +858,22 @@ pub fn tab_pill(
     name: &str,
     selected: bool,
     dirty: bool,
+    preview: bool,
 ) -> (Rect, Response) {
-    let g = ui.painter().layout_no_wrap(
-        name.to_string(),
-        egui::FontId::proportional(12.5),
-        theme.text,
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        name,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: theme.text,
+            italics: preview,
+            ..Default::default()
+        },
     );
+    let g = ui.painter().layout_job(job);
     let w = 10.0 + 14.0 + 7.0 + g.size().x + 26.0;
-    let (slot, resp) = ui.allocate_exact_size(egui::vec2(w + 4.0, 38.0), Sense::click());
+    let (slot, resp) = ui.allocate_exact_size(egui::vec2(w + 4.0, 40.0), Sense::click());
     let rect = Rect::from_center_size(slot.center(), egui::vec2(w, 28.0));
     let t = hover(ui, &resp);
     let on = ui

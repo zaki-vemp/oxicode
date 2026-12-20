@@ -15,11 +15,79 @@ use crate::buffer::TextBuffer;
 /// Names excluded from the explorer tree (VS Code `files.exclude` defaults).
 const EXCLUDED_NAMES: &[&str] = &[".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
 /// One line of `git blame` output.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlameLine {
+    pub commit: String,
     pub author: String,
+    pub author_mail: String,
     pub time: i64,
+    pub committer: String,
+    pub committer_time: i64,
     pub summary: String,
+}
+
+impl BlameLine {
+    pub fn is_uncommitted(&self) -> bool {
+        self.commit.is_empty() || self.commit.chars().all(|c| c == '0')
+    }
+}
+
+/// Parse `git blame --porcelain` output, caching per-commit metadata so
+/// repeated SHAs (which git omits headers for) still resolve accurately.
+pub fn parse_blame_porcelain(text: &str) -> Vec<BlameLine> {
+    let mut cache: HashMap<String, BlameLine> = HashMap::new();
+    let mut current_sha = String::new();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if let Some(code_line) = line.strip_prefix('\t') {
+            let _ = code_line;
+            let mut entry = cache.get(&current_sha).cloned().unwrap_or_default();
+            if entry.commit.is_empty() {
+                entry.commit.clone_from(&current_sha);
+            }
+            lines.push(entry);
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(orig), Some(final_ln)) = (parts.next(), parts.next(), parts.next())
+        {
+            if sha.len() == 40
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && orig.bytes().all(|b| b.is_ascii_digit())
+                && final_ln.bytes().all(|b| b.is_ascii_digit())
+            {
+                current_sha = sha.to_owned();
+                cache
+                    .entry(current_sha.clone())
+                    .or_insert_with(|| BlameLine {
+                        commit: current_sha.clone(),
+                        ..Default::default()
+                    });
+                continue;
+            }
+        }
+        let Some(meta) = cache.get_mut(&current_sha) else {
+            continue;
+        };
+        if let Some(rest) = line.strip_prefix("author ") {
+            meta.author = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("author-mail ") {
+            meta.author_mail = rest
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_owned();
+        } else if let Some(rest) = line.strip_prefix("author-time ") {
+            meta.time = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("committer ") {
+            meta.committer = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("committer-time ") {
+            meta.committer_time = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("summary ") {
+            meta.summary = rest.to_owned();
+        }
+    }
+    lines
 }
 
 /// One node of the folder tree shown in the explorer.
@@ -281,37 +349,6 @@ impl Workspace {
         }
         self.refresh();
         Ok(())
-    }
-
-    pub fn git_blame(&self, path: &Path) -> Vec<BlameLine> {
-        let rel = self.rel_path(path);
-        let out = std::process::Command::new("git")
-            .args(["blame", "--porcelain", "--", &rel])
-            .current_dir(&self.root)
-            .output();
-        let Ok(out) = out else { return Vec::new() };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut lines: Vec<BlameLine> = Vec::new();
-        let (mut author, mut time, mut summary) = (String::new(), 0i64, String::new());
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("author ") {
-                author = rest.to_string();
-            } else if let Some(rest) = line.strip_prefix("author-time ") {
-                time = rest.trim().parse().unwrap_or(0);
-            } else if let Some(rest) = line.strip_prefix("summary ") {
-                summary = rest.to_string();
-            } else if line.starts_with('\t') {
-                lines.push(BlameLine {
-                    author: author.clone(),
-                    time,
-                    summary: summary.clone(),
-                });
-            }
-        }
-        lines
     }
 
     /// Display path relative to the workspace root when possible.
@@ -646,5 +683,42 @@ mod tests {
             "New File must not follow an existing symlink"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blame_porcelain_reuses_cached_commit_metadata() {
+        let sha_a = "1111111111111111111111111111111111111111";
+        let sha_b = "2222222222222222222222222222222222222222";
+        let sample = format!(
+            "{sha_a} 1 1 1\n\
+author Alice\n\
+author-mail <alice@example.com>\n\
+author-time 1700000000\n\
+committer GitHub\n\
+committer-time 1700000100\n\
+summary feat: first (#42)\n\
+\tline one\n\
+{sha_b} 2 2 1\n\
+author Bob\n\
+author-mail <bob@example.com>\n\
+author-time 1700000200\n\
+committer Bob\n\
+committer-time 1700000200\n\
+summary fix: second\n\
+\tline two\n\
+{sha_a} 3 3 1\n\
+\tline three\n"
+        );
+        let parsed = parse_blame_porcelain(&sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].author, "Alice");
+        assert_eq!(parsed[0].author_mail, "alice@example.com");
+        assert_eq!(parsed[0].committer, "GitHub");
+        assert_eq!(parsed[1].author, "Bob");
+        // Third line repeats sha_a without repeating header lines.
+        assert_eq!(parsed[2].commit, sha_a);
+        assert_eq!(parsed[2].author, "Alice");
+        assert_eq!(parsed[2].summary, "feat: first (#42)");
+        assert!(!parsed[2].is_uncommitted());
     }
 }

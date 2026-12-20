@@ -360,22 +360,33 @@ pub enum Kind {
     Staged,
     /// Last save -> buffer.
     Saved,
+    /// Historical commit diff (read-only).
+    Commit,
 }
 
 pub struct Spec<'a> {
     pub id: Id,
     pub rel: &'a Path,
     pub kind: Kind,
+    /// Custom `(left, right)` labels overriding `sides(kind)` for commit diffs.
+    pub labels: Option<(&'a str, &'a str)>,
     /// Per-hunk buttons; off when a side is missing (deleted files).
     pub hunk_actions: bool,
     pub can_discard: bool,
     pub error: Option<&'a str>,
+    /// Optional commit metadata shown in `Kind::Commit` toolbars.
+    pub commit_author: Option<&'a str>,
+    pub commit_pr: Option<u64>,
+    pub has_commit_url: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Close,
     OpenFile,
+    OpenCommitWeb,
+    OpenPrWeb,
+    InspectCommit,
     StageFile,
     UnstageFile,
     /// Unstaged: discard the file's changes. Saved: revert to the save.
@@ -569,7 +580,7 @@ pub fn show(
     let num_w = digits * char_w + 18.0;
 
     if !inline {
-        pane_titles(ui, theme, spec.kind);
+        pane_titles(ui, theme, spec);
     }
 
     let full = ui.available_rect_before_wrap();
@@ -785,6 +796,41 @@ fn toolbar(
                 *action = Some(Action::DiscardFile);
             }
         }
+        Kind::Commit => {
+            if spec.has_commit_url
+                && button(
+                    &mut right,
+                    ci::LINK_EXTERNAL,
+                    "Open Commit on Web",
+                    false,
+                    true,
+                )
+            {
+                *action = Some(Action::OpenCommitWeb);
+            }
+            if let Some(pr) = spec.commit_pr {
+                if spec.has_commit_url
+                    && button(
+                        &mut right,
+                        ci::GIT_PULL_REQUEST,
+                        &format!("Open Pull Request #{pr}"),
+                        false,
+                        true,
+                    )
+                {
+                    *action = Some(Action::OpenPrWeb);
+                }
+            }
+            if button(
+                &mut right,
+                ci::GIT_COMMIT,
+                "Show Commit & PR Details",
+                false,
+                true,
+            ) {
+                *action = Some(Action::InspectCommit);
+            }
+        }
     }
     if spec.kind != Kind::Saved && button(&mut right, ci::GO_TO_FILE, "Open File", false, true) {
         *action = Some(Action::OpenFile);
@@ -890,7 +936,7 @@ fn toolbar(
             12.0,
         );
     }
-    let (from, to) = sides(spec.kind);
+    let (from, to) = spec.labels.unwrap_or_else(|| sides(spec.kind));
     put(
         format!("{from}  →  {to}"),
         FontId::proportional(11.5),
@@ -908,6 +954,22 @@ fn toolbar(
             format!("−{}", model.removed),
             FontId::monospace(11.5),
             theme.git_deleted,
+            12.0,
+        );
+    }
+    if let Some(author) = spec.commit_author {
+        put(
+            author.to_owned(),
+            FontId::proportional(11.5),
+            theme.dim,
+            8.0,
+        );
+    }
+    if let Some(pr) = spec.commit_pr {
+        put(
+            format!("PR #{pr}"),
+            FontId::proportional(11.5),
+            theme.accent,
             6.0,
         );
     }
@@ -918,6 +980,7 @@ fn sides(kind: Kind) -> (&'static str, &'static str) {
         Kind::Unstaged => ("Index", "Working Tree"),
         Kind::Staged => ("HEAD", "Staged"),
         Kind::Saved => ("Last Save", "Current"),
+        Kind::Commit => ("Parent", "Commit"),
     }
 }
 
@@ -968,7 +1031,7 @@ fn icon_button(
 }
 
 /// Small labels over each pane, so it is always clear which side is which.
-fn pane_titles(ui: &mut Ui, theme: &Theme, kind: Kind) {
+fn pane_titles(ui: &mut Ui, theme: &Theme, spec: &Spec<'_>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TITLES_H), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0.0, theme.bg);
@@ -979,7 +1042,7 @@ fn pane_titles(ui: &mut Ui, theme: &Theme, kind: Kind) {
     );
     let w = rect.width() - RULER_W;
     let half = (w - LANE_W) / 2.0;
-    let (from, to) = sides(kind);
+    let (from, to) = spec.labels.unwrap_or_else(|| sides(spec.kind));
     for (x, label, color) in [
         (rect.left(), from, theme.git_deleted),
         (rect.left() + half + LANE_W, to, theme.git_added),
@@ -1325,6 +1388,7 @@ fn hunk_buttons(ui: &Ui, lane: Rect, theme: &Theme, spec: &Spec<'_>, h: usize) -
         ],
         Kind::Staged => &[(ci::REMOVE, "Unstage Change", Action::UnstageHunk(h))],
         Kind::Saved => &[(ci::DISCARD, "Revert Change", Action::RevertHunk(h))],
+        Kind::Commit => &[],
     };
     let size = 20.0;
     let total = buttons.len() as f32 * size + (buttons.len() as f32 - 1.0) * 2.0;

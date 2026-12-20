@@ -6,10 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 
-use crate::app::{menu_style_accent, OxideApp};
+use crate::app::OxideApp;
 use crate::highlight;
 use crate::icons::{self, ci};
 use crate::theme::Theme;
+use crate::ui_menu;
 use std::path::Path;
 
 pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
@@ -68,8 +69,17 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 .show_inside(ui, |ui| crate::studio::footer(app, ui));
         }
         // A Git diff is independent of any editable file — render it
-        // even with no editor open (e.g. a deleted file).
+        // even with no editor open (e.g. a deleted file), keeping the
+        // tab/action bar visible so revision navigation stays accessible.
         if app.git_diff.is_some() {
+            let prev_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if horizon {
+                crate::horizon::stage_header(app, ui);
+            } else if !studio {
+                show_tabs(app, ui);
+            }
+            ui.spacing_mut().item_spacing.y = prev_y;
             show_git_diff(app, ui);
             return;
         }
@@ -83,6 +93,8 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             }
             return;
         }
+        let prev_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
         if horizon {
             crate::horizon::stage_header(app, ui);
             crate::horizon::file_context_ribbon(app, ui);
@@ -95,6 +107,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             show_tabs(app, ui);
             show_breadcrumbs(app, ui);
         }
+        ui.spacing_mut().item_spacing.y = prev_y;
         if let Some(active) = app.active.clone() {
             if app.active_language() == crate::languages::Language::Json {
                 ui.horizontal(|ui| {
@@ -295,9 +308,10 @@ pub(crate) fn show_tabs(app: &mut OxideApp, ui: &mut egui::Ui) {
         );
     }
 
-    // Right-side controls region (split + ellipsis), then tabs scroll area.
+    // Right-side controls region (GitLens + Compare + Split + More), then tabs scroll area.
     let (right_rect, tabs_rect) = {
-        let w = 56.0;
+        let lock_w: f32 = if app.group_locked { 24.0 } else { 0.0 };
+        let w = (224.0 + lock_w).min(bar_rect.width() * 0.62);
         (
             egui::Rect::from_min_max(
                 egui::pos2(bar_rect.right() - w, bar_rect.top()),
@@ -315,17 +329,20 @@ pub(crate) fn show_tabs(app: &mut OxideApp, ui: &mut egui::Ui) {
     } else {
         tabs_rect
     };
+    // Keep the ScrollArea top-aligned to `tabs_rect` and center items inside
+    // it; wrapping a ScrollArea in `left_to_right(Center)` shifts the tabs down.
     let mut tabs_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(tabs_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .layout(egui::Layout::top_down(egui::Align::Min)),
     );
+    tabs_ui.shrink_clip_rect(tabs_rect);
     egui::ScrollArea::horizontal()
         .id_salt("tabs-scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .auto_shrink([false, false])
         .show(&mut tabs_ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for tab in &tabs {
                     tab_widget(app, ui, tab, &theme);
@@ -335,44 +352,834 @@ pub(crate) fn show_tabs(app: &mut OxideApp, ui: &mut egui::Ui) {
 
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(right_rect)
+            .max_rect(right_rect.shrink2(egui::vec2(6.0, 0.0)))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     right_ui.spacing_mut().item_spacing.x = 2.0;
-    let er = icons::icon_button(&mut right_ui, ci::ELLIPSIS, "Editor Actions", &theme);
-    er.context_menu(|ui| {
-        menu_style_accent(ui, &theme);
-        if ui
-            .add(egui::Button::new("Close All").frame_when_inactive(false))
-            .clicked()
+    editor_actions_strip(app, &mut right_ui, &theme, 24.0);
+}
+
+fn action_btn(
+    ui: &mut egui::Ui,
+    size: f32,
+    tip: &str,
+    active: bool,
+    enabled: bool,
+    theme: &Theme,
+    paint: impl FnOnce(&egui::Painter, egui::Pos2, egui::Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(size, size),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let p = ui.painter();
+    if active {
+        p.rect_filled(
+            rect,
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(
+                theme.accent.r(),
+                theme.accent.g(),
+                theme.accent.b(),
+                if theme.dark { 46 } else { 32 },
+            ),
+        );
+    } else if enabled && resp.hovered() {
+        p.rect_filled(
+            rect,
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(
+                theme.text.r(),
+                theme.text.g(),
+                theme.text.b(),
+                if theme.dark { 22 } else { 15 },
+            ),
+        );
+    }
+    let fg = if !enabled {
+        egui::Color32::from_rgba_unmultiplied(theme.dim.r(), theme.dim.g(), theme.dim.b(), 115)
+    } else if active {
+        theme.accent
+    } else if resp.hovered() {
+        theme.text
+    } else {
+        theme.dim
+    };
+    paint(p, rect.center(), fg);
+    resp.on_hover_text(tip)
+}
+
+/// Active repo-relative path for the current editor or open diff.
+fn current_file_context(app: &OxideApp) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let snap = app.git.snapshot.as_ref()?;
+    let abs = app
+        .git_diff
+        .as_ref()
+        .map(|d| d.path.clone())
+        .or_else(|| app.active.clone())?;
+    let rel = abs.strip_prefix(&snap.root).ok()?.to_path_buf();
+    Some((abs, rel))
+}
+
+/// Shared editor title-bar action strip matching VS Code + GitLens:
+/// Compare | Swap | Prev Rev | Commit Info | Next Rev | GitLens | Split | More (…).
+pub(crate) fn editor_actions_strip(
+    app: &mut OxideApp,
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    size: f32,
+) {
+    let cmd_k = if cfg!(target_os = "macos") {
+        "⌘K "
+    } else {
+        "Ctrl+K "
+    };
+    let snap = app.git.snapshot.clone();
+    let file_ctx = current_file_context(app);
+
+    // Lazily load file history so Previous/Info/Next states stay fresh.
+    if let (Some(snap), Some((_, rel))) = (&snap, &file_ctx) {
+        app.git
+            .request_file_history(&snap.root, rel.clone(), snap.head.clone());
+    }
+
+    let git_entry = snap
+        .as_ref()
+        .zip(file_ctx.as_ref())
+        .and_then(|(s, (_, rel))| s.entries.iter().find(|e| &e.path == rel).cloned());
+
+    let revisions = snap
+        .as_ref()
+        .zip(file_ctx.as_ref())
+        .and_then(|(s, (_, rel))| app.git.file_history(rel, s.head.as_deref()))
+        .and_then(|r| r.as_ref().ok())
+        .cloned()
+        .unwrap_or_default();
+
+    let current_rev_idx = app
+        .commit_diff_meta
+        .as_ref()
+        .and_then(|m| revisions.iter().position(|r| r.commit.id == m.commit.id));
+
+    let active_blame_commit = if app.git_diff.is_none() {
+        app.blame
+            .as_ref()
+            .filter(|(p, _, _)| app.active.as_ref() == Some(p))
+            .and_then(|(_, _, lines)| lines.get(app.cursor.0.saturating_sub(1)))
+            .filter(|bl| !bl.is_uncommitted())
+            .map(|bl| bl.commit.clone())
+    } else {
+        None
+    };
+
+    let inspect_commit = app
+        .commit_diff_meta
+        .as_ref()
+        .map(|m| m.commit.id.clone())
+        .or(active_blame_commit)
+        .or_else(|| revisions.first().map(|r| r.commit.id.clone()));
+
+    let has_prev = match current_rev_idx {
+        Some(idx) => idx + 1 < revisions.len(),
+        None => !revisions.is_empty(),
+    };
+    let has_next = current_rev_idx.is_some();
+    let has_git_diff = app.git_diff.is_some();
+    let has_file = app.active.is_some() || has_git_diff;
+
+    // 8. More Actions (…)
+    let more_resp = action_btn(
+        ui,
+        size,
+        "More Actions…",
+        false,
+        true,
+        theme,
+        |p, c, fg| {
+            icons::codicon(p, c, ci::ELLIPSIS, 16.0, fg);
+        },
+    );
+    ui_menu::popup_menu_end(&more_resp, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(236.0);
+
+        // Stage / Unstage Changes for the active file.
+        if let (Some(snap), Some(entry)) = (&snap, &git_entry) {
+            let mut paths = vec![entry.path.clone()];
+            if let Some(orig) = &entry.original_path {
+                paths.push(orig.clone());
+            }
+            let can_stage = entry.is_unstaged() || entry.is_untracked();
+            let (label, icon, unstage) = if can_stage {
+                ("Stage Changes", ci::ADD, false)
+            } else {
+                ("Unstage Changes", ci::REMOVE, true)
+            };
+            if ui_menu::item(ui, theme, Some(icon), label, "", true).clicked() {
+                if unstage {
+                    app.git.unstage(&snap.root, paths, snap.head.is_some());
+                } else {
+                    app.git.stage(&snap.root, paths);
+                }
+                ui.close();
+            }
+        } else {
+            let _ = ui_menu::item(ui, theme, Some(ci::ADD), "Stage Changes", "", false);
+        }
+
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::FILES),
+            "Show Opened Editors",
+            "",
+            !app.tabs.is_empty(),
+        )
+        .clicked()
         {
+            app.show_opened_editors = true;
+            ui.close();
+        }
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::CLEAR_ALL),
+            "Close All",
+            &format!("{cmd_k}W"),
+            !app.tabs.is_empty(),
+        )
+        .clicked()
+        {
+            app.close_diff();
             app.close_all();
             ui.close();
         }
-        if ui
-            .add(egui::Button::new("Close Saved").frame_when_inactive(false))
-            .clicked()
+        if ui_menu::item(
+            ui,
+            theme,
+            None,
+            "Close Saved",
+            &format!("{cmd_k}U"),
+            !app.tabs.is_empty(),
+        )
+        .clicked()
         {
             app.close_saved();
             ui.close();
         }
-        if ui
-            .add(egui::Button::new("Toggle Diff vs Saved").frame_when_inactive(false))
+        ui_menu::separator(ui, theme);
+        if ui_menu::check_item(ui, theme, app.preview_editors, "Enable Preview Editors", "")
             .clicked()
         {
-            app.diff_mode = !app.diff_mode;
+            app.preview_editors = !app.preview_editors;
+            if !app.preview_editors {
+                app.preview_tab = None;
+            }
+            app.save_config();
+            ui.close();
+        }
+        ui_menu::separator(ui, theme);
+        if ui_menu::check_item(ui, theme, app.group_locked, "Lock Group", "").clicked() {
+            app.group_locked = !app.group_locked;
+            ui.close();
+        }
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::HISTORY),
+            "Surgical Timespan Un-Patch…",
+            "",
+            app.workspace.is_some(),
+        )
+        .clicked()
+        {
+            crate::ui_patch::open(app, crate::ui_patch::PatchSource::Local);
+            ui.close();
+        }
+        if app.local_history.latest_rollback().is_some()
+            && ui_menu::item(
+                ui,
+                theme,
+                Some(ci::DISCARD),
+                "Rollback Last Un-Patch",
+                "",
+                true,
+            )
+            .clicked()
+        {
+            crate::ui_patch::rollback_last(app);
+            ui.close();
+        }
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::SETTINGS_GEAR),
+            "Configure Editors",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            app.show_activity(crate::app::Activity::Settings);
             ui.close();
         }
     });
-    if icons::icon_button(
-        &mut right_ui,
-        ci::SPLIT_HORIZONTAL,
+
+    // 7. Split Editor Right
+    if action_btn(
+        ui,
+        size,
         "Split Editor Right (Ctrl+\\)",
-        &theme,
+        app.split_open,
+        has_file,
+        theme,
+        |p, c, fg| {
+            icons::codicon(p, c, ci::SPLIT_HORIZONTAL, 15.0, fg);
+        },
     )
     .clicked()
     {
         app.split_open = !app.split_open;
+    }
+
+    // 6. GitLens (toggle inline blame on click; menu on right-click)
+    let gl_resp = action_btn(
+        ui,
+        size,
+        if app.gitlens_blame {
+            "GitLens Inline Blame: On (click to toggle, right-click for actions)"
+        } else {
+            "GitLens Inline Blame: Off (click to toggle, right-click for actions)"
+        },
+        app.gitlens_blame,
+        true,
+        theme,
+        icons::paint_gitlens,
+    );
+    if gl_resp.clicked() {
+        app.gitlens_blame = !app.gitlens_blame;
+        app.save_config();
+    }
+    let web_base = crate::git_menu::repo_web_url(app);
+    ui_menu::context_menu(&gl_resp, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(236.0);
+        if ui_menu::check_item(ui, theme, app.gitlens_blame, "Inline File Blame", "").clicked() {
+            app.gitlens_blame = !app.gitlens_blame;
+            app.save_config();
+            ui.close();
+        }
+        if let Some(cid) = inspect_commit.clone() {
+            let short = &cid[..cid.len().min(8)];
+            let details = app
+                .git
+                .commit_details(&cid)
+                .and_then(|r| r.as_ref().ok())
+                .cloned();
+            let pr_num = details.as_ref().and_then(|d| d.pr_number);
+            ui_menu::separator(ui, theme);
+            if ui_menu::item(
+                ui,
+                theme,
+                Some(ci::GIT_COMMIT),
+                &format!("Commit Details ({short})…"),
+                "",
+                true,
+            )
+            .clicked()
+            {
+                app.gitlens_commit = Some(cid.clone());
+                if let Some(s) = &snap {
+                    app.git.request_commit_details(&s.root, &cid);
+                }
+                ui.close();
+            }
+            if let Some(web) = &web_base {
+                let c_url = crate::git_menu::commit_url(web, &cid);
+                if ui_menu::item(
+                    ui,
+                    theme,
+                    Some(ci::LINK_EXTERNAL),
+                    "Open Commit on Web",
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    crate::git_menu::open_url(&c_url);
+                    ui.close();
+                }
+                if let Some(pr) = pr_num {
+                    let p_url = crate::git_menu::pr_url(web, pr);
+                    if ui_menu::item(
+                        ui,
+                        theme,
+                        Some(ci::GIT_PULL_REQUEST),
+                        &format!("Open Pull Request #{pr}"),
+                        "",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        crate::git_menu::open_url(&p_url);
+                        ui.close();
+                    }
+                }
+            }
+            if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Commit Hash", "", true).clicked() {
+                ui.ctx().copy_text(cid);
+                ui.close();
+            }
+        }
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::HISTORY),
+            "Surgical Timespan Un-Patch…",
+            "",
+            app.workspace.is_some(),
+        )
+        .clicked()
+        {
+            crate::ui_patch::open(app, crate::ui_patch::PatchSource::Git);
+            ui.close();
+        }
+        if app.local_history.latest_rollback().is_some()
+            && ui_menu::item(
+                ui,
+                theme,
+                Some(ci::DISCARD),
+                "Rollback Last Un-Patch",
+                "",
+                true,
+            )
+            .clicked()
+        {
+            crate::ui_patch::rollback_last(app);
+            ui.close();
+        }
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::HISTORY),
+            "Show Timeline / Graph",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            if app.layout.is_horizon() {
+                app.inspector_open = true;
+                app.inspector_tab = crate::horizon::InspectorTab::Git;
+            } else {
+                app.show_activity(crate::app::Activity::Git);
+            }
+            ui.close();
+        }
+    });
+
+    // 5. Open Next Revision (-○→)
+    if action_btn(
+        ui,
+        size,
+        if current_rev_idx == Some(0) {
+            "Return to Working File"
+        } else {
+            "Open Next Revision"
+        },
+        false,
+        has_next,
+        theme,
+        icons::paint_next_rev,
+    )
+    .clicked()
+    {
+        if let (Some(snap), Some(idx)) = (&snap, current_rev_idx) {
+            if idx == 0 {
+                let target = app.git_diff.as_ref().map(|d| d.path.clone());
+                app.git_diff = None;
+                app.commit_diff_meta = None;
+                app.git.cancel_diff();
+                if let Some(p) = target.filter(|p| p.is_file()) {
+                    app.open_file(&p);
+                }
+            } else if let Some(rev) = revisions.get(idx - 1) {
+                crate::git_menu::open_commit_file_diff(app, snap, &rev.commit, &rev.file, false);
+            }
+        }
+    }
+
+    // 4. Inspect Commit Details / Author / PR (-○-)
+    if action_btn(
+        ui,
+        size,
+        "Show Commit & PR Details",
+        app.gitlens_commit.is_some(),
+        inspect_commit.is_some(),
+        theme,
+        icons::paint_commit_info,
+    )
+    .clicked()
+    {
+        if let Some(cid) = inspect_commit {
+            if let Some(s) = &snap {
+                app.git.request_commit_details(&s.root, &cid);
+            }
+            app.gitlens_commit = Some(cid);
+        }
+    }
+
+    // 3. Open Previous Revision (←○-)
+    if action_btn(
+        ui,
+        size,
+        "Open Previous Revision",
+        false,
+        has_prev,
+        theme,
+        icons::paint_prev_rev,
+    )
+    .clicked()
+    {
+        if let Some(snap) = &snap {
+            let next_idx = match current_rev_idx {
+                Some(idx) => idx + 1,
+                None => 0,
+            };
+            if let Some(rev) = revisions.get(next_idx) {
+                crate::git_menu::open_commit_file_diff(app, snap, &rev.commit, &rev.file, false);
+            }
+        }
+    }
+
+    // 2. Swap Staged/Unstaged or Toggle Diff vs Saved
+    let can_swap_staged = app.git_diff.as_ref().is_some_and(|d| d.labels.is_none())
+        && git_entry
+            .as_ref()
+            .is_some_and(|e| e.is_staged() && (e.is_unstaged() || e.is_untracked()));
+    let swap_tip = if can_swap_staged {
+        "Switch Staged / Unstaged Diff"
+    } else if has_git_diff {
+        "Open Working File"
+    } else {
+        "Toggle Diff vs Saved"
+    };
+    if action_btn(
+        ui,
+        size,
+        swap_tip,
+        app.diff_mode && !has_git_diff,
+        has_file,
+        theme,
+        |p, c, fg| {
+            icons::codicon(p, c, ci::ARROW_SWAP, 15.0, fg);
+        },
+    )
+    .clicked()
+    {
+        if can_swap_staged {
+            if let (Some(snap), Some(entry), Some(cur)) = (&snap, &git_entry, &app.git_diff) {
+                app.commit_diff_meta = None;
+                app.git
+                    .request_diff(&snap.root, entry, !cur.staged, snap.head.is_some());
+            }
+        } else if has_git_diff {
+            let target = app.git_diff.as_ref().map(|d| d.path.clone());
+            app.git_diff = None;
+            app.commit_diff_meta = None;
+            app.git.cancel_diff();
+            if let Some(p) = target.filter(|p| p.is_file()) {
+                app.open_file(&p);
+            }
+        } else {
+            app.diff_mode = !app.diff_mode;
+        }
+    }
+
+    // 1. Open Changes / Open File (fork compare icon)
+    let can_open_changes = git_entry.is_some() || !revisions.is_empty() || has_git_diff;
+    let cmp_tip = if has_git_diff {
+        "Open File"
+    } else if git_entry.is_some() {
+        "Open Changes"
+    } else {
+        "Open Latest Commit Diff"
+    };
+    if action_btn(
+        ui,
+        size,
+        cmp_tip,
+        has_git_diff,
+        can_open_changes,
+        theme,
+        icons::paint_fork_compare,
+    )
+    .clicked()
+    {
+        if has_git_diff {
+            let target = app.git_diff.as_ref().map(|d| d.path.clone());
+            app.git_diff = None;
+            app.commit_diff_meta = None;
+            app.git.cancel_diff();
+            if let Some(p) = target.filter(|p| p.is_file()) {
+                app.open_file(&p);
+            }
+        } else if let Some(snap) = &snap {
+            if let Some(entry) = &git_entry {
+                app.commit_diff_meta = None;
+                let staged = !entry.is_unstaged() && !entry.is_untracked() && entry.is_staged();
+                app.git
+                    .request_diff(&snap.root, entry, staged, snap.head.is_some());
+            } else if let Some(rev) = revisions.first() {
+                crate::git_menu::open_commit_file_diff(app, snap, &rev.commit, &rev.file, false);
+            }
+        }
+    }
+
+    // Subtle lock badge when editor group is locked (click to unlock).
+    if app.group_locked
+        && action_btn(
+            ui,
+            size - 2.0,
+            "Editor Group Locked (click to unlock)",
+            true,
+            true,
+            theme,
+            |p, c, fg| {
+                icons::codicon(p, c, ci::LOCK, 13.0, fg);
+            },
+        )
+        .clicked()
+    {
+        app.group_locked = false;
+    }
+}
+
+/// Modal GitLens commit inspection card: author, committer, date, stats,
+/// detected Pull Request link, Commit web link, and copy/diff actions.
+pub fn show_gitlens_dialog(app: &mut OxideApp, ctx: &egui::Context) {
+    let Some(commit_id) = app.gitlens_commit.clone() else {
+        return;
+    };
+    let theme = app.theme.clone();
+    let snap = app.git.snapshot.clone();
+    if let Some(s) = &snap {
+        app.git.request_commit_details(&s.root, &commit_id);
+    }
+    let details_res = app.git.commit_details(&commit_id).cloned();
+    let web_base = crate::git_menu::repo_web_url(app);
+    let short_id = &commit_id[..commit_id.len().min(8)];
+
+    let active_rel = snap.as_ref().and_then(|s| {
+        app.active
+            .as_ref()
+            .and_then(|p| p.strip_prefix(&s.root).ok())
+            .map(Path::to_path_buf)
+    });
+
+    let mut open = !ui_menu::dialog_backdrop(ctx, "gitlens-backdrop", &theme);
+    let mut open_diff_for: Option<crate::git::Commit> = None;
+
+    ui_menu::dialog_window("gitlens-dialog", &theme, ctx)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .fixed_size(egui::vec2(460.0, 0.0))
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            if ui_menu::dialog_header(
+                ui,
+                &theme,
+                Some(ci::GIT_COMMIT),
+                &format!("Commit  {short_id}"),
+                false,
+            ) {
+                open = false;
+                return;
+            }
+            match details_res {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new("Loading commit details…")
+                                .color(theme.dim)
+                                .size(12.5),
+                        );
+                    });
+                }
+                Some(Err(err)) => {
+                    ui.label(egui::RichText::new(err).color(theme.error).size(12.5));
+                }
+                Some(Ok(d)) => {
+                    ui.label(
+                        egui::RichText::new(&d.commit.subject)
+                            .font(egui::FontId::new(
+                                14.0,
+                                egui::FontFamily::Name("bold".into()),
+                            ))
+                            .color(theme.text),
+                    );
+                    if !d.body.is_empty() {
+                        let excerpt = truncate(&d.body, 400);
+                        ui.label(egui::RichText::new(excerpt).color(theme.dim).size(12.0));
+                    }
+                    ui_menu::separator(ui, &theme);
+                    // Author & Committer rows.
+                    ui.horizontal(|ui| {
+                        icons::codicon(
+                            ui.painter(),
+                            ui.cursor().left_top() + egui::vec2(8.0, 8.0),
+                            ci::ACCOUNT,
+                            14.0,
+                            theme.accent,
+                        );
+                        ui.add_space(20.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let mail = if d.author_email.is_empty() {
+                                String::new()
+                            } else {
+                                format!("  <{}>", d.author_email)
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Authored by {}{mail}",
+                                    d.commit.author
+                                ))
+                                .color(theme.text)
+                                .size(12.5),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}  ·  {}",
+                                    rel_time(d.author_time),
+                                    d.commit.date
+                                ))
+                                .color(theme.dim)
+                                .size(11.5),
+                            );
+                            if !d.committer.is_empty() && d.committer != d.commit.author {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Committed by {}  ·  {}",
+                                        d.committer, d.committer_date
+                                    ))
+                                    .color(theme.dim)
+                                    .size(11.5),
+                                );
+                            }
+                        });
+                    });
+                    if d.files_changed > 0 || d.insertions > 0 || d.deletions > 0 {
+                        ui.horizontal(|ui| {
+                            let files_label = if d.files_changed == 1 {
+                                "1 file changed".to_owned()
+                            } else {
+                                format!("{} files changed", d.files_changed)
+                            };
+                            ui.label(egui::RichText::new(files_label).color(theme.dim).size(11.5));
+                            ui.label(
+                                egui::RichText::new(format!("+{}", d.insertions))
+                                    .color(theme.git_added)
+                                    .size(11.5),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("−{}", d.deletions))
+                                    .color(theme.git_deleted)
+                                    .size(11.5),
+                            );
+                            if let Some(pr) = d.pr_number {
+                                ui.label(
+                                    egui::RichText::new(format!("·  PR #{pr}"))
+                                        .color(theme.accent)
+                                        .size(11.5),
+                                );
+                            }
+                        });
+                    }
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        if let Some(web) = &web_base {
+                            if let Some(pr) = d.pr_number {
+                                let url = crate::git_menu::pr_url(web, pr);
+                                if ui_menu::dialog_button(
+                                    ui,
+                                    &theme,
+                                    &format!("Open PR #{pr}"),
+                                    ui_menu::BtnKind::Primary,
+                                )
+                                .clicked()
+                                {
+                                    crate::git_menu::open_url(&url);
+                                }
+                            }
+                            let c_url = crate::git_menu::commit_url(web, &commit_id);
+                            let kind = if d.pr_number.is_some() {
+                                ui_menu::BtnKind::Secondary
+                            } else {
+                                ui_menu::BtnKind::Primary
+                            };
+                            if ui_menu::dialog_button(ui, &theme, "Open Commit", kind).clicked() {
+                                crate::git_menu::open_url(&c_url);
+                            }
+                        }
+                        if active_rel.is_some()
+                            && ui_menu::dialog_button(
+                                ui,
+                                &theme,
+                                "View File Diff",
+                                ui_menu::BtnKind::Secondary,
+                            )
+                            .clicked()
+                        {
+                            open_diff_for = Some(d.commit.clone());
+                            open = false;
+                        }
+                        if ui_menu::dialog_button(
+                            ui,
+                            &theme,
+                            "Copy Hash",
+                            ui_menu::BtnKind::Secondary,
+                        )
+                        .clicked()
+                        {
+                            ctx.copy_text(commit_id.clone());
+                            app.status(format!("Copied {short_id}"));
+                        }
+                        if ui_menu::dialog_button(ui, &theme, "Close", ui_menu::BtnKind::Secondary)
+                            .clicked()
+                        {
+                            open = false;
+                        }
+                    });
+                }
+            }
+        });
+
+    if let (Some(commit), Some(snap), Some(rel)) = (open_diff_for, &snap, active_rel) {
+        let file = crate::git::CommitFile {
+            path: rel,
+            original_path: None,
+            status: 'M',
+        };
+        crate::git_menu::open_commit_file_diff(app, snap, &commit, &file, false);
+    }
+    if !open {
+        app.gitlens_commit = None;
     }
 }
 
@@ -388,17 +1195,32 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
         .is_some_and(|b| b.is_dirty());
     let selected = app.active.as_deref() == Some(tab);
 
+    let is_preview = app.preview_tab.as_deref() == Some(tab);
     let (rect, resp) = if app.layout.is_studio() {
-        crate::studio::tab_pill(ui, theme, &name, selected, dirty)
+        crate::studio::tab_pill(ui, theme, &name, selected, dirty, is_preview)
     } else {
-        let name_g =
-            ui.painter()
-                .layout_no_wrap(name.clone(), egui::FontId::proportional(13.0), theme.text);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &name,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(13.0),
+                color: theme.text,
+                italics: is_preview,
+                ..Default::default()
+            },
+        );
+        let name_g = ui.painter().layout_job(job);
         let w = 10.0 + 16.0 + 6.0 + name_g.size().x + 6.0 + 20.0 + 4.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 35.0), egui::Sense::click());
         let painter = ui.painter_at(rect);
+        let fill_rect = if selected {
+            rect.with_max_y(rect.bottom() - 0.5)
+        } else {
+            rect.with_max_y(rect.bottom() - 1.0)
+        };
         painter.rect_filled(
-            rect,
+            fill_rect,
             0.0,
             if selected {
                 theme.tab_active
@@ -448,6 +1270,9 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
         app.close_tab(tab);
         return;
     }
+    if resp.double_clicked() {
+        app.pin_tab(tab);
+    }
     if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             if pos.x > rect.right() - 28.0 {
@@ -460,30 +1285,31 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
         app.diff_mode = false;
     }
     let tab_path = tab.to_path_buf();
-    resp.context_menu(|ui| {
-        menu_style_accent(ui, theme);
-        if ui.button("Close").clicked() {
+    ui_menu::context_menu(&resp, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(210.0);
+        if ui_menu::item(ui, theme, Some(ci::CLOSE), "Close", "", true).clicked() {
             app.close_tab(&tab_path);
             ui.close();
         }
-        if ui.button("Close Others").clicked() {
+        if ui_menu::item(ui, theme, None, "Close Others", "", true).clicked() {
             app.close_others(&tab_path);
             ui.close();
         }
-        if ui.button("Close to the Right").clicked() {
+        if ui_menu::item(ui, theme, None, "Close to the Right", "", true).clicked() {
             app.close_to_right(&tab_path);
             ui.close();
         }
-        if ui.button("Close Saved").clicked() {
+        if ui_menu::item(ui, theme, None, "Close Saved", "", true).clicked() {
             app.close_saved();
             ui.close();
         }
-        if ui.button("Close All").clicked() {
+        if ui_menu::item(ui, theme, Some(ci::CLEAR_ALL), "Close All", "", true).clicked() {
             app.close_all();
             ui.close();
         }
-        ui.separator();
-        if ui.button("Copy Path").clicked() {
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Path", "", true).clicked() {
             ui.ctx().copy_text(tab_path.to_string_lossy().into_owned());
             ui.close();
         }
@@ -492,7 +1318,7 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
             .as_ref()
             .map(|w| w.rel_path(&tab_path))
             .unwrap_or_default();
-        if ui.button("Copy Relative Path").clicked() {
+        if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Relative Path", "", true).clicked() {
             ui.ctx().copy_text(rel);
             ui.close();
         }
@@ -713,6 +1539,8 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     let output = text_output.expect("editor shown");
 
     if output.response.changed() {
+        app.pin_tab(&active);
+        app.last_edit_at = Some(std::time::Instant::now());
         if let Some(ws) = app.workspace.as_mut() {
             if let Some(buf) = ws.get_mut(&active) {
                 buf.set_text(&app.editor_text);
@@ -852,6 +1680,12 @@ fn show_split_pane(app: &mut OxideApp, ui: &mut egui::Ui) {
 }
 
 fn refresh_blame(app: &mut OxideApp, active: &std::path::Path) {
+    let Some((root, rel_str)) = app.git.snapshot.as_ref().and_then(|snap| {
+        let rel = active.strip_prefix(&snap.root).ok()?;
+        Some((snap.root.clone(), rel.to_string_lossy().into_owned()))
+    }) else {
+        return;
+    };
     let sig = app
         .workspace
         .as_ref()
@@ -866,12 +1700,8 @@ fn refresh_blame(app: &mut OxideApp, active: &std::path::Path) {
         None => true,
     };
     if stale {
-        let lines = app
-            .workspace
-            .as_ref()
-            .map(|w| w.git_blame(active))
-            .unwrap_or_default();
-        app.blame = Some((active.to_path_buf(), sig, lines));
+        app.git
+            .request_blame(&root, active.to_path_buf(), rel_str, sig);
     }
 }
 
@@ -1007,24 +1837,77 @@ fn paint_gutter(
             num_color,
         );
 
-        // GitLens-style inline blame on the active line (real `git blame`).
+        // GitLens-style inline blame on the active line (async `git blame`, clickable).
         if app.gitlens_blame && is_cursor {
-            if let Some(bl) = app.blame.as_ref().and_then(|(_, _, b)| b.get(line_no - 1)) {
-                let blame_text = format!(
-                    "{}, {} • {}",
-                    bl.author,
-                    rel_time(bl.time),
-                    truncate(&bl.summary, 48)
-                );
+            let bl_opt = app
+                .blame
+                .as_ref()
+                .and_then(|(_, _, b)| b.get(line_no - 1))
+                .cloned();
+            if let Some(bl) = bl_opt {
+                let mut pr_tag = String::new();
+                if !bl.is_uncommitted() {
+                    if let Some(root) = app.git.snapshot.as_ref().map(|s| s.root.clone()) {
+                        app.git.request_commit_details(&root, &bl.commit);
+                    }
+                    if let Some(Ok(d)) = app.git.commit_details(&bl.commit) {
+                        if let Some(pr) = d.pr_number {
+                            pr_tag = format!("  •  PR #{pr}");
+                        }
+                    }
+                }
+                let blame_text = if bl.is_uncommitted() {
+                    "You, Uncommitted changes".to_owned()
+                } else {
+                    format!(
+                        "{}, {} • {}{pr_tag}",
+                        bl.author,
+                        rel_time(bl.time),
+                        truncate(&bl.summary, 42)
+                    )
+                };
                 let x = origin.x + prow.row.size.x + 16.0;
-                if x + 160.0 < clip.right() - minimap_w {
-                    painter.text(
-                        egui::pos2(x, row_center),
-                        egui::Align2::LEFT_CENTER,
+                let max_x = clip.right() - minimap_w - 6.0;
+                if x + 100.0 < max_x {
+                    let mut bjob = egui::text::LayoutJob::simple_singleline(
                         blame_text,
                         egui::FontId::new(11.0, egui::FontFamily::Proportional),
                         theme.git_ignored_fg,
                     );
+                    bjob.wrap = egui::text::TextWrapping::truncate_at_width((max_x - x).max(10.0));
+                    let g = painter.layout_job(bjob);
+                    let brect = egui::Rect::from_min_size(
+                        egui::pos2(x, row_center - g.size().y / 2.0 - 1.0),
+                        egui::vec2(g.size().x.min(max_x - x), g.size().y + 2.0),
+                    );
+                    let bresp = if !bl.is_uncommitted() {
+                        ui.interact(
+                            brect,
+                            ui.id().with(("blame", line_no)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "{} ({})\nClick for commit & PR details",
+                            bl.summary,
+                            &bl.commit[..bl.commit.len().min(8)]
+                        ))
+                    } else {
+                        ui.interact(
+                            brect,
+                            ui.id().with(("blame", line_no)),
+                            egui::Sense::hover(),
+                        )
+                    };
+                    let fg = if bresp.hovered() && !bl.is_uncommitted() {
+                        theme.accent
+                    } else {
+                        theme.git_ignored_fg
+                    };
+                    painter.galley(egui::pos2(x, row_center - g.size().y / 2.0), g, fg);
+                    if bresp.clicked() && !bl.is_uncommitted() {
+                        app.gitlens_commit = Some(bl.commit.clone());
+                    }
                 }
             }
         }
@@ -1080,21 +1963,28 @@ pub fn gutter_markers(old: &[String], new: &[String]) -> Vec<(usize, char)> {
 }
 
 fn rel_time(ts: i64) -> String {
+    fn ago(n: i64, unit: &str) -> String {
+        if n == 1 {
+            format!("1 {unit} ago")
+        } else {
+            format!("{n} {unit}s ago")
+        }
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let d = (now - ts).max(0);
     if d < 3600 {
-        format!("{} minutes ago", (d / 60).max(1))
+        ago((d / 60).max(1), "minute")
     } else if d < 86_400 {
-        format!("{} hours ago", d / 3600)
+        ago(d / 3600, "hour")
     } else if d < 86_400 * 30 {
-        format!("{} days ago", d / 86_400)
+        ago(d / 86_400, "day")
     } else if d < 86_400 * 365 {
-        format!("{} months ago", d / (86_400 * 30))
+        ago(d / (86_400 * 30), "month")
     } else {
-        format!("{} years ago", d / (86_400 * 365))
+        ago(d / (86_400 * 365), "year")
     }
 }
 
@@ -1277,9 +2167,11 @@ fn show_git_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| d.path.clone());
     let staged = d.staged;
+    let labels = d.labels.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+    let is_commit = labels.is_some();
     let error = d.error.clone();
-    let hunk_actions = d.new_text.is_some() && error.is_none();
-    let can_discard = !staged && d.old_text.is_some();
+    let hunk_actions = !is_commit && d.new_text.is_some() && error.is_none();
+    let can_discard = !is_commit && !staged && d.old_text.is_some();
     let lang = crate::languages::Language::from_path(&d.path.to_string_lossy());
     let model = app.diff_cache.get(app.git_diff_gen, || {
         Model::build(
@@ -1289,18 +2181,74 @@ fn show_git_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
         )
     });
     let theme = app.theme.clone();
+    let commit_meta = if is_commit {
+        app.commit_diff_meta.clone()
+    } else {
+        None
+    };
+    let web_base = if is_commit {
+        crate::git_menu::repo_web_url(app)
+    } else {
+        None
+    };
+    let pr_number = commit_meta.as_ref().and_then(|m| {
+        if let Some(root) = app.git.snapshot.as_ref().map(|s| s.root.clone()) {
+            app.git.request_commit_details(&root, &m.commit.id);
+        }
+        app.git
+            .commit_details(&m.commit.id)
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|d| d.pr_number)
+    });
+    let commit_url = commit_meta
+        .as_ref()
+        .zip(web_base.as_ref())
+        .map(|(m, w)| crate::git_menu::commit_url(w, &m.commit.id));
+    let pr_url = pr_number
+        .zip(web_base.as_ref())
+        .map(|(pr, w)| crate::git_menu::pr_url(w, pr));
+    let author_label = commit_meta
+        .as_ref()
+        .map(|m| format!("{} · {}", m.commit.author, m.commit.date));
     let spec = Spec {
-        id: egui::Id::new(("git-diff", &rel, staged)),
+        id: egui::Id::new(("git-diff", &rel, staged, is_commit, labels)),
         rel: &rel,
-        kind: if staged { Kind::Staged } else { Kind::Unstaged },
+        kind: if is_commit {
+            Kind::Commit
+        } else if staged {
+            Kind::Staged
+        } else {
+            Kind::Unstaged
+        },
+        labels,
         hunk_actions,
         can_discard,
         error: error.as_deref(),
+        commit_author: author_label.as_deref(),
+        commit_pr: pr_number,
+        has_commit_url: commit_url.is_some(),
     };
     let font_size = app.font_size;
     if let Some(action) = diff_view::show(ui, &model, &theme, font_size, &mut app.diff_prefs, &spec)
     {
-        git_diff_action(app, action, &model, &rel, staged);
+        match action {
+            diff_view::Action::OpenCommitWeb => {
+                if let Some(url) = commit_url {
+                    crate::git_menu::open_url(&url);
+                }
+            }
+            diff_view::Action::OpenPrWeb => {
+                if let Some(url) = pr_url {
+                    crate::git_menu::open_url(&url);
+                }
+            }
+            diff_view::Action::InspectCommit => {
+                if let Some(m) = &commit_meta {
+                    app.gitlens_commit = Some(m.commit.id.clone());
+                }
+            }
+            other => git_diff_action(app, other, &model, &rel, staged),
+        }
     }
 }
 
@@ -1324,12 +2272,25 @@ fn git_diff_action(
     match action {
         Action::Close => {
             app.git_diff = None;
+            app.commit_diff_meta = None;
             app.git.cancel_diff();
         }
         Action::OpenFile => {
-            app.git_diff = None;
-            app.git.cancel_diff();
-            app.open_file(&snap.root.join(rel));
+            let abs = snap.root.join(rel);
+            if abs.is_file() {
+                app.git_diff = None;
+                app.commit_diff_meta = None;
+                app.git.cancel_diff();
+                app.open_file(&abs);
+            } else {
+                app.status(format!(
+                    "{} does not exist in the working tree.",
+                    rel.display()
+                ));
+            }
+        }
+        action @ (Action::OpenCommitWeb | Action::OpenPrWeb | Action::InspectCommit) => {
+            let _ = action;
         }
         Action::StageFile | Action::UnstageFile => {
             if let Some(e) = snap.entries.iter().find(|e| e.path == rel) {
@@ -1413,9 +2374,13 @@ fn show_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
         id: egui::Id::new(("saved-diff", &active)),
         rel: &rel,
         kind: Kind::Saved,
+        labels: None,
         hunk_actions: true,
         can_discard: true,
         error: None,
+        commit_author: None,
+        commit_pr: None,
+        has_commit_url: false,
     };
     let font_size = app.font_size;
     let Some(action) = diff_view::show(ui, &model, &theme, font_size, &mut app.diff_prefs, &spec)

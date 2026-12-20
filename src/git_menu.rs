@@ -6,16 +6,19 @@
 //! user are checked with git's own ref-name rules first, so a value can
 //! never turn into an option.
 
-use crate::app::{menu_style_accent, OxideApp};
+use crate::app::OxideApp;
 use crate::git::{GitOp, GitSnapshot, RepoState};
 use crate::icons::{self, ci};
 use crate::theme::{mix, Theme};
-use eframe::egui::{self, vec2, Color32, FontId, Sense, Ui};
+use crate::ui_menu;
+use eframe::egui::{self, vec2, FontId, Sense, Ui};
 
 const GIT_FETCH: char = '\u{f101}';
 const REPO_PULL: char = '\u{eb40}';
 const REPO_PUSH: char = '\u{eb41}';
 const CLOUD_UPLOAD: char = '\u{eac3}';
+const TAG_GLYPH: char = '\u{ea66}';
+const STASH_GLYPH: char = '\u{ec26}';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
@@ -957,6 +960,88 @@ pub fn pulls_url(web: &str) -> String {
     }
 }
 
+pub fn commit_url(web: &str, commit_id: &str) -> String {
+    let sha = encode(commit_id);
+    if web.contains("gitlab") {
+        format!("{web}/-/commit/{sha}")
+    } else if web.contains("bitbucket.org") {
+        format!("{web}/commits/{sha}")
+    } else {
+        format!("{web}/commit/{sha}")
+    }
+}
+
+pub fn pr_url(web: &str, number: u64) -> String {
+    if web.contains("gitlab") {
+        format!("{web}/-/merge_requests/{number}")
+    } else if web.contains("bitbucket.org") {
+        format!("{web}/pull-requests/{number}")
+    } else {
+        format!("{web}/pull/{number}")
+    }
+}
+
+/// Extract a pull/merge request number from commit subject/body conventions
+/// used by GitHub, GitLab, and Bitbucket.
+pub fn extract_pr_number(subject: &str, body: &str) -> Option<u64> {
+    fn first_digits(s: &str) -> Option<u64> {
+        let len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if len == 0 {
+            return None;
+        }
+        s[..len].parse().ok().filter(|&n| n > 0)
+    }
+    fn scan(text: &str) -> Option<u64> {
+        let lower = text.to_ascii_lowercase();
+        for pat in [
+            "merge pull request #",
+            "pull request #",
+            "merge request !",
+            "(pr #",
+            "pr #",
+            "(#",
+        ] {
+            if let Some(pos) = lower.find(pat) {
+                let rest = &text[pos + pat.len()..];
+                if let Some(n) = first_digits(rest) {
+                    return Some(n);
+                }
+            }
+        }
+        // GitLab: "See merge request group/proj!123"
+        if let Some(pos) = lower.find("merge request ") {
+            let rest = &text[pos + "merge request ".len()..];
+            if let Some(bang) = rest.find('!') {
+                if let Some(n) = first_digits(&rest[bang + 1..]) {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+    scan(subject).or_else(|| scan(body))
+}
+
+/// Resolve the repository web base URL (`https://host/owner/repo`) from the
+/// snapshot's primary remote URL, falling back to loaded refs.
+pub fn repo_web_url(app: &OxideApp) -> Option<String> {
+    if let Some(url) = app
+        .git
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.remote_url.as_deref())
+    {
+        if let Some(w) = web_url(url) {
+            return Some(w);
+        }
+    }
+    app.git
+        .refs
+        .as_ref()
+        .and_then(|r| r.remotes.first())
+        .and_then(|(_, u)| web_url(u))
+}
+
 /// Open an https page in the system browser.
 pub fn open_url(url: &str) {
     if url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -966,155 +1051,233 @@ pub fn open_url(url: &str) {
 
 // ---------- Menus ----------
 
-fn entry(ui: &mut Ui, app: &mut OxideApp, cmd: Cmd, enabled: bool) {
-    if ui
-        .add_enabled(enabled, egui::Button::new(cmd.title()))
-        .clicked()
-    {
+fn cmd_icon(cmd: Cmd) -> Option<char> {
+    Some(match cmd {
+        Cmd::Fetch | Cmd::FetchPrune | Cmd::FetchAll => GIT_FETCH,
+        Cmd::Pull | Cmd::PullRebase | Cmd::PullFrom => REPO_PULL,
+        Cmd::Push | Cmd::PushTo | Cmd::ForcePush | Cmd::PushTags => REPO_PUSH,
+        Cmd::Sync | Cmd::CommitSync => ci::SYNC,
+        Cmd::Publish => CLOUD_UPLOAD,
+        Cmd::CommitStaged | Cmd::CommitAll | Cmd::CommitAmend | Cmd::CommitPush => ci::GIT_COMMIT,
+        Cmd::UndoCommit => ci::DISCARD,
+        Cmd::StageAll => ci::ADD,
+        Cmd::UnstageAll => ci::REMOVE,
+        Cmd::DiscardAll
+        | Cmd::DeleteBranch
+        | Cmd::DropStash
+        | Cmd::DropAll
+        | Cmd::DeleteTag
+        | Cmd::RemoveRemote => ci::TRASH,
+        Cmd::Checkout | Cmd::CreateBranch | Cmd::CreateBranchFrom | Cmd::Merge | Cmd::Rebase => {
+            ci::GIT_BRANCH
+        }
+        Cmd::RenameBranch => ci::EDIT,
+        Cmd::AddRemote => ci::ADD,
+        Cmd::Stash
+        | Cmd::StashUntracked
+        | Cmd::StashStaged
+        | Cmd::StashMessage
+        | Cmd::ApplyLatest
+        | Cmd::ApplyStash
+        | Cmd::PopLatest
+        | Cmd::PopStash => STASH_GLYPH,
+        Cmd::CreateTag => TAG_GLYPH,
+        Cmd::CreatePr | Cmd::ViewPrs | Cmd::OpenOnWeb => ci::SOURCE_CONTROL,
+        Cmd::Continue => ci::CHECK,
+        Cmd::Abort => ci::CLOSE,
+        Cmd::Skip => ci::ARROW_RIGHT,
+        Cmd::ShowOutput => ci::TERMINAL,
+    })
+}
+
+fn entry(ui: &mut Ui, app: &mut OxideApp, theme: &Theme, cmd: Cmd, enabled: bool) {
+    let icon = cmd_icon(cmd);
+    let danger = matches!(
+        cmd,
+        Cmd::DiscardAll
+            | Cmd::ForcePush
+            | Cmd::DeleteBranch
+            | Cmd::RemoveRemote
+            | Cmd::DropStash
+            | Cmd::DropAll
+            | Cmd::DeleteTag
+    );
+    let resp = if danger {
+        ui_menu::danger_item(ui, theme, icon.unwrap_or(ci::TRASH), cmd.title(), enabled)
+    } else {
+        ui_menu::item(ui, theme, icon, cmd.title(), "", enabled)
+    };
+    if resp.clicked() {
+        ui.close();
         run(app, cmd);
     }
 }
 
 /// The full Source Control "…" menu.
 pub fn more_menu(app: &mut OxideApp, ui: &mut Ui, snap: &GitSnapshot, theme: &Theme) {
-    menu_style_accent(ui, theme);
-    ui.set_min_width(190.0);
+    ui_menu::apply_style(ui, theme);
+    ui.set_min_width(214.0);
     let idle = !app.git.action_pending();
     let remote = snap.has_remote;
     if snap.state != RepoState::Clean {
-        entry(ui, app, Cmd::Continue, idle);
-        entry(ui, app, Cmd::Abort, idle);
+        entry(ui, app, theme, Cmd::Continue, idle);
+        entry(ui, app, theme, Cmd::Abort, idle);
         if snap.state == RepoState::Rebasing {
-            entry(ui, app, Cmd::Skip, idle);
+            entry(ui, app, theme, Cmd::Skip, idle);
         }
-        ui.separator();
+        ui_menu::separator(ui, theme);
     }
-    entry(ui, app, Cmd::Pull, idle && remote);
-    entry(ui, app, Cmd::Push, idle && remote);
-    entry(ui, app, Cmd::Fetch, idle && remote);
-    entry(ui, app, Cmd::Checkout, idle);
-    ui.separator();
-    ui.menu_button("Commit", |ui| {
-        menu_style_accent(ui, theme);
-        commit_entries(app, ui, snap);
+    entry(ui, app, theme, Cmd::Pull, idle && remote);
+    entry(ui, app, theme, Cmd::Push, idle && remote);
+    entry(ui, app, theme, Cmd::Fetch, idle && remote);
+    entry(ui, app, theme, Cmd::Checkout, idle);
+    ui_menu::separator(ui, theme);
+    ui_menu::submenu(ui, theme, Some(ci::GIT_COMMIT), "Commit", |ui| {
+        ui.set_min_width(206.0);
+        commit_entries(app, ui, snap, theme);
     });
-    ui.menu_button("Changes", |ui| {
-        menu_style_accent(ui, theme);
+    ui_menu::submenu(ui, theme, Some(ci::DIFF), "Changes", |ui| {
+        ui.set_min_width(206.0);
         let any = !snap.entries.is_empty();
-        entry(ui, app, Cmd::StageAll, idle && any);
+        entry(ui, app, theme, Cmd::StageAll, idle && any);
         entry(
             ui,
             app,
+            theme,
             Cmd::UnstageAll,
             idle && snap.staged().next().is_some(),
         );
+        ui_menu::separator(ui, theme);
         entry(
             ui,
             app,
+            theme,
             Cmd::DiscardAll,
             idle && snap.changed().next().is_some(),
         );
     });
-    ui.menu_button("Pull, Push", |ui| {
-        menu_style_accent(ui, theme);
+    ui_menu::submenu(ui, theme, Some(ci::SYNC), "Pull, Push", |ui| {
+        ui.set_min_width(236.0);
         for c in [Cmd::Sync, Cmd::Pull, Cmd::PullRebase, Cmd::PullFrom] {
-            entry(ui, app, c, idle && remote);
+            entry(ui, app, theme, c, idle && remote);
         }
-        ui.separator();
+        ui_menu::separator(ui, theme);
         for c in [Cmd::Push, Cmd::PushTo, Cmd::ForcePush] {
-            entry(ui, app, c, idle && remote);
+            entry(ui, app, theme, c, idle && remote);
         }
-        ui.separator();
+        ui_menu::separator(ui, theme);
         for c in [Cmd::Fetch, Cmd::FetchPrune, Cmd::FetchAll] {
-            entry(ui, app, c, idle && remote);
+            entry(ui, app, theme, c, idle && remote);
         }
     });
-    ui.menu_button("Branch", |ui| {
-        menu_style_accent(ui, theme);
-        entry(ui, app, Cmd::Merge, idle);
-        entry(ui, app, Cmd::Rebase, idle);
-        ui.separator();
-        entry(ui, app, Cmd::CreateBranch, idle);
-        entry(ui, app, Cmd::CreateBranchFrom, idle);
-        entry(ui, app, Cmd::RenameBranch, idle && snap.head.is_some());
-        entry(ui, app, Cmd::DeleteBranch, idle);
-        ui.separator();
+    ui_menu::submenu(ui, theme, Some(ci::GIT_BRANCH), "Branch", |ui| {
+        ui.set_min_width(214.0);
+        entry(ui, app, theme, Cmd::Merge, idle);
+        entry(ui, app, theme, Cmd::Rebase, idle);
+        ui_menu::separator(ui, theme);
+        entry(ui, app, theme, Cmd::CreateBranch, idle);
+        entry(ui, app, theme, Cmd::CreateBranchFrom, idle);
         entry(
             ui,
             app,
+            theme,
+            Cmd::RenameBranch,
+            idle && snap.head.is_some(),
+        );
+        entry(ui, app, theme, Cmd::DeleteBranch, idle);
+        ui_menu::separator(ui, theme);
+        entry(
+            ui,
+            app,
+            theme,
             Cmd::Publish,
             idle && remote && snap.upstream.is_none(),
         );
     });
-    ui.menu_button("Remote", |ui| {
-        menu_style_accent(ui, theme);
-        entry(ui, app, Cmd::AddRemote, idle);
-        entry(ui, app, Cmd::RemoveRemote, idle && remote);
+    ui_menu::submenu(ui, theme, Some(CLOUD_UPLOAD), "Remote", |ui| {
+        ui.set_min_width(196.0);
+        entry(ui, app, theme, Cmd::AddRemote, idle);
+        entry(ui, app, theme, Cmd::RemoveRemote, idle && remote);
     });
-    ui.menu_button("Stash", |ui| {
-        menu_style_accent(ui, theme);
+    ui_menu::submenu(ui, theme, Some(STASH_GLYPH), "Stash", |ui| {
+        ui.set_min_width(236.0);
         let dirty = !snap.entries.is_empty();
-        entry(ui, app, Cmd::Stash, idle && dirty);
-        entry(ui, app, Cmd::StashUntracked, idle && dirty);
+        entry(ui, app, theme, Cmd::Stash, idle && dirty);
+        entry(ui, app, theme, Cmd::StashUntracked, idle && dirty);
         entry(
             ui,
             app,
+            theme,
             Cmd::StashStaged,
             idle && snap.staged().next().is_some(),
         );
-        entry(ui, app, Cmd::StashMessage, idle && dirty);
-        ui.separator();
+        entry(ui, app, theme, Cmd::StashMessage, idle && dirty);
+        ui_menu::separator(ui, theme);
         for c in [
             Cmd::ApplyLatest,
             Cmd::ApplyStash,
             Cmd::PopLatest,
             Cmd::PopStash,
         ] {
-            entry(ui, app, c, idle);
+            entry(ui, app, theme, c, idle);
         }
-        ui.separator();
-        entry(ui, app, Cmd::DropStash, idle);
-        entry(ui, app, Cmd::DropAll, idle);
+        ui_menu::separator(ui, theme);
+        entry(ui, app, theme, Cmd::DropStash, idle);
+        entry(ui, app, theme, Cmd::DropAll, idle);
     });
-    ui.menu_button("Tags", |ui| {
-        menu_style_accent(ui, theme);
-        entry(ui, app, Cmd::CreateTag, idle && snap.head.is_some());
-        entry(ui, app, Cmd::DeleteTag, idle);
-        entry(ui, app, Cmd::PushTags, idle && remote);
+    ui_menu::submenu(ui, theme, Some(TAG_GLYPH), "Tags", |ui| {
+        ui.set_min_width(188.0);
+        entry(ui, app, theme, Cmd::CreateTag, idle && snap.head.is_some());
+        entry(ui, app, theme, Cmd::DeleteTag, idle);
+        entry(ui, app, theme, Cmd::PushTags, idle && remote);
     });
-    ui.menu_button("Pull Request", |ui| {
-        menu_style_accent(ui, theme);
+    ui_menu::submenu(ui, theme, Some(ci::SOURCE_CONTROL), "Pull Request", |ui| {
+        ui.set_min_width(228.0);
         entry(
             ui,
             app,
+            theme,
             Cmd::CreatePr,
             idle && remote && snap.head.is_some(),
         );
-        entry(ui, app, Cmd::ViewPrs, remote);
-        entry(ui, app, Cmd::OpenOnWeb, remote);
+        entry(ui, app, theme, Cmd::ViewPrs, remote);
+        entry(ui, app, theme, Cmd::OpenOnWeb, remote);
     });
-    ui.separator();
-    entry(ui, app, Cmd::ShowOutput, true);
+    ui_menu::separator(ui, theme);
+    entry(ui, app, theme, Cmd::ShowOutput, true);
 }
 
 /// Options under the Commit button's arrow (and the Commit submenu).
-pub fn commit_entries(app: &mut OxideApp, ui: &mut Ui, snap: &GitSnapshot) {
+pub fn commit_entries(app: &mut OxideApp, ui: &mut Ui, snap: &GitSnapshot, theme: &Theme) {
     let idle = !app.git.action_pending();
     let staged = snap.staged().next().is_some();
     let any = !snap.entries.is_empty();
-    entry(ui, app, Cmd::CommitStaged, idle && staged);
-    entry(ui, app, Cmd::CommitAll, idle && any);
-    entry(ui, app, Cmd::CommitAmend, idle && snap.head.is_some());
-    ui.separator();
-    entry(ui, app, Cmd::CommitPush, idle && staged && snap.has_remote);
+    entry(ui, app, theme, Cmd::CommitStaged, idle && staged);
+    entry(ui, app, theme, Cmd::CommitAll, idle && any);
     entry(
         ui,
         app,
+        theme,
+        Cmd::CommitAmend,
+        idle && snap.head.is_some(),
+    );
+    ui_menu::separator(ui, theme);
+    entry(
+        ui,
+        app,
+        theme,
+        Cmd::CommitPush,
+        idle && staged && snap.has_remote,
+    );
+    entry(
+        ui,
+        app,
+        theme,
         Cmd::CommitSync,
         idle && staged && snap.upstream.is_some(),
     );
-    ui.separator();
-    entry(ui, app, Cmd::UndoCommit, idle && snap.head.is_some());
+    ui_menu::separator(ui, theme);
+    entry(ui, app, theme, Cmd::UndoCommit, idle && snap.head.is_some());
 }
 
 /// What the graph's commit menu asked for; applied once drawing is done.
@@ -1129,35 +1292,109 @@ pub enum CommitAct {
     Reset(String, &'static str),
 }
 
+/// Open a read-only diff for a file changed in `commit` (`to_head = false`
+/// compares against the commit's first parent; `true` compares `commit` to `HEAD`).
+pub fn open_commit_file_diff(
+    app: &mut OxideApp,
+    snap: &GitSnapshot,
+    commit: &crate::git::Commit,
+    file: &crate::git::CommitFile,
+    to_head: bool,
+) {
+    let short_id = short(&commit.id).to_owned();
+    let (old_rev, new_rev, labels) = if to_head {
+        (
+            Some(commit.id.clone()),
+            Some("HEAD".to_owned()),
+            (short_id, "HEAD".to_owned()),
+        )
+    } else {
+        let parent = commit.parents.first().cloned();
+        let left = match &parent {
+            Some(p) => short(p).to_owned(),
+            None => "(empty)".to_owned(),
+        };
+        (parent, Some(commit.id.clone()), (left, short_id))
+    };
+    app.commit_diff_meta = Some(crate::app::CommitDiffMeta {
+        commit: commit.clone(),
+    });
+    app.git
+        .request_commit_diff(&snap.root, file, old_rev, new_rev, labels);
+}
+
 /// Commit actions for one commit in the graph.
-pub fn commit_menu(ui: &mut Ui, id: &str, idle: bool) -> Option<CommitAct> {
+pub fn commit_menu(ui: &mut Ui, theme: &Theme, id: &str, idle: bool) -> Option<CommitAct> {
     let id = id.to_owned();
     let mut out = None;
-    let mut button = |ui: &mut Ui, label: &str, act: CommitAct| {
-        if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+    let mut button = |ui: &mut Ui, icon: char, label: &str, danger: bool, act: CommitAct| {
+        let resp = if danger {
+            ui_menu::danger_item(ui, theme, icon, label, idle)
+        } else {
+            ui_menu::item(ui, theme, Some(icon), label, "", idle)
+        };
+        if resp.clicked() {
+            ui.close();
             out = Some(act);
         }
     };
-    button(ui, "Checkout (Detached)", CommitAct::Detach(id.clone()));
-    button(ui, "Create Branch Here…", CommitAct::Branch(id.clone()));
-    button(ui, "Create Tag Here…", CommitAct::Tag(id.clone()));
-    ui.separator();
-    button(ui, "Cherry-Pick Commit", CommitAct::CherryPick(id.clone()));
-    button(ui, "Revert Commit", CommitAct::Revert(id.clone()));
-    ui.menu_button("Reset Current Branch to Here", |ui| {
+    button(
+        ui,
+        ci::TARGET,
+        "Checkout (Detached)",
+        false,
+        CommitAct::Detach(id.clone()),
+    );
+    button(
+        ui,
+        ci::GIT_BRANCH,
+        "Create Branch Here…",
+        false,
+        CommitAct::Branch(id.clone()),
+    );
+    button(
+        ui,
+        TAG_GLYPH,
+        "Create Tag Here…",
+        false,
+        CommitAct::Tag(id.clone()),
+    );
+    ui_menu::separator(ui, theme);
+    button(
+        ui,
+        ci::GIT_COMMIT,
+        "Cherry-Pick Commit",
+        false,
+        CommitAct::CherryPick(id.clone()),
+    );
+    button(
+        ui,
+        ci::DISCARD,
+        "Revert Commit",
+        false,
+        CommitAct::Revert(id.clone()),
+    );
+    ui_menu::submenu(ui, theme, Some(ci::REFRESH), "Reset Branch to Here", |ui| {
+        ui.set_min_width(236.0);
         button(
             ui,
+            ci::CHECK,
             "Soft (keep changes staged)",
+            false,
             CommitAct::Reset(id.clone(), "--soft"),
         );
         button(
             ui,
+            ci::DIFF,
             "Mixed (keep changes unstaged)",
+            false,
             CommitAct::Reset(id.clone(), "--mixed"),
         );
         button(
             ui,
+            ci::TRASH,
             "Hard (discard changes)…",
+            true,
             CommitAct::Reset(id.clone(), "--hard"),
         );
     });
@@ -1382,22 +1619,44 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         return;
     }
-    let mut keep = true;
+    let backdrop_clicked = ui_menu::dialog_backdrop(ctx, "git-prompt-backdrop", &theme);
+    let mut keep = !backdrop_clicked;
     let mut next: Option<Prompt> = None;
-    let title = match &prompt {
-        Prompt::Input { input, .. } => input.title().to_owned(),
-        Prompt::Pick { pick, .. } => pick.title().to_owned(),
-        Prompt::Confirm { title, .. } => title.clone(),
+    let (title, icon, danger) = match &prompt {
+        Prompt::Input { input, .. } => {
+            let icon = match input {
+                Input::Branch(_) | Input::Rename => ci::GIT_BRANCH,
+                Input::Tag(_) => TAG_GLYPH,
+                Input::RemoteName | Input::RemoteUrl(_) => CLOUD_UPLOAD,
+                Input::StashMessage => STASH_GLYPH,
+            };
+            (input.title().to_owned(), icon, false)
+        }
+        Prompt::Pick { pick, .. } => {
+            let (icon, danger) = match pick {
+                Pick::DeleteBranch | Pick::DeleteTag | Pick::RemoveRemote | Pick::Drop => {
+                    (ci::TRASH, true)
+                }
+                Pick::Apply | Pick::Pop => (STASH_GLYPH, false),
+                Pick::PullFrom => (REPO_PULL, false),
+                Pick::PushTo | Pick::Publish => (REPO_PUSH, false),
+                _ => (ci::GIT_BRANCH, false),
+            };
+            (pick.title().to_owned(), icon, danger)
+        }
+        Prompt::Confirm { title, .. } => (title.clone(), ci::WARNING, true),
     };
     let mut prompt = prompt;
-    egui::Window::new(egui::RichText::new(title).size(13.0).strong())
-        .id(egui::Id::new("git-prompt"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 90.0))
-        .fixed_size(vec2(440.0, 0.0))
+    ui_menu::dialog_window("git-prompt", &theme, ctx)
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 88.0))
+        .fixed_size(vec2(452.0, 0.0))
         .show(ctx, |ui| {
+            ui_menu::dialog_input_style(ui, &theme);
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if ui_menu::dialog_header(ui, &theme, Some(icon), &title, danger) {
+                keep = false;
+                return;
+            }
             match &mut prompt {
                 Prompt::Input {
                     input,
@@ -1407,8 +1666,9 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
                     let edit = ui.add(
                         egui::TextEdit::singleline(value)
                             .hint_text(input.hint())
+                            .font(FontId::proportional(13.0))
                             .desired_width(f32::INFINITY)
-                            .margin(egui::Margin::symmetric(8, 6)),
+                            .margin(egui::Margin::symmetric(10, 8)),
                     );
                     edit.request_focus();
                     if let Some(e) = error {
@@ -1419,7 +1679,7 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
                         );
                     }
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let (ok, cancel) = buttons(ui, &theme, "OK", None);
+                    let (ok, cancel) = buttons(ui, &theme, "OK", None, false);
                     if ok.0 || enter {
                         let input = input.clone();
                         let v = value.clone();
@@ -1439,9 +1699,10 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
                     let pick = *pick;
                     let edit = ui.add(
                         egui::TextEdit::singleline(filter)
-                            .hint_text("Type to filter")
+                            .hint_text("Type to filter…")
+                            .font(FontId::proportional(13.0))
                             .desired_width(f32::INFINITY)
-                            .margin(egui::Margin::symmetric(8, 6)),
+                            .margin(egui::Margin::symmetric(10, 8)),
                     );
                     edit.request_focus();
                     match items(app, &snap, pick) {
@@ -1469,15 +1730,15 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
                             }
                             let mut chosen: Option<&Item> = None;
                             if pick == Pick::Checkout
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("+ Create new branch…")
-                                                .color(theme.accent),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .clicked()
+                                && ui_menu::item(
+                                    ui,
+                                    &theme,
+                                    Some(ci::ADD),
+                                    "Create new branch…",
+                                    "",
+                                    true,
+                                )
+                                .clicked()
                             {
                                 next = Some(Prompt::Input {
                                     input: Input::Branch(None),
@@ -1487,12 +1748,16 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
                                 keep = false;
                             }
                             if shown.is_empty() {
-                                ui.label(egui::RichText::new("Nothing to pick.").color(theme.dim));
+                                ui.label(
+                                    egui::RichText::new("Nothing to pick.")
+                                        .color(theme.dim)
+                                        .size(12.5),
+                                );
                             }
                             egui::ScrollArea::vertical()
                                 .max_height(300.0)
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     for item in &shown {
                                         if pick_row(ui, &theme, item).clicked() {
                                             chosen = Some(item);
@@ -1512,7 +1777,7 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
                     if !keep {
                         return;
                     }
-                    let (_, cancel) = buttons(ui, &theme, "", None);
+                    let (_, cancel) = buttons(ui, &theme, "", None, false);
                     if cancel {
                         keep = false;
                     }
@@ -1529,7 +1794,7 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
                             .color(theme.text)
                             .size(12.5),
                     );
-                    let (ok, cancel) = buttons(ui, &theme, button, alt.as_ref().map(|a| a.0));
+                    let (ok, cancel) = buttons(ui, &theme, button, alt.as_ref().map(|a| a.0), true);
                     if ok.0 {
                         exec(app, &snap, (**op).clone());
                         keep = false;
@@ -1553,19 +1818,24 @@ pub fn show_prompt(app: &mut OxideApp, ctx: &egui::Context) {
 }
 
 fn pick_row(ui: &mut Ui, theme: &Theme, item: &Item) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(rect, 4.0, theme.list_active);
+        p.rect_filled(rect, 7.0, ui_menu::hover_fill(theme));
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 2.0, rect.top() + 7.0),
+                vec2(2.5, rect.height() - 14.0),
+            ),
+            1.5,
+            theme.accent,
+        );
     }
     let glyph = if item.label.starts_with("stash@") {
-        '\u{ec26}'
-    } else if item.detail == "tag" || item.detail.is_empty() && !item.remote {
-        if item.detail == "tag" {
-            '\u{ea66}'
-        } else {
-            ci::GIT_BRANCH
-        }
+        STASH_GLYPH
+    } else if item.detail == "tag" {
+        TAG_GLYPH
     } else if item.remote && item.detail != "remote branch" {
         ci::FOLDER
     } else {
@@ -1573,15 +1843,19 @@ fn pick_row(ui: &mut Ui, theme: &Theme, item: &Item) -> egui::Response {
     };
     icons::codicon(
         p,
-        egui::pos2(rect.left() + 14.0, rect.center().y),
+        egui::pos2(rect.left() + 16.0, rect.center().y),
         glyph,
         14.0,
-        theme.dim,
+        if resp.hovered() {
+            theme.accent
+        } else {
+            theme.dim
+        },
     );
-    let g = p.layout_no_wrap(item.label.clone(), FontId::proportional(13.0), theme.text);
+    let g = p.layout_no_wrap(item.label.clone(), FontId::proportional(12.5), theme.text);
     let w = g.size().x;
     p.galley(
-        egui::pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0),
+        egui::pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0),
         g,
         theme.text,
     );
@@ -1591,8 +1865,8 @@ fn pick_row(ui: &mut Ui, theme: &Theme, item: &Item) -> egui::Response {
             FontId::proportional(11.5),
             theme.dim,
         );
-        let x = rect.left() + 30.0 + w + 10.0;
-        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - x - 8.0).max(10.0));
+        let x = rect.left() + 32.0 + w + 10.0;
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - x - 10.0).max(10.0));
         let g = p.layout_job(job);
         p.galley(
             egui::pos2(x, rect.center().y - g.size().y / 2.0),
@@ -1600,49 +1874,34 @@ fn pick_row(ui: &mut Ui, theme: &Theme, item: &Item) -> egui::Response {
             theme.dim,
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// OK (and an optional second choice) plus Cancel, right-aligned.
-fn buttons(ui: &mut Ui, theme: &Theme, ok: &str, alt: Option<&str>) -> ((bool, bool), bool) {
+fn buttons(
+    ui: &mut Ui,
+    theme: &Theme,
+    ok: &str,
+    alt: Option<&str>,
+    danger: bool,
+) -> ((bool, bool), bool) {
     let mut out = ((false, false), false);
-    ui.add_space(2.0);
+    ui_menu::dialog_footer_space(ui, theme);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if !ok.is_empty() {
-            let fg = if theme.accent.r() as u16 * 3
-                + theme.accent.g() as u16 * 6
-                + theme.accent.b() as u16
-                > 1600
-            {
-                Color32::BLACK
+            let kind = if danger && alt.is_none() {
+                ui_menu::BtnKind::Danger
             } else {
-                Color32::WHITE
+                ui_menu::BtnKind::Primary
             };
-            out.0 .0 = ui
-                .add(
-                    egui::Button::new(egui::RichText::new(ok).color(fg).size(13.0))
-                        .fill(theme.accent)
-                        .corner_radius(4.0)
-                        .min_size(vec2(72.0, 26.0)),
-                )
-                .clicked();
+            out.0 .0 = ui_menu::dialog_button(ui, theme, ok, kind).clicked();
         }
         if let Some(alt) = alt {
-            out.0 .1 = ui
-                .add(
-                    egui::Button::new(egui::RichText::new(alt).color(theme.error).size(13.0))
-                        .corner_radius(4.0)
-                        .min_size(vec2(72.0, 26.0)),
-                )
-                .clicked();
+            out.0 .1 =
+                ui_menu::dialog_button(ui, theme, alt, ui_menu::BtnKind::DangerOutline).clicked();
         }
-        out.1 = ui
-            .add(
-                egui::Button::new(egui::RichText::new("Cancel").size(13.0))
-                    .corner_radius(4.0)
-                    .min_size(vec2(72.0, 26.0)),
-            )
-            .clicked();
+        out.1 = ui_menu::dialog_button(ui, theme, "Cancel", ui_menu::BtnKind::Secondary).clicked();
     });
     out
 }
@@ -1692,6 +1951,51 @@ mod tests {
             pulls_url("https://bitbucket.org/a/b"),
             "https://bitbucket.org/a/b/pull-requests"
         );
+        assert_eq!(
+            commit_url("https://github.com/a/b", "deadbeef"),
+            "https://github.com/a/b/commit/deadbeef"
+        );
+        assert_eq!(
+            commit_url("https://gitlab.com/a/b", "deadbeef"),
+            "https://gitlab.com/a/b/-/commit/deadbeef"
+        );
+        assert_eq!(
+            commit_url("https://bitbucket.org/a/b", "deadbeef"),
+            "https://bitbucket.org/a/b/commits/deadbeef"
+        );
+        assert_eq!(
+            pr_url("https://github.com/a/b", 72),
+            "https://github.com/a/b/pull/72"
+        );
+        assert_eq!(
+            pr_url("https://gitlab.com/a/b", 19),
+            "https://gitlab.com/a/b/-/merge_requests/19"
+        );
+        assert_eq!(
+            pr_url("https://bitbucket.org/a/b", 8),
+            "https://bitbucket.org/a/b/pull-requests/8"
+        );
+    }
+
+    #[test]
+    fn extracts_pr_numbers_from_common_merge_formats() {
+        assert_eq!(
+            extract_pr_number("Merge pull request #72 from org/feat", ""),
+            Some(72)
+        );
+        assert_eq!(
+            extract_pr_number("feat: add blame card (#104)", ""),
+            Some(104)
+        );
+        assert_eq!(
+            extract_pr_number("Merge branch 'x'", "See merge request team/app!55"),
+            Some(55)
+        );
+        assert_eq!(
+            extract_pr_number("Merged in feat (pull request #12)", ""),
+            Some(12)
+        );
+        assert_eq!(extract_pr_number("chore: bump deps", "no pr here"), None);
     }
 
     #[test]

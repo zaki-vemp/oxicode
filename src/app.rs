@@ -77,8 +77,15 @@ struct SavedConfig {
     check_on_save: Option<bool>,
     minimap_enabled: Option<bool>,
     gitlens_blame: Option<bool>,
+    preview_editors: Option<bool>,
     layout: Option<String>,
     inspector_open: Option<bool>,
+}
+
+/// Metadata for a currently viewed historical commit diff.
+#[derive(Clone, Debug)]
+pub struct CommitDiffMeta {
+    pub commit: crate::git::Commit,
 }
 
 #[derive(Clone)]
@@ -127,6 +134,16 @@ pub struct OxideApp {
     pub pending_snippet: Option<crate::snippets::Snippet>,
     pub ext_search: String,
     pub gitlens_blame: bool,
+    pub preview_editors: bool,
+    pub preview_tab: Option<PathBuf>,
+    pub group_locked: bool,
+    pub show_opened_editors: bool,
+    pub gitlens_commit: Option<String>,
+    pub commit_diff_meta: Option<CommitDiffMeta>,
+    pub local_history: crate::local_history::LocalHistory,
+    pub patch_ui: crate::ui_patch::PatchModalState,
+    pub last_edit_at: Option<Instant>,
+    idle_snap_revs: std::collections::HashMap<PathBuf, u64>,
     pub minimap_enabled: bool,
     pub expanded_dirs: HashSet<PathBuf>,
     pub explorer_edit: Option<ExplorerEdit>,
@@ -214,6 +231,9 @@ impl OxideApp {
     pub fn modal_open(&self) -> bool {
         self.palette_open
             || self.show_about
+            || self.show_opened_editors
+            || self.gitlens_commit.is_some()
+            || self.patch_ui.open
             || self.confirm_delete.is_some()
             || self.confirm_discard.is_some()
             || self.picker.is_some()
@@ -353,6 +373,16 @@ impl OxideApp {
             pending_snippet: None,
             ext_search: String::new(),
             gitlens_blame: false,
+            preview_editors: true,
+            preview_tab: None,
+            group_locked: false,
+            show_opened_editors: false,
+            gitlens_commit: None,
+            commit_diff_meta: None,
+            local_history: crate::local_history::LocalHistory::default(),
+            patch_ui: crate::ui_patch::PatchModalState::default(),
+            last_edit_at: None,
+            idle_snap_revs: std::collections::HashMap::new(),
             minimap_enabled: true,
             expanded_dirs: HashSet::new(),
             explorer_edit: None,
@@ -617,11 +647,18 @@ impl OxideApp {
         self.terminal.set_cwd(root.clone());
         self.pty.set_cwd(root.clone());
         if self.workspace.is_some() {
-            self.git.reset(root);
+            self.git.reset(root.clone());
+            self.local_history =
+                crate::local_history::LocalHistory::open(Self::timeline_dir(&root));
         } else {
             self.git = GitState::new(self.ctx.clone());
+            self.local_history = crate::local_history::LocalHistory::in_memory();
         }
+        self.patch_ui = crate::ui_patch::PatchModalState::default();
+        self.last_edit_at = None;
+        self.idle_snap_revs.clear();
         self.git_diff = None;
+        self.commit_diff_meta = None;
         self.git_index.clear();
         self.git_index_pending.clear();
         self.index_active = None;
@@ -640,6 +677,10 @@ impl OxideApp {
 
         self.refresh_file_list();
         self.tabs.clear();
+        self.preview_tab = None;
+        self.group_locked = false;
+        self.show_opened_editors = false;
+        self.gitlens_commit = None;
         self.active = None;
         self.editor_for = None;
         self.expanded_dirs.clear();
@@ -732,8 +773,12 @@ impl OxideApp {
 
     pub fn open_file(&mut self, path: &Path) {
         self.git_diff = None;
+        self.commit_diff_meta = None;
         self.git.cancel_diff();
         let path = self.canonical_tab_path(path);
+        if self.preview_tab.as_ref() == Some(&path) {
+            self.preview_tab = None;
+        }
         if self.workspace.is_none() {
             if let Some(parent) = path.parent() {
                 self.open_folder(parent);
@@ -761,6 +806,14 @@ impl OxideApp {
             .as_mut()
             .is_some_and(|ws| ws.buffer(&rel).is_ok())
         {
+            if let Some(text) = self
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.get(&path))
+                .map(|b| b.text())
+            {
+                self.local_history.note_baseline(&rel, &text);
+            }
             if !self.tabs.contains(&path) {
                 self.tabs.push(path.clone());
             }
@@ -771,6 +824,48 @@ impl OxideApp {
         } else {
             let display = rel.to_string_lossy().into_owned();
             self.status(format!("Cannot read {display}"));
+        }
+    }
+
+    /// Open a file as a reusable preview tab when Preview Editors is enabled
+    /// (unless the group is locked or the tab is already open).
+    pub fn open_preview(&mut self, path: &Path) {
+        let canon = self.canonical_tab_path(path);
+        if !self.preview_editors || self.group_locked || self.tabs.contains(&canon) {
+            self.open_file(&canon);
+            return;
+        }
+        let prev = self.preview_tab.clone();
+        self.open_file(&canon);
+        if self.active.as_ref() != Some(&canon) {
+            return;
+        }
+        if let Some(old) = prev {
+            let dirty = self
+                .workspace
+                .as_ref()
+                .and_then(|w| w.get(&old))
+                .is_some_and(|b| b.is_dirty());
+            if old != canon && !dirty {
+                if let Some(pos) = self.tabs.iter().position(|t| t == &old) {
+                    self.tabs.remove(pos);
+                    if let Some(ws) = &mut self.workspace {
+                        ws.close_buffer(&old);
+                        self.git_index.remove(&old);
+                    }
+                    if let Some(new_pos) = self.tabs.iter().position(|t| t == &canon) {
+                        let p = self.tabs.remove(new_pos);
+                        self.tabs.insert(pos.min(self.tabs.len()), p);
+                    }
+                }
+            }
+        }
+        self.preview_tab = Some(canon);
+    }
+
+    pub fn pin_tab(&mut self, path: &Path) {
+        if self.preview_tab.as_deref() == Some(path) {
+            self.preview_tab = None;
         }
     }
 
@@ -844,6 +939,20 @@ impl OxideApp {
                     .unwrap_or_default();
                 self.status(format!("Saved {rel}"));
                 let text = self.editor_text.clone();
+                if let Some(rev) = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|w| w.get(&active))
+                    .map(|b| b.revision())
+                {
+                    self.local_history.record_edit(
+                        Path::new(&rel),
+                        &text,
+                        crate::local_history::SnapshotKind::Save,
+                    );
+                    self.idle_snap_revs.insert(active.clone(), rev);
+                }
+                self.last_edit_at = None;
                 self.lsp.did_save(&active, &text);
                 let lang = Language::from_path(&active.to_string_lossy());
                 if self.format_on_save && lang == Language::Rust {
@@ -958,8 +1067,18 @@ impl OxideApp {
                 if let Some(buffer) = self.workspace.as_mut().and_then(|w| w.get_mut(&active)) {
                     buffer.set_text(&text);
                 }
-                self.editor_text = text;
-                self.editor_for = Some(active);
+                self.editor_text = text.clone();
+                self.editor_for = Some(active.clone());
+                let rel = self
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.rel_path(&active))
+                    .unwrap_or_default();
+                self.local_history.record_edit(
+                    Path::new(&rel),
+                    &text,
+                    crate::local_history::SnapshotKind::Save,
+                );
                 self.status("Document formatted with rustfmt".into());
             }
             Err(error) => self.status(format!("Formatting failed: {error}")),
@@ -974,9 +1093,32 @@ impl OxideApp {
                 }
             }
         }
+        let dirty_after: Vec<(PathBuf, String, u64)> = self
+            .workspace
+            .as_ref()
+            .map(|ws| {
+                ws.dirty_paths()
+                    .into_iter()
+                    .filter_map(|p| {
+                        let b = ws.get(&p)?;
+                        Some((PathBuf::from(ws.rel_path(&p)), b.text(), b.revision()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(ws) = self.workspace.as_mut() {
             match ws.save_all() {
-                Ok(n) => self.status(format!("Saved {n} file(s)")),
+                Ok(n) => {
+                    for (rel, text, _) in dirty_after {
+                        self.local_history.record_edit(
+                            &rel,
+                            &text,
+                            crate::local_history::SnapshotKind::Save,
+                        );
+                    }
+                    self.last_edit_at = None;
+                    self.status(format!("Saved {n} file(s)"));
+                }
                 Err(e) => self.status(format!("Save all failed: {e}")),
             }
         }
@@ -987,16 +1129,28 @@ impl OxideApp {
     }
 
     pub fn close_others(&mut self, keep: &Path) {
+        if self.group_locked {
+            self.status("Editor group is locked — unlock from the ⋯ menu.".into());
+            return;
+        }
         self.request_close_tabs(self.tabs.iter().filter(|p| *p != keep).cloned().collect());
     }
 
     pub fn close_to_right(&mut self, path: &Path) {
+        if self.group_locked {
+            self.status("Editor group is locked — unlock from the ⋯ menu.".into());
+            return;
+        }
         if let Some(i) = self.tabs.iter().position(|t| t == path) {
             self.request_close_tabs(self.tabs[i + 1..].to_vec());
         }
     }
 
     pub fn close_all(&mut self) {
+        if self.group_locked {
+            self.status("Editor group is locked — unlock from the ⋯ menu.".into());
+            return;
+        }
         self.request_close_tabs(self.tabs.clone());
     }
 
@@ -1016,6 +1170,9 @@ impl OxideApp {
         match action {
             UnsavedAction::CloseTabs(paths) => {
                 self.tabs.retain(|p| !paths.contains(p));
+                if self.preview_tab.as_ref().is_some_and(|p| paths.contains(p)) {
+                    self.preview_tab = None;
+                }
                 if let Some(ws) = &mut self.workspace {
                     for path in paths {
                         ws.close_buffer(&path);
@@ -1045,6 +1202,10 @@ impl OxideApp {
     }
 
     pub fn close_saved(&mut self) {
+        if self.group_locked {
+            self.status("Editor group is locked — unlock from the ⋯ menu.".into());
+            return;
+        }
         let paths = self
             .tabs
             .iter()
@@ -1398,6 +1559,14 @@ impl OxideApp {
         Some(base.join("oxide-code").join("config.json"))
     }
 
+    fn timeline_dir(workspace_root: &Path) -> Option<PathBuf> {
+        let base = Self::config_path()?.parent()?.to_path_buf();
+        Some(crate::local_history::LocalHistory::workspace_dir(
+            &base,
+            workspace_root,
+        ))
+    }
+
     fn load_config(&mut self) -> Option<PathBuf> {
         let text = std::fs::read_to_string(Self::config_path()?).ok()?;
         let cfg: SavedConfig = serde_json::from_str(&text).ok()?;
@@ -1423,6 +1592,9 @@ impl OxideApp {
         }
         if let Some(value) = cfg.gitlens_blame {
             self.gitlens_blame = value;
+        }
+        if let Some(value) = cfg.preview_editors {
+            self.preview_editors = value;
         }
         if let Some(layout) = cfg
             .layout
@@ -1464,6 +1636,7 @@ impl OxideApp {
             check_on_save: Some(self.check_on_save),
             minimap_enabled: Some(self.minimap_enabled),
             gitlens_blame: Some(self.gitlens_blame),
+            preview_editors: Some(self.preview_editors),
             layout: Some(self.layout.key().to_string()),
             inspector_open: Some(self.inspector_open),
         };
@@ -1549,6 +1722,8 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("View", "Toggle Minimap", ""),
     ("View", "Toggle Diff vs Saved", ""),
     ("View", "Git: Toggle Inline Blame", ""),
+    ("Patch", "Patch: Surgical Timespan Un-Patch…", ""),
+    ("Patch", "Patch: Rollback Last Surgical Un-Patch", ""),
     (
         "Theme",
         "Preferences: Color Theme -> VS Code Dark Modern",
@@ -1580,6 +1755,8 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("Theme", "Preferences: Color Theme -> Tokyo Night", ""),
     ("Theme", "Preferences: Color Theme -> Catppuccin Mocha", ""),
     ("Theme", "Preferences: Color Theme -> Monokai", ""),
+    ("Theme", "Preferences: Color Theme -> Solarized Dark", ""),
+    ("Theme", "Preferences: Color Theme -> Solarized Light", ""),
     ("Theme", "Preferences: Color Theme -> Oxide Carbon", ""),
     ("Theme", "Preferences: Color Theme -> Oxide Alabaster", ""),
     ("Theme", "Preferences: Color Theme -> Oxide Blueprint", ""),
@@ -1640,6 +1817,12 @@ impl OxideApp {
             "Toggle Minimap" => self.minimap_enabled = !self.minimap_enabled,
             "Toggle Diff vs Saved" => self.diff_mode = !self.diff_mode,
             "Git: Toggle Inline Blame" => self.gitlens_blame = !self.gitlens_blame,
+            "Patch: Surgical Timespan Un-Patch…" => {
+                crate::ui_patch::open(self, crate::ui_patch::PatchSource::Local);
+            }
+            "Patch: Rollback Last Surgical Un-Patch" => {
+                crate::ui_patch::rollback_last(self);
+            }
             "Preferences: Color Theme -> VS Code Dark Modern" => {
                 self.select_theme(ThemeKind::DarkModern);
                 self.save_config();
@@ -2423,26 +2606,90 @@ impl OxideApp {
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
+        use crate::ui_menu::{self, BtnKind};
         let theme = self.theme.clone();
         if self.show_snippets {
-            let mut open = true;
-            egui::Window::new("Insert Snippet").open(&mut open).collapsible(false).default_width(550.0)
+            let mut open = !ui_menu::dialog_backdrop(ctx, "snippets-backdrop", &theme);
+            ui_menu::dialog_window("insert-snippet-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 88.0))
+                .fixed_size(egui::vec2(520.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.snippet_query).hint_text("Search snippet name or prefix…").desired_width(f32::INFINITY));
-                    let language = self.active.as_deref().map(crate::snippets::language_id).unwrap_or_default();
+                    ui_menu::dialog_input_style(ui, &theme);
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(
+                        ui,
+                        &theme,
+                        Some(ci::SYMBOL_SNIPPET),
+                        "Insert Snippet",
+                        false,
+                    ) {
+                        open = false;
+                        return;
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.snippet_query)
+                            .hint_text("Search snippet name or prefix…")
+                            .font(egui::FontId::proportional(13.0))
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(10, 8)),
+                    );
+                    let language = self
+                        .active
+                        .as_deref()
+                        .map(crate::snippets::language_id)
+                        .unwrap_or_default();
                     let query = self.snippet_query.to_lowercase();
-                    ui.label(format!("Language: {language}"));
-                    egui::ScrollArea::vertical().max_height(450.0).show(ui, |ui| {
-                        for ext in &self.extensions {
-                            for snippet in &ext.snippets {
-                                if snippet.language != language || !format!("{} {}", snippet.label, snippet.prefix).to_lowercase().contains(&query) { continue; }
-                                if ui.button(format!("{}   {}", snippet.prefix, snippet.label)).on_hover_text(&snippet.body).clicked() {
-                                    self.pending_snippet = Some(snippet.clone()); self.show_snippets = false;
+                    ui.label(
+                        egui::RichText::new(format!("Language: {language}"))
+                            .color(theme.dim)
+                            .size(11.5),
+                    );
+                    let mut count = 0usize;
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for ext in &self.extensions {
+                                for snippet in &ext.snippets {
+                                    if snippet.language != language
+                                        || !format!("{} {}", snippet.label, snippet.prefix)
+                                            .to_lowercase()
+                                            .contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    count += 1;
+                                    if ui_menu::item(
+                                        ui,
+                                        &theme,
+                                        Some(ci::SYMBOL_SNIPPET),
+                                        &snippet.label,
+                                        &snippet.prefix,
+                                        true,
+                                    )
+                                    .on_hover_text(&snippet.body)
+                                    .clicked()
+                                    {
+                                        self.pending_snippet = Some(snippet.clone());
+                                        open = false;
+                                    }
                                 }
                             }
-                        }
-                    });
-                    ui.label("Load a snippet extension in Extensions, or import compatible packages from VS Code.");
+                            if count == 0 {
+                                ui.label(
+                                    egui::RichText::new("No matching snippets found.")
+                                        .color(theme.dim)
+                                        .size(12.5),
+                                );
+                            }
+                        });
+                    ui.label(
+                        egui::RichText::new(
+                            "Load a snippet extension in Extensions, or import compatible packages from VS Code.",
+                        )
+                        .color(theme.dim)
+                        .size(11.5),
+                    );
                 });
             if !open {
                 self.show_snippets = false;
@@ -2460,19 +2707,51 @@ impl OxideApp {
                     _ => true,
                 })
                 .collect();
-            let mut open = true;
-            egui::Window::new("Save Changes?")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
+            let mut open = !ui_menu::dialog_backdrop(ctx, "unsaved-backdrop", &theme);
+            ui_menu::dialog_window("unsaved-dialog", &theme, ctx)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::vec2(420.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(format!("Save changes to {} file(s)?", dirty.len()));
-                    for path in &dirty {
-                        ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(ui, &theme, Some(ci::WARNING), "Save Changes?", false)
+                    {
+                        open = false;
+                        return;
                     }
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Save", &theme).clicked() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Save changes to {} file{} before continuing?",
+                            dirty.len(),
+                            if dirty.len() == 1 { "" } else { "s" }
+                        ))
+                        .color(theme.text)
+                        .size(12.5),
+                    );
+                    egui::Frame::NONE
+                        .fill(theme.input_bg)
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for path in &dirty {
+                                ui.horizontal(|ui| {
+                                    let name =
+                                        path.file_name().unwrap_or_default().to_string_lossy();
+                                    let (ir, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::draw_file_icon(ui.painter(), ir, &name);
+                                    ui.label(
+                                        egui::RichText::new(name).color(theme.text).size(12.5),
+                                    );
+                                });
+                            }
+                        });
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui_menu::dialog_button(ui, &theme, "Save", BtnKind::Primary).clicked() {
                             let result = self
                                 .workspace
                                 .as_mut()
@@ -2486,11 +2765,15 @@ impl OxideApp {
                                 Err(error) => self.status(format!("Save failed: {error}")),
                             }
                         }
-                        if secondary_button(ui, "Don't Save", &theme).clicked() {
+                        if ui_menu::dialog_button(ui, &theme, "Don't Save", BtnKind::DangerOutline)
+                            .clicked()
+                        {
                             self.unsaved_action = None;
                             self.finish_unsaved_action(action.clone());
                         }
-                        if secondary_button(ui, "Cancel", &theme).clicked() {
+                        if ui_menu::dialog_button(ui, &theme, "Cancel", BtnKind::Secondary)
+                            .clicked()
+                        {
                             self.unsaved_action = None;
                         }
                     });
@@ -2500,20 +2783,85 @@ impl OxideApp {
             }
         }
         if self.show_add_extension {
-            let mut open = true;
-            egui::Window::new("Load VS Code Extension")
-                .open(&mut open).collapsible(false).resizable(false).default_width(480.0)
+            let mut open = !ui_menu::dialog_backdrop(ctx, "ext-backdrop", &theme);
+            ui_menu::dialog_window("add-extension-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::vec2(480.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label("VSIX file or extension folder:");
-                    let input = ui.add(egui::TextEdit::singleline(&mut self.extension_path).desired_width(f32::INFINITY));
+                    ui_menu::dialog_input_style(ui, &theme);
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(
+                        ui,
+                        &theme,
+                        Some(ci::EXTENSIONS),
+                        "Load VS Code Extension",
+                        false,
+                    ) {
+                        open = false;
+                        return;
+                    }
+                    ui.label(
+                        egui::RichText::new("VSIX file or extension folder:")
+                            .color(theme.text)
+                            .size(12.5),
+                    );
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.extension_path)
+                            .hint_text("/path/to/extension.vsix")
+                            .font(egui::FontId::proportional(13.0))
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(10, 8)),
+                    );
                     ui.horizontal(|ui| {
-                        if ui.button("Browse VSIX…").clicked() { self.pick(Picker::Vsix); }
-                        if ui.button("Browse Folder…").clicked() { self.pick(Picker::ExtensionFolder); }
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui_menu::dialog_button(
+                            ui,
+                            &theme,
+                            "Browse VSIX…",
+                            BtnKind::Secondary,
+                        )
+                        .clicked()
+                        {
+                            self.pick(Picker::Vsix);
+                        }
+                        if ui_menu::dialog_button(
+                            ui,
+                            &theme,
+                            "Browse Folder…",
+                            BtnKind::Secondary,
+                        )
+                        .clicked()
+                        {
+                            self.pick(Picker::ExtensionFolder);
+                        }
                     });
-                    ui.label("Loads JSON color themes directly from the package. Keep the package at this path for future sessions.");
-                    if let Some(error) = &self.extension_error { ui.colored_label(theme.error, error); }
-                    if primary_button(ui, "Load Extension", &theme).clicked()
-                        || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    ui.label(
+                        egui::RichText::new(
+                            "Loads JSON color themes directly from the package. Keep the package at this path for future sessions.",
+                        )
+                        .color(theme.dim)
+                        .size(11.5),
+                    );
+                    if let Some(error) = &self.extension_error {
+                        ui.colored_label(theme.error, error);
+                    }
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    let mut submit = input.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui_menu::dialog_button(ui, &theme, "Load Extension", BtnKind::Primary)
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if ui_menu::dialog_button(ui, &theme, "Cancel", BtnKind::Secondary)
+                            .clicked()
+                        {
+                            open = false;
+                        }
+                    });
+                    if submit {
                         let path = PathBuf::from(self.extension_path.trim());
                         self.load_extension(&path);
                     }
@@ -2523,14 +2871,35 @@ impl OxideApp {
             }
         }
         if self.show_new_project {
-            let mut open = true;
-            egui::Window::new("New Rust Project")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
+            let mut open = !ui_menu::dialog_backdrop(ctx, "new-proj-backdrop", &theme);
+            ui_menu::dialog_window("new-project-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::vec2(440.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label("Project name:");
-                    ui.text_edit_singleline(&mut self.new_proj_name);
+                    ui_menu::dialog_input_style(ui, &theme);
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(
+                        ui,
+                        &theme,
+                        Some(ci::FILE_CODE),
+                        "New Rust Project",
+                        false,
+                    ) {
+                        open = false;
+                        return;
+                    }
+                    ui.label(
+                        egui::RichText::new("Project name:")
+                            .color(theme.text)
+                            .size(12.5),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_proj_name)
+                            .hint_text("my-crate")
+                            .font(egui::FontId::proportional(13.0))
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(10, 8)),
+                    );
                     ui.checkbox(
                         &mut self.new_proj_lib,
                         "Library crate (lib.rs instead of main.rs)",
@@ -2538,11 +2907,12 @@ impl OxideApp {
                     ui.label(
                         egui::RichText::new(format!("Location: {}", self.cwd().display()))
                             .color(theme.dim)
-                            .small(),
+                            .size(11.5),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Create", &theme).clicked()
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui_menu::dialog_button(ui, &theme, "Create", BtnKind::Primary).clicked()
                             && !self.new_proj_name.trim().is_empty()
                         {
                             let name = self.new_proj_name.trim().to_string();
@@ -2563,7 +2933,9 @@ impl OxideApp {
                             }
                             self.show_new_project = false;
                         }
-                        if secondary_button(ui, "Cancel", &theme).clicked() {
+                        if ui_menu::dialog_button(ui, &theme, "Cancel", BtnKind::Secondary)
+                            .clicked()
+                        {
                             self.show_new_project = false;
                         }
                     });
@@ -2574,22 +2946,31 @@ impl OxideApp {
         }
 
         if let Some(target) = self.confirm_delete.clone() {
-            let mut open = true;
+            let mut open = !ui_menu::dialog_backdrop(ctx, "delete-backdrop", &theme);
             let name = target
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            egui::Window::new("Delete")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
+            ui_menu::dialog_window("delete-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::vec2(410.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Are you sure you want to permanently delete '{name}'?"
-                    ));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Delete", &theme).clicked() {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(ui, &theme, Some(ci::TRASH), "Delete", true) {
+                        open = false;
+                        return;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Are you sure you want to permanently delete '{name}'?"
+                        ))
+                        .color(theme.text)
+                        .size(12.5),
+                    );
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui_menu::dialog_button(ui, &theme, "Delete", BtnKind::Danger).clicked() {
                             if let Some(ws) = self.workspace.as_mut() {
                                 match ws.delete(&target) {
                                     Ok(()) => {
@@ -2610,7 +2991,9 @@ impl OxideApp {
                             }
                             self.confirm_delete = None;
                         }
-                        if secondary_button(ui, "Cancel", &theme).clicked() {
+                        if ui_menu::dialog_button(ui, &theme, "Cancel", BtnKind::Secondary)
+                            .clicked()
+                        {
                             self.confirm_delete = None;
                         }
                     });
@@ -2625,17 +3008,31 @@ impl OxideApp {
             self.confirm_discard = None;
         }
         if let Some(target) = self.confirm_discard.clone() {
-            let mut open = true;
+            let mut open = !ui_menu::dialog_backdrop(ctx, "discard-backdrop", &theme);
             let name = target
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            egui::Window::new("Discard Changes")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
+            ui_menu::dialog_window("discard-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::vec2(420.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(format!("Discard all changes to '{name}'?"));
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(
+                        ui,
+                        &theme,
+                        Some(ci::DISCARD),
+                        "Discard Changes",
+                        true,
+                    ) {
+                        open = false;
+                        return;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("Discard all changes to '{name}'?"))
+                            .color(theme.text)
+                            .size(12.5),
+                    );
                     ui.label(
                         egui::RichText::new(
                             "Both the on-disk edits and any unsaved buffer content will be lost.",
@@ -2643,15 +3040,19 @@ impl OxideApp {
                         .color(theme.dim)
                         .size(11.5),
                     );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Discard", &theme).clicked() {
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui_menu::dialog_button(ui, &theme, "Discard", BtnKind::Danger).clicked()
+                        {
                             if let Some(snap) = &self.git.snapshot {
                                 self.git.discard(&snap.root.clone(), target.clone());
                             }
                             self.confirm_discard = None;
                         }
-                        if secondary_button(ui, "Cancel", &theme).clicked() {
+                        if ui_menu::dialog_button(ui, &theme, "Cancel", BtnKind::Secondary)
+                            .clicked()
+                        {
                             self.confirm_discard = None;
                         }
                     });
@@ -2665,15 +3066,29 @@ impl OxideApp {
 
         // Replace-all explicit preview-count confirmation.
         if let Some((res, _repl)) = self.replace_confirm.clone() {
-            let mut open = true;
+            let mut open = !ui_menu::dialog_backdrop(ctx, "replace-backdrop", &theme);
             let n = res.total_matches();
             let f = res.files.len();
-            egui::Window::new("Replace All")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
+            ui_menu::dialog_window("replace-all-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::vec2(420.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.label(format!("Replace {n} occurrences in {f} files?"));
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(
+                        ui,
+                        &theme,
+                        Some(ci::REPLACE_ALL),
+                        "Replace All",
+                        false,
+                    ) {
+                        open = false;
+                        return;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("Replace {n} occurrences in {f} files?"))
+                            .color(theme.text)
+                            .size(12.5),
+                    );
                     ui.label(
                         egui::RichText::new(
                             "Changes apply to editor buffers only — save to write to disk.",
@@ -2681,8 +3096,11 @@ impl OxideApp {
                         .color(theme.dim)
                         .size(11.5),
                     );
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Replace", &theme).clicked() {
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui_menu::dialog_button(ui, &theme, "Replace", BtnKind::Primary).clicked()
+                        {
                             match crate::search::Matcher::new(&res.options).map(|m| {
                                 self.workspace.as_mut().map(|ws| {
                                     ws.apply_replacements(&res, &m, &_repl, res.options.regex)
@@ -2692,6 +3110,18 @@ impl OxideApp {
                                     for p in &paths {
                                         if !self.tabs.contains(p) {
                                             self.tabs.push(p.clone());
+                                        }
+                                        if let Some((rel, text)) =
+                                            self.workspace.as_ref().and_then(|ws| {
+                                                let b = ws.get(p)?;
+                                                Some((ws.rel_path(p), b.text()))
+                                            })
+                                        {
+                                            self.local_history.record_edit(
+                                                Path::new(&rel),
+                                                &text,
+                                                crate::local_history::SnapshotKind::Save,
+                                            );
                                         }
                                     }
                                     if let Some(active) = self.active.clone() {
@@ -2711,7 +3141,9 @@ impl OxideApp {
                             }
                             self.replace_confirm = None;
                         }
-                        if secondary_button(ui, "Cancel", &theme).clicked() {
+                        if ui_menu::dialog_button(ui, &theme, "Cancel", BtnKind::Secondary)
+                            .clicked()
+                        {
                             self.replace_confirm = None;
                         }
                     });
@@ -2722,37 +3154,232 @@ impl OxideApp {
         }
 
         if self.show_about {
-            let mut open = true;
-            egui::Window::new("About")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
+            let mut open = !ui_menu::dialog_backdrop(ctx, "about-backdrop", &theme);
+            ui_menu::dialog_window("about-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fixed_size(egui::vec2(380.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.heading(egui::RichText::new("OxideCode").size(16.0));
-                    ui.label("A pure-Rust native desktop clone of VS Code.");
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    if ui_menu::dialog_header(ui, &theme, None, "About OxideCode", false) {
+                        open = false;
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let (mr, _) =
+                            ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                        crate::studio::mark(
+                            ui.painter(),
+                            mr.center(),
+                            18.0,
+                            theme.accent,
+                            ui_menu::surface(&theme),
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                egui::RichText::new("OxideCode")
+                                    .font(egui::FontId::new(
+                                        16.0,
+                                        egui::FontFamily::Name("bold".into()),
+                                    ))
+                                    .color(theme.text),
+                            );
+                            ui.label(
+                                egui::RichText::new("Pure-Rust native desktop code editor")
+                                    .color(theme.dim)
+                                    .size(12.5),
+                            );
+                        });
+                    });
                     ui.label(
-                        egui::RichText::new(format!("Version: 0.1.0 · Theme: {}", self.theme.name))
-                            .color(theme.dim)
-                            .small(),
+                        egui::RichText::new(format!(
+                            "Version 0.1.0  ·  {}  ·  {}",
+                            self.layout.label(),
+                            self.theme.name
+                        ))
+                        .color(theme.dim)
+                        .size(11.5),
                     );
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_menu::dialog_button(ui, &theme, "Close", BtnKind::Secondary).clicked()
+                        {
+                            open = false;
+                        }
+                    });
                 });
             if !open {
                 self.show_about = false;
             }
         }
-    }
-}
 
-/// Menu popup styling: transparent rows, accent hover with white text.
-pub(crate) fn menu_style_accent(ui: &mut egui::Ui, theme: &Theme) {
-    let v = &mut ui.style_mut().visuals;
-    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-    v.widgets.hovered.weak_bg_fill = theme.accent;
-    v.widgets.hovered.bg_fill = theme.accent;
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    v.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
-    v.widgets.active.weak_bg_fill = theme.accent;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+        if self.show_opened_editors {
+            let mut open = !ui_menu::dialog_backdrop(ctx, "opened-editors-backdrop", &theme);
+            let tabs = self.tabs.clone();
+            let active = self.active.clone();
+            let preview_tab = self.preview_tab.clone();
+            let locked = self.group_locked;
+            let mut jump: Option<PathBuf> = None;
+            let mut close: Option<PathBuf> = None;
+            ui_menu::dialog_window("opened-editors-dialog", &theme, ctx)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+                .fixed_size(egui::vec2(440.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    let title = if locked {
+                        "Opened Editors (Locked)"
+                    } else {
+                        "Opened Editors"
+                    };
+                    if ui_menu::dialog_header(ui, &theme, Some(ci::FILES), title, false) {
+                        open = false;
+                        return;
+                    }
+                    if tabs.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No editors are currently open.")
+                                .color(theme.dim)
+                                .size(12.5),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(340.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for tab in &tabs {
+                                    let name = tab
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let dir = self
+                                        .workspace
+                                        .as_ref()
+                                        .map(|w| w.rel_path(tab))
+                                        .unwrap_or_default();
+                                    let dirty = self
+                                        .workspace
+                                        .as_ref()
+                                        .and_then(|w| w.get(tab))
+                                        .is_some_and(|b| b.is_dirty());
+                                    let is_active = active.as_ref() == Some(tab);
+                                    let is_preview = preview_tab.as_ref() == Some(tab);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 30.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let p = ui.painter();
+                                    if is_active {
+                                        p.rect_filled(rect, 6.0, ui_menu::open_fill(&theme));
+                                    } else if resp.hovered() {
+                                        p.rect_filled(rect, 6.0, ui_menu::hover_fill(&theme));
+                                    }
+                                    let ir = egui::Rect::from_center_size(
+                                        egui::pos2(rect.left() + 14.0, rect.center().y),
+                                        egui::vec2(14.0, 14.0),
+                                    );
+                                    icons::draw_file_icon(p, ir, &name);
+                                    let label = if is_preview {
+                                        format!("{name}  ·  preview")
+                                    } else {
+                                        name
+                                    };
+                                    let g = p.layout_no_wrap(
+                                        label,
+                                        egui::FontId::proportional(12.5),
+                                        theme.text,
+                                    );
+                                    let nw = g.size().x;
+                                    p.galley(
+                                        egui::pos2(
+                                            ir.right() + 8.0,
+                                            rect.center().y - g.size().y / 2.0,
+                                        ),
+                                        g,
+                                        theme.text,
+                                    );
+                                    let close_r = egui::Rect::from_center_size(
+                                        egui::pos2(rect.right() - 14.0, rect.center().y),
+                                        egui::vec2(20.0, 20.0),
+                                    );
+                                    let dx = ir.right() + 8.0 + nw + 8.0;
+                                    let dw = (close_r.left() - dx - 6.0).max(0.0);
+                                    if dw > 30.0 {
+                                        let mut job = egui::text::LayoutJob::simple_singleline(
+                                            dir,
+                                            egui::FontId::proportional(11.0),
+                                            theme.dim,
+                                        );
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width(dw);
+                                        let dg = p.layout_job(job);
+                                        p.galley(
+                                            egui::pos2(dx, rect.center().y - dg.size().y / 2.0),
+                                            dg,
+                                            theme.dim,
+                                        );
+                                    }
+                                    if dirty && !resp.hovered() {
+                                        icons::codicon(
+                                            p,
+                                            close_r.center(),
+                                            ci::CIRCLE_FILLED,
+                                            9.0,
+                                            theme.accent,
+                                        );
+                                    } else {
+                                        icons::codicon(
+                                            p,
+                                            close_r.center(),
+                                            ci::CLOSE,
+                                            13.0,
+                                            if resp.hovered() {
+                                                theme.text
+                                            } else {
+                                                theme.dim
+                                            },
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        if resp
+                                            .interact_pointer_pos()
+                                            .is_some_and(|pos| pos.x >= close_r.left() - 2.0)
+                                        {
+                                            close = Some(tab.clone());
+                                        } else {
+                                            jump = Some(tab.clone());
+                                            open = false;
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                    ui_menu::dialog_footer_space(ui, &theme);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_menu::dialog_button(ui, &theme, "Close", BtnKind::Secondary).clicked()
+                        {
+                            open = false;
+                        }
+                    });
+                });
+            if let Some(p) = close {
+                self.close_tab(&p);
+            }
+            if let Some(p) = jump {
+                self.open_file(&p);
+            }
+            if !open {
+                self.show_opened_editors = false;
+            }
+        }
+
+        if self.gitlens_commit.is_some() {
+            crate::ui_editor::show_gitlens_dialog(self, ctx);
+        }
+        if self.patch_ui.open {
+            crate::ui_patch::show(self, ctx);
+        }
+    }
 }
 
 fn text_w(ui: &egui::Ui, s: &str, size: f32) -> f32 {
@@ -2836,26 +3463,6 @@ fn status_icon_text(
     resp
 }
 
-fn primary_button(ui: &mut egui::Ui, label: &str, theme: &Theme) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .color(egui::Color32::WHITE)
-                .size(13.0),
-        )
-        .fill(theme.accent)
-        .corner_radius(2.0),
-    )
-}
-
-fn secondary_button(ui: &mut egui::Ui, label: &str, theme: &Theme) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(theme.text).size(13.0))
-            .fill(theme.input_bg)
-            .corner_radius(2.0),
-    )
-}
-
 impl eframe::App for OxideApp {
     /// The gaps between Studio islands show the window clear, so paint it
     /// with the theme's ground instead of eframe's translucent grey.
@@ -2900,6 +3507,9 @@ impl eframe::App for OxideApp {
             self.show_add_extension = false;
             self.confirm_delete = None;
             self.show_about = false;
+            self.show_opened_editors = false;
+            self.gitlens_commit = None;
+            self.patch_ui.open = false;
             self.explorer_edit = None;
             self.unsaved_action = None;
             self.show_snippets = false;
@@ -2942,6 +3552,29 @@ impl eframe::App for OxideApp {
                 }
             }
         }
+        // Local timeline idle auto-snapshot (after 15s pause in typing).
+        if let Some(last) = self.last_edit_at {
+            if last.elapsed() >= std::time::Duration::from_secs(15) {
+                if let Some(active) = self.active.clone() {
+                    if let Some((rel, text, rev, dirty)) = self.workspace.as_ref().and_then(|ws| {
+                        let b = ws.get(&active)?;
+                        Some((ws.rel_path(&active), b.text(), b.revision(), b.is_dirty()))
+                    }) {
+                        if dirty && self.idle_snap_revs.get(&active).copied() != Some(rev) {
+                            self.local_history.record_edit(
+                                Path::new(&rel),
+                                &text,
+                                crate::local_history::SnapshotKind::Idle,
+                            );
+                            self.idle_snap_revs.insert(active, rev);
+                        }
+                    }
+                }
+                self.last_edit_at = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            }
+        }
         // Git: refresh status on a timer and after the worker finishes.
         if self.workspace.is_some() {
             if self.git_refresh.elapsed() > std::time::Duration::from_secs(2) {
@@ -2956,6 +3589,30 @@ impl eframe::App for OxideApp {
             match res {
                 crate::git::GitResult::History { head, commits } => {
                     self.git.accept_history(&head, commits);
+                }
+                crate::git::GitResult::CommitFiles {
+                    commit,
+                    to_head,
+                    files,
+                } => {
+                    self.git.accept_commit_files(commit, to_head, files);
+                }
+                crate::git::GitResult::FileHistory {
+                    rel,
+                    head,
+                    revisions,
+                } => {
+                    self.git.accept_file_history(rel, head, revisions);
+                }
+                crate::git::GitResult::CommitDetails { commit, details } => {
+                    self.git.accept_commit_details(commit, details);
+                }
+                crate::git::GitResult::RangeFiles { id, label, files } => {
+                    crate::ui_patch::accept_git_range(self, id, label, files);
+                }
+                crate::git::GitResult::Blame { path, sig, lines } => {
+                    self.git.accept_blame(&path, sig);
+                    self.blame = Some((path, sig, lines));
                 }
                 crate::git::GitResult::Snapshot(s) => match *s {
                     Ok(snap) => {

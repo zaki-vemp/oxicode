@@ -56,6 +56,8 @@ pub struct GitSnapshot {
     pub state: RepoState,
     /// At least one remote is configured.
     pub has_remote: bool,
+    /// Primary remote URL (`origin`, else first configured remote).
+    pub remote_url: Option<String>,
 }
 
 /// Multi-step operation git has paused, usually on a conflict.
@@ -177,6 +179,16 @@ impl GitSnapshot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitFile {
+    /// Repo-relative path (new path for renames/copies).
+    pub path: PathBuf,
+    /// Rename/copy source path when present.
+    pub original_path: Option<PathBuf>,
+    /// Single status letter: 'A', 'M', 'D', 'R', 'C', etc.
+    pub status: char,
+}
+
 #[derive(Clone, Debug)]
 pub struct GitDiff {
     pub path: PathBuf,
@@ -186,6 +198,8 @@ pub struct GitDiff {
     /// None when the file is absent on disk (deleted).
     pub new_text: Option<String>,
     pub error: Option<String>,
+    /// Custom `(left, right)` labels for commit/history diffs; read-only when `Some`.
+    pub labels: Option<(String, String)>,
 }
 
 /// What the user asked the worker to do (needed to react to outcomes).
@@ -213,19 +227,74 @@ pub enum ActionKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Commit {
     pub id: String,
     pub parents: Vec<String>,
     pub subject: String,
     pub author: String,
     pub date: String,
+    /// Unix author timestamp (`%at`).
+    pub time: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpanFileData {
+    pub rel_path: PathBuf,
+    pub original_path: Option<PathBuf>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileRevision {
+    pub commit: Commit,
+    pub file: CommitFile,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitDetails {
+    pub commit: Commit,
+    pub body: String,
+    pub author_email: String,
+    pub author_time: i64,
+    pub committer: String,
+    pub committer_date: String,
+    pub pr_number: Option<u64>,
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
 }
 
 pub enum GitResult {
     History {
         head: String,
         commits: Result<Vec<Commit>, String>,
+    },
+    CommitFiles {
+        commit: String,
+        to_head: bool,
+        files: Result<Vec<CommitFile>, String>,
+    },
+    FileHistory {
+        rel: PathBuf,
+        head: Option<String>,
+        revisions: Result<Vec<FileRevision>, String>,
+    },
+    CommitDetails {
+        commit: String,
+        details: Result<CommitDetails, String>,
+    },
+    RangeFiles {
+        id: u64,
+        label: String,
+        files: Result<Vec<SpanFileData>, String>,
+    },
+    Blame {
+        path: PathBuf,
+        sig: usize,
+        lines: Vec<crate::project::BlameLine>,
     },
     Snapshot(Box<Result<GitSnapshot, String>>),
     Action {
@@ -249,6 +318,32 @@ enum GitRequest {
         root: PathBuf,
         head: String,
     },
+    CommitFiles {
+        root: PathBuf,
+        commit: String,
+        to_head: bool,
+    },
+    FileHistory {
+        root: PathBuf,
+        rel: PathBuf,
+        head: Option<String>,
+    },
+    CommitDetails {
+        root: PathBuf,
+        commit: String,
+    },
+    RangeFiles {
+        id: u64,
+        root: PathBuf,
+        oldest: String,
+        newest: String,
+    },
+    Blame {
+        root: PathBuf,
+        path: PathBuf,
+        rel: String,
+        sig: usize,
+    },
     Status {
         dir: PathBuf,
     },
@@ -266,6 +361,15 @@ enum GitRequest {
         entry: GitEntry,
         staged: bool,
         has_head: bool,
+    },
+    CommitDiff {
+        id: u64,
+        root: PathBuf,
+        rel: PathBuf,
+        original_path: Option<PathBuf>,
+        old_rev: Option<String>,
+        new_rev: Option<String>,
+        labels: (String, String),
     },
 }
 
@@ -315,6 +419,14 @@ pub struct GitState {
     pub snapshot: Option<Arc<GitSnapshot>>,
     history_head: Option<String>,
     pub history: Option<Result<Vec<Commit>, String>>,
+    commit_files: std::collections::HashMap<(String, bool), Result<Vec<CommitFile>, String>>,
+    commit_files_pending: std::collections::HashSet<(String, bool)>,
+    file_history:
+        std::collections::HashMap<(PathBuf, Option<String>), Result<Vec<FileRevision>, String>>,
+    file_history_pending: std::collections::HashSet<(PathBuf, Option<String>)>,
+    commit_details: std::collections::HashMap<String, Result<CommitDetails, String>>,
+    commit_details_pending: std::collections::HashSet<String>,
+    blame_pending: Option<(PathBuf, usize)>,
     pending_actions: usize,
     tx: Sender<GitRequest>,
     rx: Receiver<GitResult>,
@@ -326,6 +438,7 @@ pub struct GitState {
     refs_pending: bool,
     pending: usize,
     diff_tag: u64,
+    range_tag: u64,
     pub last_error: Option<String>,
     ctx: egui::Context,
 }
@@ -342,6 +455,53 @@ impl GitState {
                     GitRequest::History { root, head } => GitResult::History {
                         commits: history(&root, &head),
                         head,
+                    },
+                    GitRequest::CommitFiles {
+                        root,
+                        commit,
+                        to_head,
+                    } => GitResult::CommitFiles {
+                        files: commit_files(&root, &commit, to_head),
+                        commit,
+                        to_head,
+                    },
+                    GitRequest::FileHistory { root, rel, head } => GitResult::FileHistory {
+                        revisions: file_history(&root, &rel),
+                        rel,
+                        head,
+                    },
+                    GitRequest::CommitDetails { root, commit } => GitResult::CommitDetails {
+                        details: commit_details(&root, &commit),
+                        commit,
+                    },
+                    GitRequest::RangeFiles {
+                        id,
+                        root,
+                        oldest,
+                        newest,
+                    } => {
+                        let o_short = &oldest[..oldest.len().min(7)];
+                        let n_short = &newest[..newest.len().min(7)];
+                        let label = if oldest == newest {
+                            format!("Commit {o_short}")
+                        } else {
+                            format!("{o_short}..{n_short}")
+                        };
+                        GitResult::RangeFiles {
+                            id,
+                            label,
+                            files: range_files(&root, &oldest, &newest),
+                        }
+                    }
+                    GitRequest::Blame {
+                        root,
+                        path,
+                        rel,
+                        sig,
+                    } => GitResult::Blame {
+                        lines: blame_file(&root, &rel),
+                        path,
+                        sig,
                     },
                     GitRequest::Status { dir } => GitResult::Snapshot(Box::new(status(&dir))),
                     GitRequest::Refs { root } => GitResult::Refs(refs(&root)),
@@ -366,6 +526,25 @@ impl GitState {
                         id,
                         diff: diff(&root, &entry, staged, has_head),
                     },
+                    GitRequest::CommitDiff {
+                        id,
+                        root,
+                        rel,
+                        original_path,
+                        old_rev,
+                        new_rev,
+                        labels,
+                    } => GitResult::Diff {
+                        id,
+                        diff: commit_diff(
+                            &root,
+                            &rel,
+                            original_path.as_deref(),
+                            old_rev.as_deref(),
+                            new_rev.as_deref(),
+                            labels,
+                        ),
+                    },
                 };
                 if wtx.send(res).is_err() {
                     return;
@@ -377,6 +556,13 @@ impl GitState {
             snapshot: None,
             history_head: None,
             history: None,
+            commit_files: std::collections::HashMap::new(),
+            commit_files_pending: std::collections::HashSet::new(),
+            file_history: std::collections::HashMap::new(),
+            file_history_pending: std::collections::HashSet::new(),
+            commit_details: std::collections::HashMap::new(),
+            commit_details_pending: std::collections::HashSet::new(),
+            blame_pending: None,
             pending_actions: 0,
             tx,
             rx,
@@ -386,6 +572,7 @@ impl GitState {
             refs_pending: false,
             pending: 0,
             diff_tag: 0,
+            range_tag: 0,
             last_error: None,
             ctx,
         }
@@ -413,6 +600,8 @@ impl GitState {
         }
         self.history_head.clone_from(&snap.head);
         self.history = None;
+        self.commit_files.retain(|(_, to_head), _| !*to_head);
+        self.commit_files_pending.retain(|(_, to_head)| !*to_head);
         if let Some(head) = &snap.head {
             self.send(GitRequest::History {
                 root: snap.root.clone(),
@@ -425,6 +614,163 @@ impl GitState {
         if self.history_head.as_deref() == Some(head) {
             self.history = Some(commits);
         }
+    }
+
+    /// Cached changed-file list for a commit (`to_head = false` shows changes
+    /// introduced in the commit; `true` shows changes between the commit and `HEAD`).
+    pub fn commit_files(
+        &self,
+        commit: &str,
+        to_head: bool,
+    ) -> Option<&Result<Vec<CommitFile>, String>> {
+        self.commit_files.get(&(commit.to_owned(), to_head))
+    }
+
+    /// Lazily load changed files for `commit` if not already cached or in flight.
+    pub fn request_commit_files(&mut self, root: &Path, commit: &str, to_head: bool) {
+        let key = (commit.to_owned(), to_head);
+        if self.commit_files.contains_key(&key) || self.commit_files_pending.contains(&key) {
+            return;
+        }
+        self.commit_files_pending.insert(key);
+        self.send(GitRequest::CommitFiles {
+            root: root.to_path_buf(),
+            commit: commit.to_owned(),
+            to_head,
+        });
+    }
+
+    pub fn accept_commit_files(
+        &mut self,
+        commit: String,
+        to_head: bool,
+        files: Result<Vec<CommitFile>, String>,
+    ) {
+        let key = (commit, to_head);
+        self.commit_files_pending.remove(&key);
+        self.commit_files.insert(key, files);
+    }
+
+    /// Cached revision history for `rel` at `head` (`--follow`).
+    pub fn file_history(
+        &self,
+        rel: &Path,
+        head: Option<&str>,
+    ) -> Option<&Result<Vec<FileRevision>, String>> {
+        self.file_history
+            .get(&(rel.to_path_buf(), head.map(str::to_owned)))
+    }
+
+    pub fn request_file_history(&mut self, root: &Path, rel: PathBuf, head: Option<String>) {
+        let key = (rel.clone(), head.clone());
+        if self.file_history.contains_key(&key) || self.file_history_pending.contains(&key) {
+            return;
+        }
+        self.file_history_pending.insert(key);
+        self.send(GitRequest::FileHistory {
+            root: root.to_path_buf(),
+            rel,
+            head,
+        });
+    }
+
+    pub fn accept_file_history(
+        &mut self,
+        rel: PathBuf,
+        head: Option<String>,
+        revisions: Result<Vec<FileRevision>, String>,
+    ) {
+        let key = (rel, head);
+        self.file_history_pending.remove(&key);
+        self.file_history.insert(key, revisions);
+    }
+
+    /// Cached rich commit metadata + inferred PR number.
+    pub fn commit_details(&self, commit: &str) -> Option<&Result<CommitDetails, String>> {
+        self.commit_details.get(commit)
+    }
+
+    pub fn request_commit_details(&mut self, root: &Path, commit: &str) {
+        if !is_valid_oid(commit)
+            || self.commit_details.contains_key(commit)
+            || self.commit_details_pending.contains(commit)
+        {
+            return;
+        }
+        self.commit_details_pending.insert(commit.to_owned());
+        self.send(GitRequest::CommitDetails {
+            root: root.to_path_buf(),
+            commit: commit.to_owned(),
+        });
+    }
+
+    pub fn accept_commit_details(
+        &mut self,
+        commit: String,
+        details: Result<CommitDetails, String>,
+    ) {
+        self.commit_details_pending.remove(&commit);
+        self.commit_details.insert(commit, details);
+    }
+
+    /// Queue async `git blame --porcelain` for `path` unless already in flight.
+    pub fn request_blame(&mut self, root: &Path, path: PathBuf, rel: String, sig: usize) {
+        let key = (path.clone(), sig);
+        if self.blame_pending.as_ref() == Some(&key) {
+            return;
+        }
+        self.blame_pending = Some(key);
+        self.send(GitRequest::Blame {
+            root: root.to_path_buf(),
+            path,
+            rel,
+            sig,
+        });
+    }
+
+    pub fn accept_blame(&mut self, path: &Path, sig: usize) {
+        if self
+            .blame_pending
+            .as_ref()
+            .is_some_and(|(p, s)| p == path && *s == sig)
+        {
+            self.blame_pending = None;
+        }
+    }
+
+    /// Fetch before/after file snapshots for a single commit or commit range
+    /// (`oldest..=newest`). Returns a monotonically increasing request tag.
+    pub fn request_range_files(&mut self, root: &Path, oldest: String, newest: String) -> u64 {
+        self.range_tag += 1;
+        let id = self.range_tag;
+        self.send(GitRequest::RangeFiles {
+            id,
+            root: root.to_path_buf(),
+            oldest,
+            newest,
+        });
+        id
+    }
+
+    /// Request a read-only diff between two revisions (or empty baseline if `old_rev` is `None`).
+    pub fn request_commit_diff(
+        &mut self,
+        root: &Path,
+        file: &CommitFile,
+        old_rev: Option<String>,
+        new_rev: Option<String>,
+        labels: (String, String),
+    ) {
+        self.diff_tag += 1;
+        self.send(GitRequest::CommitDiff {
+            id: self.diff_tag,
+            root: root.to_path_buf(),
+            rel: file.path.clone(),
+            original_path: file.original_path.clone(),
+            old_rev,
+            new_rev,
+            labels,
+        });
     }
 
     /// Auto status refresh only when the queue is idle.
@@ -673,7 +1019,7 @@ fn history(root: &Path, head: &str) -> Result<Vec<Commit>, String> {
             "--topo-order",
             "-100",
             "-z",
-            "--format=%H%x00%P%x00%s%x00%an%x00%as",
+            "--format=%H%x00%P%x00%s%x00%an%x00%as%x00%at",
             head,
             "--",
         ],
@@ -684,7 +1030,7 @@ fn history(root: &Path, head: &str) -> Result<Vec<Commit>, String> {
     let text = String::from_utf8_lossy(&out.stdout);
     let fields: Vec<_> = text.split_terminator('\0').collect();
     Ok(fields
-        .as_chunks::<5>()
+        .as_chunks::<6>()
         .0
         .iter()
         .map(|row| Commit {
@@ -693,6 +1039,7 @@ fn history(root: &Path, head: &str) -> Result<Vec<Commit>, String> {
             subject: row[2].into(),
             author: row[3].into(),
             date: row[4].into(),
+            time: row[5].trim().parse().unwrap_or(0),
         })
         .collect())
 }
@@ -731,6 +1078,11 @@ fn status(dir: &Path) -> Result<GitSnapshot, String> {
         .and_then(parse_branch_header)
         .unwrap_or_default();
     let (state, has_remote) = repo_state(&root);
+    let remote_url = if has_remote {
+        primary_remote_url(&root)
+    } else {
+        None
+    };
     // Porcelain puts untracked files last. Sort once on the worker so they
     // appear alongside tracked files in the Source Control list.
     let mut entries = parse_porcelain(&out.stdout);
@@ -745,6 +1097,7 @@ fn status(dir: &Path) -> Result<GitSnapshot, String> {
         behind,
         state,
         has_remote,
+        remote_url,
     })
 }
 
@@ -1217,6 +1570,7 @@ fn diff(root: &Path, entry: &GitEntry, staged: bool, has_head: bool) -> Result<G
         old_text: None,
         new_text: None,
         error: None,
+        labels: None,
     };
     if entry.is_conflicted() {
         d.error = Some("conflicted file — resolve conflicts first".into());
@@ -1294,6 +1648,455 @@ fn diff(root: &Path, entry: &GitEntry, staged: bool, has_head: bool) -> Result<G
         }
     }
     Ok(d)
+}
+
+fn is_valid_oid(s: &str) -> bool {
+    (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_rev(s: &str) -> bool {
+    s == "HEAD" || is_valid_oid(s)
+}
+
+/// Parse NUL-delimited `git diff-tree/diff --name-status -z` output.
+pub fn parse_name_status(bytes: &[u8]) -> Vec<CommitFile> {
+    let mut it = bytes.split(|b| *b == 0);
+    let mut out = Vec::new();
+    while let Some(rec) = it.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let status = rec[0] as char;
+        if status == 'R' || status == 'C' {
+            let (Some(orig), Some(path)) = (it.next(), it.next()) else {
+                break;
+            };
+            if !path.is_empty() {
+                out.push(CommitFile {
+                    path: bytes_to_path(path.to_vec()),
+                    original_path: (!orig.is_empty()).then(|| bytes_to_path(orig.to_vec())),
+                    status,
+                });
+            }
+        } else if let Some(path) = it.next() {
+            if !path.is_empty() {
+                out.push(CommitFile {
+                    path: bytes_to_path(path.to_vec()),
+                    original_path: None,
+                    status,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn commit_files(root: &Path, commit: &str, to_head: bool) -> Result<Vec<CommitFile>, String> {
+    if !is_valid_oid(commit) {
+        return Err("invalid commit id".into());
+    }
+    let out = if to_head {
+        git(
+            root,
+            &["diff", "--name-status", "-M", "-z", commit, "HEAD", "--"],
+        )?
+    } else {
+        git(
+            root,
+            &[
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                "-m",
+                "--first-parent",
+                "-M",
+                "-z",
+                commit,
+            ],
+        )?
+    };
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(parse_name_status(&out.stdout))
+}
+
+fn show_optional_blob(root: &Path, rev: &str, rel: &Path) -> Result<Option<String>, String> {
+    if !is_valid_rev(rev) {
+        return Err("invalid revision".into());
+    }
+    let obj = spec(&format!("{rev}:"), rel);
+    let exists = git_output(Command::new("git").current_dir(root).args([
+        OsString::from("cat-file"),
+        OsString::from("-e"),
+        obj.clone(),
+    ]))
+    .map_err(|e| e.to_string())?;
+    if !exists.status.success() {
+        return Ok(None);
+    }
+    show_blob_limited(root, &obj).map(Some)
+}
+
+fn commit_diff(
+    root: &Path,
+    rel: &Path,
+    original_path: Option<&Path>,
+    old_rev: Option<&str>,
+    new_rev: Option<&str>,
+    labels: (String, String),
+) -> Result<GitDiff, String> {
+    let mut d = GitDiff {
+        path: root.join(rel),
+        staged: false,
+        old_text: None,
+        new_text: None,
+        error: None,
+        labels: Some(labels),
+    };
+    if let Some(rev) = old_rev {
+        let old_path = original_path.unwrap_or(rel);
+        match show_optional_blob(root, rev, old_path) {
+            Ok(t) => d.old_text = t,
+            Err(e) => {
+                d.error = Some(e);
+                return Ok(d);
+            }
+        }
+    }
+    if let Some(rev) = new_rev {
+        match show_optional_blob(root, rev, rel) {
+            Ok(t) => d.new_text = t,
+            Err(e) => {
+                d.error = Some(e);
+                return Ok(d);
+            }
+        }
+    }
+    Ok(d)
+}
+
+const MAX_RANGE_FILES: usize = 100;
+
+fn range_files(root: &Path, oldest: &str, newest: &str) -> Result<Vec<SpanFileData>, String> {
+    if !is_valid_oid(oldest) || !is_valid_oid(newest) {
+        return Err("invalid commit id".into());
+    }
+    let parent_spec = format!("{oldest}^");
+    let before_rev = match git(root, &["rev-parse", "--verify", "--quiet", &parent_spec]) {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if is_valid_oid(&s) {
+                Some(s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let out = match &before_rev {
+        Some(base) => git(
+            root,
+            &["diff", "--name-status", "-M", "-z", base, newest, "--"],
+        )?,
+        None => {
+            if oldest == newest {
+                git(
+                    root,
+                    &[
+                        "diff-tree",
+                        "--root",
+                        "--no-commit-id",
+                        "--name-status",
+                        "-r",
+                        "-m",
+                        "--first-parent",
+                        "-M",
+                        "-z",
+                        newest,
+                    ],
+                )?
+            } else {
+                let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+                git(
+                    root,
+                    &[
+                        "diff",
+                        "--name-status",
+                        "-M",
+                        "-z",
+                        empty_tree,
+                        newest,
+                        "--",
+                    ],
+                )?
+            }
+        }
+    };
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let entries = parse_name_status(&out.stdout);
+    let mut out_files = Vec::with_capacity(entries.len().min(MAX_RANGE_FILES));
+    for file in entries.into_iter().take(MAX_RANGE_FILES) {
+        let old_path = file.original_path.as_deref().unwrap_or(&file.path);
+        let before = match &before_rev {
+            Some(base) => match show_optional_blob(root, base, old_path) {
+                Ok(t) => t,
+                Err(e) => {
+                    out_files.push(SpanFileData {
+                        rel_path: file.path,
+                        original_path: file.original_path,
+                        before: None,
+                        after: None,
+                        error: Some(e),
+                    });
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let after = match show_optional_blob(root, newest, &file.path) {
+            Ok(t) => t,
+            Err(e) => {
+                out_files.push(SpanFileData {
+                    rel_path: file.path,
+                    original_path: file.original_path,
+                    before: None,
+                    after: None,
+                    error: Some(e),
+                });
+                continue;
+            }
+        };
+        out_files.push(SpanFileData {
+            rel_path: file.path,
+            original_path: file.original_path,
+            before,
+            after,
+            error: None,
+        });
+    }
+    Ok(out_files)
+}
+
+fn primary_remote_url(root: &Path) -> Option<String> {
+    if let Ok(out) = git(root, &["config", "--get", "remote.origin.url"]) {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    let out = git(root, &["config", "--get-regexp", r"^remote\..*\.url$"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            let (_, url) = line.split_once(' ')?;
+            let url = url.trim();
+            (!url.is_empty()).then(|| url.to_owned())
+        })
+}
+
+fn blame_file(root: &Path, rel: &str) -> Vec<crate::project::BlameLine> {
+    let Ok(out) = git(root, &["blame", "--porcelain", "--", rel]) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    crate::project::parse_blame_porcelain(&text)
+}
+
+fn parse_shortstat(text: &str) -> (usize, usize, usize) {
+    let mut files = 0usize;
+    let mut ins = 0usize;
+    let mut del = 0usize;
+    for part in text.split(',') {
+        let mut words = part.split_whitespace();
+        let Some(n) = words.next().and_then(|w| w.parse::<usize>().ok()) else {
+            continue;
+        };
+        let label = words.next().unwrap_or_default();
+        if label.starts_with("file") {
+            files = n;
+        } else if label.starts_with("insertion") {
+            ins = n;
+        } else if label.starts_with("deletion") {
+            del = n;
+        }
+    }
+    (files, ins, del)
+}
+
+fn parse_file_history(text: &str) -> Vec<FileRevision> {
+    let mut out = Vec::new();
+    for rec in text.split('\x1e') {
+        let rec = rec.trim_matches(['\r', '\n']);
+        if rec.is_empty() {
+            continue;
+        }
+        let mut lines = rec.lines();
+        let Some(header) = lines.next() else {
+            continue;
+        };
+        let fields: Vec<&str> = header.split('\x1f').collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let commit = Commit {
+            id: fields[0].to_owned(),
+            parents: fields[1].split_whitespace().map(String::from).collect(),
+            subject: fields[2].to_owned(),
+            author: fields[3].to_owned(),
+            date: fields[4].to_owned(),
+            time: fields
+                .get(5)
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0),
+        };
+        let status_line = lines.find(|l| !l.trim().is_empty()).unwrap_or_default();
+        let parts: Vec<&str> = status_line.split('\t').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let status = parts[0].chars().next().unwrap_or('M');
+        let (path, original_path) = if matches!(status, 'R' | 'C') && parts.len() >= 3 {
+            (PathBuf::from(parts[2]), Some(PathBuf::from(parts[1])))
+        } else {
+            (PathBuf::from(parts[1]), None)
+        };
+        out.push(FileRevision {
+            commit,
+            file: CommitFile {
+                path,
+                original_path,
+                status,
+            },
+        });
+    }
+    out
+}
+
+fn file_history(root: &Path, rel: &Path) -> Result<Vec<FileRevision>, String> {
+    let mut args: Vec<OsString> = vec![
+        "-c".into(),
+        "core.quotepath=false".into(),
+        "log".into(),
+        "--follow".into(),
+        "--topo-order".into(),
+        "--no-merges".into(),
+        "--no-show-signature".into(),
+        "-50".into(),
+        "--name-status".into(),
+        "-M".into(),
+        "--format=%x1e%H%x1f%P%x1f%s%x1f%an%x1f%as%x1f%at".into(),
+        "--".into(),
+        rel.as_os_str().to_owned(),
+    ];
+    let out = git_output(Command::new("git").current_dir(root).args(args.drain(..)))
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(parse_file_history(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_commit_details(raw: &str) -> Result<CommitDetails, String> {
+    let (header, tail) = raw.split_once('\x1e').unwrap_or((raw, ""));
+    let fields: Vec<&str> = header.split('\x1f').collect();
+    if fields.len() < 11 {
+        return Err("unexpected commit metadata format".into());
+    }
+    let subject = fields[2].to_owned();
+    let body = fields[3].trim().to_owned();
+    let pr_number = crate::git_menu::extract_pr_number(&subject, &body);
+    let (files_changed, insertions, deletions) = parse_shortstat(tail.trim());
+    Ok(CommitDetails {
+        commit: Commit {
+            id: fields[0].to_owned(),
+            parents: fields[1].split_whitespace().map(String::from).collect(),
+            subject,
+            author: fields[4].to_owned(),
+            date: fields[7].to_owned(),
+            time: fields[6].trim().parse().unwrap_or(0),
+        },
+        body,
+        author_email: fields[5].to_owned(),
+        author_time: fields[6].trim().parse().unwrap_or(0),
+        committer: fields[8].to_owned(),
+        committer_date: fields[10].trim().to_owned(),
+        pr_number,
+        files_changed,
+        insertions,
+        deletions,
+    })
+}
+
+fn enclosing_pr_number(root: &Path, commit: &str) -> Option<u64> {
+    let range = format!("{commit}..HEAD");
+    let out = git(
+        root,
+        &[
+            "log",
+            "--ancestry-path",
+            "--merges",
+            "--reverse",
+            "--no-show-signature",
+            "-30",
+            "--format=%s%x1f%b%x1e",
+            &range,
+            "--",
+        ],
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for rec in text.split('\x1e') {
+        let rec = rec.trim_matches(['\r', '\n']);
+        if rec.is_empty() {
+            continue;
+        }
+        let (subj, body) = rec.split_once('\x1f').unwrap_or((rec, ""));
+        if let Some(n) = crate::git_menu::extract_pr_number(subj, body) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn commit_details(root: &Path, commit: &str) -> Result<CommitDetails, String> {
+    if !is_valid_oid(commit) {
+        return Err("invalid commit id".into());
+    }
+    let out = git(
+        root,
+        &[
+            "show",
+            "--no-patch",
+            "--no-show-signature",
+            "--shortstat",
+            "--format=%H%x1f%P%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f%as%x1f%cn%x1f%ct%x1f%cs%x1e",
+            commit,
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let mut details = parse_commit_details(&String::from_utf8_lossy(&out.stdout))?;
+    if details.pr_number.is_none() {
+        details.pr_number = enclosing_pr_number(root, commit);
+    }
+    Ok(details)
 }
 
 #[cfg(test)]
@@ -1866,5 +2669,173 @@ mod tests {
             }
         }
         assert!(saw_r2);
+    }
+
+    #[test]
+    fn parse_name_status_handles_renames_and_special_paths() {
+        let raw = b"A\0dir/new file.rs\0M\0src/lib.rs\0R100\0old.rs\0new.rs\0D\0gone.txt\0";
+        let files = parse_name_status(raw);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0].status, 'A');
+        assert_eq!(files[0].path, PathBuf::from("dir/new file.rs"));
+        assert_eq!(files[0].original_path, None);
+        assert_eq!(files[1].status, 'M');
+        assert_eq!(files[2].status, 'R');
+        assert_eq!(files[2].original_path, Some(PathBuf::from("old.rs")));
+        assert_eq!(files[2].path, PathBuf::from("new.rs"));
+        assert_eq!(files[3].status, 'D');
+    }
+
+    #[test]
+    fn commit_files_and_diffs_cover_root_modify_merge_and_to_head() {
+        let r = Repo::new();
+        r.write("a.txt", "v1\n");
+        r.commit_all("root");
+        let h1 = r.snap().head.unwrap();
+
+        let root_files = commit_files(&r.0, &h1, false).unwrap();
+        assert_eq!(root_files.len(), 1);
+        assert_eq!(root_files[0].status, 'A');
+        let root_diff = commit_diff(
+            &r.0,
+            Path::new("a.txt"),
+            None,
+            None,
+            Some(&h1),
+            ("(empty)".into(), h1[..7].into()),
+        )
+        .unwrap();
+        assert_eq!(root_diff.old_text, None);
+        assert_eq!(root_diff.new_text.as_deref(), Some("v1\n"));
+
+        r.write("a.txt", "v2\n");
+        r.write("temp.txt", "gone later\n");
+        r.commit_all("second");
+        let h2 = r.snap().head.unwrap();
+
+        fs::remove_file(r.0.join("temp.txt")).unwrap();
+        r.write("b.txt", "added\n");
+        r.commit_all("third");
+        let h3 = r.snap().head.unwrap();
+
+        let in_h2 = commit_files(&r.0, &h2, false).unwrap();
+        assert_eq!(in_h2.len(), 2);
+        let d_h2 = commit_diff(
+            &r.0,
+            Path::new("a.txt"),
+            None,
+            Some(&h1),
+            Some(&h2),
+            ("h1".into(), "h2".into()),
+        )
+        .unwrap();
+        assert_eq!(d_h2.old_text.as_deref(), Some("v1\n"));
+        assert_eq!(d_h2.new_text.as_deref(), Some("v2\n"));
+
+        let h1_to_head = commit_files(&r.0, &h1, true).unwrap();
+        assert_eq!(h1_to_head.len(), 2); // a.txt (M) and b.txt (A); temp.txt added & deleted
+        let deleted_by_head = commit_diff(
+            &r.0,
+            Path::new("temp.txt"),
+            None,
+            Some(&h2),
+            Some("HEAD"),
+            ("h2".into(), "HEAD".into()),
+        )
+        .unwrap();
+        assert_eq!(deleted_by_head.old_text.as_deref(), Some("gone later\n"));
+        assert_eq!(deleted_by_head.new_text, None);
+        assert_eq!(deleted_by_head.error, None);
+
+        // Reject option-like revisions.
+        assert!(commit_files(&r.0, "--exec=id", false).is_err());
+        assert!(show_optional_blob(&r.0, "--bad", Path::new("a.txt")).is_err());
+        assert_ne!(h3, h2);
+    }
+
+    #[test]
+    fn file_history_and_commit_details_find_enclosing_pr() {
+        let r = Repo::new();
+        fs::write(r.0.join("f.txt"), "one\n").unwrap();
+        r.commit_all("init");
+        let c1 = String::from_utf8_lossy(&git(&r.0, &["rev-parse", "HEAD"]).unwrap().stdout)
+            .trim()
+            .to_owned();
+
+        let _ = git(&r.0, &["checkout", "-qb", "feat"]).unwrap();
+        fs::write(r.0.join("f.txt"), "one\ntwo\n").unwrap();
+        r.commit_all("feat: add line two");
+        let feat_c = String::from_utf8_lossy(&git(&r.0, &["rev-parse", "HEAD"]).unwrap().stdout)
+            .trim()
+            .to_owned();
+
+        let _ = git(&r.0, &["checkout", "-q", "-"]).unwrap();
+        let _ = git(
+            &r.0,
+            &[
+                "merge",
+                "--no-ff",
+                "feat",
+                "-m",
+                "Merge pull request #72 from org/feat",
+            ],
+        )
+        .unwrap();
+
+        let hist = file_history(&r.0, Path::new("f.txt")).unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].commit.id, feat_c);
+        assert_eq!(hist[1].commit.id, c1);
+
+        let d = commit_details(&r.0, &feat_c).unwrap();
+        assert_eq!(d.pr_number, Some(72));
+        assert_eq!(d.files_changed, 1);
+        assert_eq!(d.insertions, 1);
+        assert_eq!(d.deletions, 0);
+        assert!(commit_details(&r.0, "--bad").is_err());
+    }
+
+    #[test]
+    fn range_files_captures_single_root_and_multi_commit_spans() {
+        let r = Repo::new();
+        r.write("a.txt", "v1\n");
+        r.commit_all("root");
+        let h1 = String::from_utf8_lossy(&git(&r.0, &["rev-parse", "HEAD"]).unwrap().stdout)
+            .trim()
+            .to_owned();
+
+        r.write("a.txt", "v2\n");
+        r.write("b.txt", "new\n");
+        r.commit_all("second");
+        let h2 = String::from_utf8_lossy(&git(&r.0, &["rev-parse", "HEAD"]).unwrap().stdout)
+            .trim()
+            .to_owned();
+
+        r.write("a.txt", "v3\n");
+        r.commit_all("third");
+        let h3 = String::from_utf8_lossy(&git(&r.0, &["rev-parse", "HEAD"]).unwrap().stdout)
+            .trim()
+            .to_owned();
+
+        let root_span = range_files(&r.0, &h1, &h1).unwrap();
+        assert_eq!(root_span.len(), 1);
+        assert_eq!(root_span[0].before, None);
+        assert_eq!(root_span[0].after.as_deref(), Some("v1\n"));
+
+        let multi = range_files(&r.0, &h2, &h3).unwrap();
+        let a = multi
+            .iter()
+            .find(|f| f.rel_path == Path::new("a.txt"))
+            .unwrap();
+        let b = multi
+            .iter()
+            .find(|f| f.rel_path == Path::new("b.txt"))
+            .unwrap();
+        assert_eq!(a.before.as_deref(), Some("v1\n"));
+        assert_eq!(a.after.as_deref(), Some("v3\n"));
+        assert_eq!(b.before, None);
+        assert_eq!(b.after.as_deref(), Some("new\n"));
+
+        assert!(range_files(&r.0, "--bad", &h3).is_err());
     }
 }

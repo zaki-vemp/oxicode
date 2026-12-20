@@ -174,26 +174,37 @@ impl OxideApp {
     }
 
     pub(crate) fn recent_menu(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme.clone();
         ui.set_max_width(440.0);
-        ui.set_min_width(255.0);
-        menu_style_accent(ui, &self.theme);
+        ui.set_min_width(260.0);
+        crate::ui_menu::apply_style(ui, &theme);
         if self.recent.is_empty() {
-            ui.weak("No recent files or folders");
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("No recent files or folders")
+                            .color(theme.dim)
+                            .size(12.0),
+                    );
+                });
             return;
         }
         let mut selected = None;
         for path in &self.recent {
             let text = path.display().to_string();
-            if ui
-                .add(egui::Button::new(&text).truncate())
+            let icon = if path.is_dir() { ci::FOLDER } else { ci::FILE };
+            if crate::ui_menu::item(ui, &theme, Some(icon), &text, "", true)
                 .on_hover_text(&text)
                 .clicked()
             {
                 selected = Some(path.clone());
             }
         }
-        ui.separator();
-        if ui.button("Clear Recently Opened").clicked() {
+        crate::ui_menu::separator(ui, &theme);
+        if crate::ui_menu::danger_item(ui, &theme, ci::CLEAR_ALL, "Clear Recently Opened", true)
+            .clicked()
+        {
             self.recent.clear();
             self.save_config();
             ui.close();

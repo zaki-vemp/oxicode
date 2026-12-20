@@ -16,6 +16,8 @@ pub enum ThemeKind {
     TokyoNight,
     Catppuccin,
     Monokai,
+    SolarizedDark,
+    SolarizedLight,
     OxideCarbon,
     OxideAlabaster,
     OxideBlueprint,
@@ -48,6 +50,8 @@ impl ThemeKind {
             ("Tokyo Night", ThemeKind::TokyoNight),
             ("Catppuccin Mocha", ThemeKind::Catppuccin),
             ("Monokai", ThemeKind::Monokai),
+            ("Solarized Dark", ThemeKind::SolarizedDark),
+            ("Solarized Light", ThemeKind::SolarizedLight),
         ]
     }
 
@@ -229,6 +233,52 @@ impl ThemeKind {
                 warning: rgb(255, 216, 102),
                 ..ThemeKind::DarkModern.base_colors()
             },
+            ThemeKind::SolarizedDark => Palette {
+                name: "Solarized Dark",
+                dark: true,
+                ground: 0x001f27,
+                bg: 0x002b36,
+                side: 0x00242e,
+                raised: 0x073642,
+                border: 0x0e4452,
+                text: 0xa3b3b3,
+                dim: 0x657b83,
+                accent: 0x268bd2,
+                selection: 0x0b4354,
+                keyword: 0x859900,
+                typ: 0xb58900,
+                string: 0x2aa198,
+                comment: 0x586e75,
+                number: 0xd33682,
+                macro_color: 0xcb4b16,
+                error: 0xdc322f,
+                warning: 0xb58900,
+                ok: 0x859900,
+            }
+            .theme(),
+            ThemeKind::SolarizedLight => Palette {
+                name: "Solarized Light",
+                dark: false,
+                ground: 0xe3dcc8,
+                bg: 0xfdf6e3,
+                side: 0xeee8d5,
+                raised: 0xe8e0ca,
+                border: 0xd8cfb8,
+                text: 0x475b62,
+                dim: 0x657b83,
+                accent: 0x268bd2,
+                selection: 0xdce6d4,
+                keyword: 0x859900,
+                typ: 0xb58900,
+                string: 0x2aa198,
+                comment: 0x93a1a1,
+                number: 0xd33682,
+                macro_color: 0xcb4b16,
+                error: 0xdc322f,
+                warning: 0xb58900,
+                ok: 0x859900,
+            }
+            .theme(),
             ThemeKind::OxideCarbon => Palette {
                 name: "Oxide Carbon",
                 dark: true,
@@ -780,10 +830,10 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, font_size: f32, studio: bool) {
         egui::Visuals::light()
     };
     visuals.panel_fill = theme.panel;
-    visuals.window_fill = theme.widget_bg;
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, theme.widget_border);
-    visuals.window_corner_radius = egui::CornerRadius::same(5);
-    visuals.menu_corner_radius = egui::CornerRadius::same(5);
+    visuals.window_fill = crate::ui_menu::surface(theme);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, crate::ui_menu::border(theme));
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
     visuals.extreme_bg_color = theme.input_bg;
     visuals.code_bg_color = theme.bg;
     visuals.faint_bg_color = theme.widget_bg;
@@ -812,18 +862,13 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, font_size: f32, studio: bool) {
     // egui also uses selection.stroke as selectable-label foreground; keep
     // it readable on both light and dark selection backgrounds.
     visuals.selection.stroke = egui::Stroke::new(1.5_f32, theme.text);
-    visuals.window_shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 24,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(150),
-    };
-    visuals.popup_shadow = visuals.window_shadow;
+    visuals.window_shadow = crate::ui_menu::dialog_shadow(theme);
+    visuals.popup_shadow = crate::ui_menu::shadow(theme);
     if studio {
         // Islands float on the ground; the clear color shows in the gaps.
         visuals.panel_fill = theme.ground();
-        visuals.window_corner_radius = egui::CornerRadius::same(10);
-        visuals.menu_corner_radius = egui::CornerRadius::same(9);
+        visuals.window_corner_radius = egui::CornerRadius::same(12);
+        visuals.menu_corner_radius = egui::CornerRadius::same(10);
         for w in [
             &mut visuals.widgets.noninteractive,
             &mut visuals.widgets.inactive,
@@ -833,18 +878,8 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, font_size: f32, studio: bool) {
         ] {
             w.corner_radius = egui::CornerRadius::same(6);
         }
-        visuals.window_shadow = egui::epaint::Shadow {
-            offset: [0, 12],
-            blur: 36,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(if theme.dark { 160 } else { 46 }),
-        };
-        visuals.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 20,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(if theme.dark { 120 } else { 34 }),
-        };
+        visuals.window_shadow = crate::ui_menu::dialog_shadow(theme);
+        visuals.popup_shadow = crate::ui_menu::shadow(theme);
     }
     ctx.set_visuals(visuals);
 
@@ -877,9 +912,9 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, font_size: f32, studio: bool) {
     style.spacing.item_spacing = egui::vec2(6.0, 4.0);
     style.spacing.button_padding = egui::vec2(8.0, 3.0);
     style.spacing.window_margin = egui::Margin::same(12);
+    style.spacing.menu_margin = egui::Margin::same(5);
     if studio {
         style.spacing.scroll.bar_width = 8.0;
-        style.spacing.menu_margin = egui::Margin::same(6);
         // Panels slide instead of snapping; still well under 200 ms.
         style.animation_time = 0.16;
     }

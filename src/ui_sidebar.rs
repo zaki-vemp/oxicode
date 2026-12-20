@@ -8,10 +8,11 @@ use std::path::Path;
 
 use eframe::egui;
 
-use crate::app::{menu_style_accent, Activity, ExplorerEdit, ExplorerEditKind, OxideApp};
+use crate::app::{Activity, ExplorerEdit, ExplorerEditKind, OxideApp};
 use crate::icons::{self, ci};
 use crate::project::FileEntry;
 use crate::theme::Theme;
+use crate::ui_menu;
 
 pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
     let theme = app.theme.clone();
@@ -649,9 +650,12 @@ fn file_row(app: &mut OxideApp, ui: &mut egui::Ui, entry: &FileEntry, depth: usi
         egui::FontId::proportional(13.0),
         name_color,
     );
-    if resp.clicked() {
+    if resp.double_clicked() {
         let p = entry.path.clone();
         app.open_file(&p);
+    } else if resp.clicked() {
+        let p = entry.path.clone();
+        app.open_preview(&p);
     }
     explorer_context_menu(app, resp, Some(entry), &theme);
 }
@@ -662,9 +666,10 @@ fn explorer_context_menu(
     entry: Option<&FileEntry>,
     theme: &Theme,
 ) {
-    resp.context_menu(|ui| {
+    ui_menu::context_menu(&resp, theme).show(|ui| {
         let entry = entry.cloned();
-        menu_style_accent(ui, theme);
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(214.0);
         let base_dir = match &entry {
             Some(e) if e.is_dir => e.path.clone(),
             Some(e) => e
@@ -674,7 +679,7 @@ fn explorer_context_menu(
                 .unwrap_or_else(|| app.cwd()),
             None => app.cwd(),
         };
-        if menu_item(ui, "New File…", "").clicked() {
+        if ui_menu::item(ui, theme, Some(ci::NEW_FILE), "New File…", "", true).clicked() {
             expand_to(app, &base_dir);
             app.explorer_edit = Some(ExplorerEdit {
                 kind: ExplorerEditKind::NewFile,
@@ -683,7 +688,7 @@ fn explorer_context_menu(
             });
             ui.close();
         }
-        if menu_item(ui, "New Folder…", "").clicked() {
+        if ui_menu::item(ui, theme, Some(ci::NEW_FOLDER), "New Folder…", "", true).clicked() {
             expand_to(app, &base_dir);
             app.explorer_edit = Some(ExplorerEdit {
                 kind: ExplorerEditKind::NewFolder,
@@ -693,8 +698,8 @@ fn explorer_context_menu(
             ui.close();
         }
         if let Some(e) = &entry {
-            ui.separator();
-            if menu_item(ui, "Rename…", "F2").clicked() {
+            ui_menu::separator(ui, theme);
+            if ui_menu::item(ui, theme, Some(ci::EDIT), "Rename…", "F2", true).clicked() {
                 let text = e.name.clone();
                 app.explorer_edit = Some(ExplorerEdit {
                     kind: ExplorerEditKind::Rename,
@@ -703,12 +708,12 @@ fn explorer_context_menu(
                 });
                 ui.close();
             }
-            if menu_item(ui, "Delete", "").clicked() {
+            if ui_menu::danger_item(ui, theme, ci::TRASH, "Delete", true).clicked() {
                 app.confirm_delete = Some(e.path.clone());
                 ui.close();
             }
-            ui.separator();
-            if menu_item(ui, "Copy Path", "").clicked() {
+            ui_menu::separator(ui, theme);
+            if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Path", "", true).clicked() {
                 ui.ctx().copy_text(e.path.to_string_lossy().into_owned());
                 ui.close();
             }
@@ -717,21 +722,12 @@ fn explorer_context_menu(
                 .as_ref()
                 .map(|w| w.rel_path(&e.path))
                 .unwrap_or_default();
-            if menu_item(ui, "Copy Relative Path", "").clicked() {
+            if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Relative Path", "", true).clicked() {
                 ui.ctx().copy_text(rel);
                 ui.close();
             }
         }
     });
-}
-
-fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).size(13.0))
-            .shortcut_text(egui::RichText::new(shortcut).size(12.0))
-            .frame_when_inactive(false)
-            .min_size(egui::vec2(ui.available_width(), 22.0)),
-    )
 }
 
 fn show_outline(app: &mut OxideApp, ui: &mut egui::Ui) {
@@ -813,6 +809,334 @@ fn show_outline(app: &mut OxideApp, ui: &mut egui::Ui) {
     }
 }
 
+// ---------- Shared panel controls ----------
+
+fn panel_divider(ui: &mut egui::Ui, theme: &Theme) {
+    let (r, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.left(), r.center().y),
+            egui::pos2(r.right(), r.center().y),
+        ],
+        egui::Stroke::new(
+            1.0_f32,
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if theme.dark { 0.09 } else { 0.1 },
+            ),
+        ),
+    );
+}
+
+fn input_frame(theme: &Theme, focused: bool) -> egui::Frame {
+    let fill = if theme.dark {
+        crate::theme::mix(theme.sidebar, theme.bg, 0.55)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+    };
+    let stroke_col = if focused {
+        theme.accent
+    } else {
+        crate::theme::mix(theme.sidebar, theme.text, 0.14)
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, stroke_col))
+        .corner_radius(egui::CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(8, 0))
+}
+
+fn panel_text_input(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    id: impl std::hash::Hash,
+    value: &mut String,
+    hint: &str,
+    icon: Option<char>,
+    size: egui::Vec2,
+) -> egui::Response {
+    let focus_id = ui.id().with(("panel-in-focus", &id));
+    let focused = ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
+    let mut inner_resp: Option<egui::Response> = None;
+    input_frame(theme, focused).show(ui, |ui| {
+        let inner_w = (size.x - 16.0).max(24.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(inner_w, size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(inner_w, size.y));
+                ui.set_max_size(egui::vec2(inner_w, size.y));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(glyph) = icon {
+                    let (ir, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    icons::codicon(ui.painter(), ir.center(), glyph, 13.5, theme.dim);
+                }
+                let r = ui.add(
+                    egui::TextEdit::singleline(value)
+                        .frame(false)
+                        .hint_text(egui::RichText::new(hint).color(theme.dim).size(12.0))
+                        .font(egui::FontId::proportional(12.0))
+                        .text_color(theme.text)
+                        .margin(egui::Margin::symmetric(0, 0))
+                        .desired_width(ui.available_width()),
+                );
+                inner_resp = Some(r);
+            },
+        );
+    });
+    let resp = inner_resp.expect("input shown");
+    let has_focus = resp.has_focus();
+    ui.data_mut(|d| d.insert_temp(focus_id, has_focus));
+    resp
+}
+
+fn panel_button(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    icon: Option<char>,
+    size: egui::Vec2,
+    primary: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(size.x.max(24.0), size.y),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let p = ui.painter();
+    let (fill, border, fg) = if !enabled {
+        (
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if theme.dark { 0.05 } else { 0.04 },
+            ),
+            crate::theme::mix(theme.sidebar, theme.text, 0.06),
+            crate::theme::mix(theme.sidebar, theme.dim, 0.55),
+        )
+    } else if primary {
+        let base = if resp.is_pointer_button_down_on() {
+            crate::theme::mix(theme.accent, egui::Color32::BLACK, 0.14)
+        } else if resp.hovered() {
+            crate::theme::mix(theme.accent, theme.text, 0.1)
+        } else {
+            theme.accent
+        };
+        (base, base, ui_menu::ink_on(base))
+    } else {
+        let base = if resp.is_pointer_button_down_on() {
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if theme.dark { 0.13 } else { 0.1 },
+            )
+        } else if resp.hovered() {
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if theme.dark { 0.09 } else { 0.07 },
+            )
+        } else {
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if theme.dark { 0.055 } else { 0.035 },
+            )
+        };
+        (
+            base,
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if theme.dark { 0.14 } else { 0.13 },
+            ),
+            theme.text,
+        )
+    };
+    p.rect_filled(rect, 7.0, fill);
+    icons::rect_outline(p, rect, border, 1.0, 7.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        egui::FontId::proportional(12.0),
+        fg,
+    );
+    let icon_space = if icon.is_some() { 19.0 } else { 0.0 };
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width((rect.width() - 16.0 - icon_space).max(8.0));
+    let g = p.layout_job(job);
+    let content_w = icon_space + g.size().x;
+    let start_x = rect.center().x - content_w / 2.0;
+    if let Some(glyph) = icon {
+        icons::codicon(
+            p,
+            egui::pos2(start_x + 7.0, rect.center().y),
+            glyph,
+            13.5,
+            fg,
+        );
+    }
+    p.galley(
+        egui::pos2(start_x + icon_space, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+    resp
+}
+
+fn toggle_chip(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    tip: &str,
+    active: bool,
+) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::monospace(10.5),
+        if active { theme.accent } else { theme.dim },
+    );
+    let w = (g.size().x + 12.0).max(26.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    let p = ui.painter();
+    if active {
+        p.rect_filled(
+            rect,
+            5.0,
+            egui::Color32::from_rgba_unmultiplied(
+                theme.accent.r(),
+                theme.accent.g(),
+                theme.accent.b(),
+                if theme.dark { 46 } else { 32 },
+            ),
+        );
+        icons::rect_outline(
+            p,
+            rect,
+            egui::Color32::from_rgba_unmultiplied(
+                theme.accent.r(),
+                theme.accent.g(),
+                theme.accent.b(),
+                130,
+            ),
+            1.0,
+            5.0,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(
+            rect,
+            5.0,
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if theme.dark { 0.08 } else { 0.06 },
+            ),
+        );
+        icons::rect_outline(
+            p,
+            rect,
+            crate::theme::mix(theme.sidebar, theme.text, 0.12),
+            1.0,
+            5.0,
+        );
+    } else {
+        icons::rect_outline(
+            p,
+            rect,
+            crate::theme::mix(theme.sidebar, theme.text, 0.09),
+            1.0,
+            5.0,
+        );
+    }
+    p.galley(
+        egui::pos2(
+            rect.center().x - g.size().x / 2.0,
+            rect.center().y - g.size().y / 2.0,
+        ),
+        g,
+        if active {
+            theme.accent
+        } else if resp.hovered() {
+            theme.text
+        } else {
+            theme.dim
+        },
+    );
+    resp
+}
+
+fn panel_checkbox(ui: &mut egui::Ui, theme: &Theme, value: &mut bool, label: &str) -> bool {
+    let (row, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().min(148.0), 22.0),
+        egui::Sense::click(),
+    );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *value = !*value;
+    }
+    let p = ui.painter();
+    let box_r = egui::Rect::from_center_size(
+        egui::pos2(row.left() + 8.0, row.center().y),
+        egui::vec2(15.0, 15.0),
+    );
+    if *value {
+        p.rect_filled(box_r, 4.0, theme.accent);
+        icons::codicon(
+            p,
+            box_r.center(),
+            ci::CHECK,
+            11.0,
+            ui_menu::ink_on(theme.accent),
+        );
+    } else {
+        let fill = if theme.dark {
+            crate::theme::mix(theme.sidebar, theme.bg, 0.4)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+        };
+        p.rect_filled(box_r, 4.0, fill);
+        icons::rect_outline(
+            p,
+            box_r,
+            crate::theme::mix(
+                theme.sidebar,
+                theme.text,
+                if resp.hovered() { 0.28 } else { 0.18 },
+            ),
+            1.0,
+            4.0,
+        );
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        egui::FontId::proportional(11.5),
+        theme.text,
+    );
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width((row.right() - box_r.right() - 6.0).max(16.0));
+    let g = p.layout_job(job);
+    p.galley(
+        egui::pos2(box_r.right() + 7.0, row.center().y - g.size().y / 2.0),
+        g,
+        theme.text,
+    );
+    resp.clicked()
+}
+
 // ---------- Search ----------
 
 fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
@@ -821,27 +1145,32 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
         sidebar_top_bar(ui, &theme, "SEARCH", |_ui| {});
     }
     egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            // Query row with case/word/regex toggles inside the field.
-            let q = ui.add(
-                egui::TextEdit::singleline(&mut app.search_opts.query)
-                    .hint_text("Search")
-                    .desired_width(f32::INFINITY),
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 7.0);
+            let full_w = ui.available_width();
+
+            // Query field.
+            let q = panel_text_input(
+                ui,
+                &theme,
+                "search-query",
+                &mut app.search_opts.query,
+                "Search",
+                Some(ci::SEARCH),
+                egui::vec2(full_w, 30.0),
             );
             let mut fire = q.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            // Match flags + Search button aligned on one balanced row.
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for (flag, tip, on) in [
                     ("Aa", "Match Case", app.search_opts.case_sensitive),
                     ("ab|", "Match Whole Word", app.search_opts.whole_word),
                     (".*", "Use Regular Expression", app.search_opts.regex),
                 ] {
-                    let b = ui.add(
-                        egui::Button::new(egui::RichText::new(flag).size(11.0))
-                            .selected(on)
-                            .frame(true),
-                    );
-                    if b.clicked() {
+                    if toggle_chip(ui, &theme, flag, tip, on).clicked() {
                         match tip {
                             "Match Case" => {
                                 app.search_opts.case_sensitive = !app.search_opts.case_sensitive
@@ -853,47 +1182,81 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
                         }
                         fire = true;
                     }
-                    b.on_hover_text(tip);
                 }
-            });
-            ui.add(
-                egui::TextEdit::singleline(&mut app.search_opts.include)
-                    .hint_text("files to include (e.g. src/**,*.rs)")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut app.search_opts.exclude)
-                    .hint_text("files to exclude")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Search").clicked() || fire {
-                    app.run_search();
-                }
-                ui.checkbox(&mut app.search_opts.use_ignore_files, "use ignore files");
-                if app.search_running {
-                    ui.spinner();
-                }
-            });
-            ui.add_space(4.0);
-            // Replace row + explicit confirm.
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.replace_text)
-                        .hint_text("Replace")
-                        .desired_width(ui.available_width() - 110.0),
-                );
-                let n = app
-                    .search_results
-                    .as_ref()
-                    .map(|r| r.total_matches())
-                    .unwrap_or(0);
-                let blocked = app.search_running
-                    || app.search_error.is_some()
-                    || app.search_results.as_ref().is_some_and(|r| r.truncated);
-                if ui
-                    .add_enabled(n > 0 && !blocked, egui::Button::new("Replace All"))
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_w = 72.0_f32.min(ui.available_width());
+                    if app.search_running {
+                        ui.spinner();
+                    }
+                    if panel_button(
+                        ui,
+                        &theme,
+                        "Search",
+                        None,
+                        egui::vec2(btn_w, 24.0),
+                        true,
+                        true,
+                    )
                     .clicked()
+                        || fire
+                    {
+                        app.run_search();
+                    }
+                });
+            });
+
+            // Include / exclude filters.
+            panel_text_input(
+                ui,
+                &theme,
+                "search-include",
+                &mut app.search_opts.include,
+                "Files to include (e.g. src/**, *.rs)",
+                None,
+                egui::vec2(full_w, 28.0),
+            );
+            panel_text_input(
+                ui,
+                &theme,
+                "search-exclude",
+                &mut app.search_opts.exclude,
+                "Files to exclude",
+                None,
+                egui::vec2(full_w, 28.0),
+            );
+
+            // Replace row: perfectly matched 30px height and flush right edge.
+            let n = app
+                .search_results
+                .as_ref()
+                .map(|r| r.total_matches())
+                .unwrap_or(0);
+            let blocked = app.search_running
+                || app.search_error.is_some()
+                || app.search_results.as_ref().is_some_and(|r| r.truncated);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let btn_w = 82.0_f32.min(full_w * 0.42);
+                let input_w = (ui.available_width() - btn_w - 6.0).max(60.0);
+                panel_text_input(
+                    ui,
+                    &theme,
+                    "search-replace",
+                    &mut app.replace_text,
+                    "Replace",
+                    Some(ci::REPLACE),
+                    egui::vec2(input_w, 30.0),
+                );
+                if panel_button(
+                    ui,
+                    &theme,
+                    "Replace All",
+                    None,
+                    egui::vec2(btn_w, 30.0),
+                    false,
+                    n > 0 && !blocked,
+                )
+                .clicked()
                 {
                     app.replace_confirm = app
                         .search_results
@@ -901,13 +1264,21 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
                         .map(|r| (r, app.replace_text.clone()));
                 }
             });
-            ui.separator();
+
+            panel_checkbox(
+                ui,
+                &theme,
+                &mut app.search_opts.use_ignore_files,
+                "Use ignore files",
+            );
+
+            panel_divider(ui, &theme);
 
             let Some(res) = &app.search_results else {
                 ui.label(
-                    egui::RichText::new("Search files in the workspace.")
+                    egui::RichText::new("Search files in the workspace. Press Enter to run.")
                         .color(theme.dim)
-                        .size(12.0),
+                        .size(11.5),
                 );
                 return;
             };
@@ -941,17 +1312,18 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     let mut goto: Option<(std::path::PathBuf, usize, usize)> = None;
                     for f in &files {
                         let id = ui.make_persistent_id(("search-file", &f.path));
                         let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, true));
                         let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 22.0),
+                            egui::vec2(ui.available_width(), 24.0),
                             egui::Sense::click(),
                         );
                         let p = ui.painter_at(rect);
                         if resp.hovered() {
-                            p.rect_filled(rect, 0.0, theme.list_hover);
+                            p.rect_filled(rect, 5.0, theme.list_hover);
                         }
                         icons::codicon(
                             &p,
@@ -961,19 +1333,31 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
                             } else {
                                 ci::CHEVRON_RIGHT
                             },
-                            14.0,
-                            theme.text,
+                            13.0,
+                            theme.dim,
                         );
                         let name = f
                             .path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        p.text(
-                            egui::pos2(rect.left() + 18.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
+                        let ir = egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 24.0, rect.center().y),
+                            egui::vec2(13.0, 13.0),
+                        );
+                        icons::draw_file_icon(&p, ir, &name);
+                        let mut fjob = egui::text::LayoutJob::simple_singleline(
                             format!("{name} ({})", f.matches.len()),
                             egui::FontId::proportional(12.0),
+                            theme.text,
+                        );
+                        fjob.wrap = egui::text::TextWrapping::truncate_at_width(
+                            (rect.right() - ir.right() - 10.0).max(16.0),
+                        );
+                        let fg = p.layout_job(fjob);
+                        p.galley(
+                            egui::pos2(ir.right() + 6.0, rect.center().y - fg.size().y / 2.0),
+                            fg,
                             theme.text,
                         );
                         if resp.clicked() {
@@ -985,26 +1369,35 @@ fn show_search(app: &mut OxideApp, ui: &mut egui::Ui) {
                         }
                         for m in &f.matches {
                             let (r2, resp2) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 20.0),
+                                egui::vec2(ui.available_width(), 22.0),
                                 egui::Sense::click(),
                             );
                             let p2 = ui.painter_at(r2);
                             if resp2.hovered() {
-                                p2.rect_filled(r2, 0.0, theme.list_hover);
+                                p2.rect_filled(r2, 5.0, theme.list_hover);
                             }
-                            p2.text(
-                                egui::pos2(r2.left() + 26.0, r2.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &m.preview,
-                                egui::FontId::monospace(11.5),
+                            let loc = format!("{}:{}", m.line, m.column);
+                            let lg =
+                                p2.layout_no_wrap(loc, egui::FontId::monospace(10.5), theme.dim);
+                            let lx = r2.right() - lg.size().x - 6.0;
+                            p2.galley(
+                                egui::pos2(lx, r2.center().y - lg.size().y / 2.0),
+                                lg,
+                                theme.dim,
+                            );
+                            let mut pjob = egui::text::LayoutJob::simple_singleline(
+                                m.preview.clone(),
+                                egui::FontId::monospace(11.0),
                                 theme.text,
                             );
-                            p2.text(
-                                egui::pos2(r2.right() - 8.0, r2.center().y),
-                                egui::Align2::RIGHT_CENTER,
-                                format!("{}:{}", m.line, m.column),
-                                egui::FontId::monospace(11.0),
-                                theme.dim,
+                            pjob.wrap = egui::text::TextWrapping::truncate_at_width(
+                                (lx - (r2.left() + 26.0) - 8.0).max(16.0),
+                            );
+                            let pg = p2.layout_job(pjob);
+                            p2.galley(
+                                egui::pos2(r2.left() + 26.0, r2.center().y - pg.size().y / 2.0),
+                                pg,
+                                theme.text,
                             );
                             if resp2.clicked() {
                                 goto = Some((f.path.clone(), m.line, m.column));
@@ -1027,25 +1420,25 @@ fn show_debug(app: &mut OxideApp, ui: &mut egui::Ui) {
     egui::Frame::default()
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            ui.add_space(4.0);
-            let run_btn = ui.add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new(
-                    egui::RichText::new("Run and Debug")
-                        .color(egui::Color32::WHITE)
-                        .size(13.0),
-                )
-                .fill(theme.accent)
-                .corner_radius(2.0),
-            );
-            if run_btn.clicked() {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let w = ui.available_width();
+            if panel_button(
+                ui,
+                &theme,
+                "Run and Debug",
+                Some(ci::PLAY),
+                egui::vec2(w, 30.0),
+                true,
+                true,
+            )
+            .clicked()
+            {
                 app.run_cargo("run");
             }
-            ui.add_space(8.0);
             ui.label(
-                egui::RichText::new("To customize Run and Debug create a launch.json file.")
+                egui::RichText::new("To customize Run and Debug, create a launch.json file.")
                     .color(theme.dim)
-                    .size(12.0),
+                    .size(11.5),
             );
         });
 }
@@ -1063,50 +1456,212 @@ fn show_extensions(app: &mut OxideApp, ui: &mut egui::Ui) {
         });
     }
     egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut app.ext_search)
-                .hint_text("Search Loaded Extensions")
-                .desired_width(f32::INFINITY));
-            ui.add_space(8.0);
-            if ui.button("Load VSIX or Extension Folder…").clicked() {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
+            let full_w = ui.available_width();
+
+            panel_text_input(
+                ui,
+                &theme,
+                "ext-search",
+                &mut app.ext_search,
+                "Search loaded extensions",
+                Some(ci::SEARCH),
+                egui::vec2(full_w, 30.0),
+            );
+
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if panel_button(
+                ui,
+                &theme,
+                "Load VSIX or Extension…",
+                Some(ci::ADD),
+                egui::vec2(full_w, 30.0),
+                true,
+                true,
+            )
+            .on_hover_text("Load a local .vsix package or folder containing package.json")
+            .clicked()
+            {
                 app.show_add_extension = true;
             }
-            if ui.button("Import Compatible Packages from VS Code").clicked() {
+            if panel_button(
+                ui,
+                &theme,
+                "Import from VS Code",
+                Some(ci::CLOUD_DOWNLOAD),
+                egui::vec2(full_w, 30.0),
+                false,
+                true,
+            )
+            .on_hover_text("Import compatible JSON color themes and snippets from VS Code")
+            .clicked()
+            {
                 app.import_vscode_extensions();
             }
-            ui.label(egui::RichText::new("JSON color themes and basic snippets supported. JavaScript extension features require an extension host.").color(theme.dim).size(12.0));
+
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(
+                    "JSON color themes and basic snippets supported. JavaScript features require an extension host.",
+                )
+                .color(theme.dim)
+                .size(11.5),
+            );
             if let Some(error) = &app.extension_error {
                 ui.colored_label(theme.error, error);
             }
-            ui.separator();
+            panel_divider(ui, &theme);
+
             let query = app.ext_search.to_lowercase();
             let mut selected = None;
             let mut remove = None;
-            egui::ScrollArea::vertical().id_salt("ext-scroll").show(ui, |ui| {
-                for ext in &app.extensions {
-                    if !format!("{} {} {}", ext.display_name, ext.publisher, ext.description).to_lowercase().contains(&query) { continue; }
-                    ui.label(egui::RichText::new(&ext.display_name).strong().color(theme.text));
-                    ui.label(egui::RichText::new(format!("{} · {}", ext.publisher, ext.version)).size(11.0).color(theme.dim));
-                    ui.label(egui::RichText::new(&ext.description).size(12.0).color(theme.dim));
-                    if !ext.snippets.is_empty() { ui.label(format!("{} snippets · Ctrl+Space to insert", ext.snippets.len())); }
-                    for t in &ext.themes {
-                        if ui.selectable_label(app.extension_theme.as_ref() == Some(&t.id), &t.label).clicked() {
-                            selected = Some(t.id.clone());
+            egui::ScrollArea::vertical()
+                .id_salt("ext-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for ext in &app.extensions {
+                        if !format!("{} {} {}", ext.display_name, ext.publisher, ext.description)
+                            .to_lowercase()
+                            .contains(&query)
+                        {
+                            continue;
                         }
+                        egui::Frame::NONE
+                            .fill(crate::theme::mix(
+                                theme.sidebar,
+                                theme.text,
+                                if theme.dark { 0.045 } else { 0.03 },
+                            ))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                crate::theme::mix(theme.sidebar, theme.text, 0.09),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(
+                                    egui::RichText::new(&ext.display_name)
+                                        .strong()
+                                        .size(12.5)
+                                        .color(theme.text),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {}",
+                                        ext.publisher, ext.version
+                                    ))
+                                    .size(11.0)
+                                    .color(theme.dim),
+                                );
+                                if !ext.description.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&ext.description)
+                                            .size(11.5)
+                                            .color(theme.dim),
+                                    );
+                                }
+                                if !ext.snippets.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} snippets · Ctrl+Space to insert",
+                                            ext.snippets.len()
+                                        ))
+                                        .size(11.0)
+                                        .color(theme.dim),
+                                    );
+                                }
+                                for t in &ext.themes {
+                                    if ui
+                                        .selectable_label(
+                                            app.extension_theme.as_ref() == Some(&t.id),
+                                            &t.label,
+                                        )
+                                        .clicked()
+                                    {
+                                        selected = Some(t.id.clone());
+                                    }
+                                }
+                                if ext.needs_host {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Supported data loaded. Code features are unavailable.",
+                                        )
+                                        .color(theme.warning)
+                                        .size(11.0),
+                                    );
+                                }
+                                ui.add_space(2.0);
+                                if panel_button(
+                                    ui,
+                                    &theme,
+                                    "Remove",
+                                    Some(ci::TRASH),
+                                    egui::vec2(82.0, 24.0),
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    remove = Some(ext.id.clone());
+                                }
+                            });
                     }
-                    if ext.needs_host {
-                        ui.label(egui::RichText::new("Supported data loaded. Code features are unavailable.").color(theme.warning).size(11.0));
+                    if app.extensions.is_empty() {
+                        egui::Frame::NONE
+                            .fill(crate::theme::mix(
+                                theme.sidebar,
+                                theme.text,
+                                if theme.dark { 0.035 } else { 0.025 },
+                            ))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                crate::theme::mix(theme.sidebar, theme.text, 0.08),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    let (ir, _) = ui.allocate_exact_size(
+                                        egui::vec2(20.0, 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::codicon(
+                                        ui.painter(),
+                                        ir.center(),
+                                        ci::EXTENSIONS,
+                                        18.0,
+                                        theme.dim,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("No extensions loaded")
+                                            .size(12.0)
+                                            .color(theme.text),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Choose a local .vsix file or a folder containing package.json.",
+                                        )
+                                        .size(11.0)
+                                        .color(theme.dim),
+                                    );
+                                });
+                            });
                     }
-                    if ui.small_button("Remove").clicked() { remove = Some(ext.id.clone()); }
-                    ui.separator();
-                }
-                if app.extensions.is_empty() {
-                    ui.label(egui::RichText::new("No extensions loaded. Choose a local .vsix file or a folder containing package.json.").color(theme.dim));
-                }
-            });
-            if let Some(id) = selected { app.select_extension_theme(id); }
-            if let Some(id) = remove { app.remove_extension(&id); }
+                });
+            if let Some(id) = selected {
+                app.select_extension_theme(id);
+            }
+            if let Some(id) = remove {
+                app.remove_extension(&id);
+            }
         });
 }
 
@@ -1153,6 +1708,9 @@ fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
                     ui.label(egui::RichText::new("EDITOR").color(theme.dim).size(11.0));
                     let mut changed = ui
                         .checkbox(&mut app.gitlens_blame, "Git: Inline Blame")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut app.preview_editors, "Enable Preview Editors")
                         .changed();
                     changed |= ui
                         .checkbox(&mut app.minimap_enabled, "Editor Minimap")

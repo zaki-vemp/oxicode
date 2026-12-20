@@ -1,9 +1,10 @@
 //! Native Source Control view. Coordinates are logical pixels at 100% zoom.
 
-use crate::app::{menu_style_accent, OxideApp};
+use crate::app::OxideApp;
 use crate::git::{GitEntry, GitSnapshot};
 use crate::icons::{self, ci};
 use crate::theme::Theme;
+use crate::ui_menu;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Ui};
 
 mod graph;
@@ -20,6 +21,8 @@ struct View {
     graph_height: Option<f32>,
     hide_authors: bool,
     first_parent: bool,
+    expanded_commit: Option<String>,
+    compare_to_head: bool,
 }
 
 fn bold(size: f32) -> FontId {
@@ -133,21 +136,21 @@ pub(super) fn show(app: &mut OxideApp, ui: &mut Ui) {
         "Views and More Actions",
         theme,
     );
-    egui::Popup::menu(&more).show(|ui| {
-        menu_style_accent(ui, theme);
-        ui.set_min_width(156.0);
-        if ui
-            .selectable_label(!view.changes_closed, "Changes")
-            .clicked()
-        {
+    ui_menu::popup_menu_end(&more, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(196.0);
+        if ui_menu::check_item(ui, theme, !view.changes_closed, "Changes", "").clicked() {
             view.changes_closed = !view.changes_closed;
+            ui.close();
         }
-        if ui.selectable_label(!view.graph_closed, "Graph").clicked() {
+        if ui_menu::check_item(ui, theme, !view.graph_closed, "Graph", "").clicked() {
             view.graph_closed = !view.graph_closed;
+            ui.close();
         }
-        ui.separator();
-        if ui.button("Reset View Sizes").clicked() {
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(ui, theme, Some(ci::REFRESH), "Reset View Sizes", "", true).clicked() {
             view.graph_height = None;
+            ui.close();
         }
     });
     let mut area = ui.available_rect_before_wrap();
@@ -211,16 +214,18 @@ fn changes_view(
     section(ui, header, "Changes", &mut view.changes_closed, theme);
     let staged: Vec<_> = snap.staged().collect();
     let changed: Vec<_> = snap.changed().collect();
-    egui::Popup::menu(&more).show(|ui| {
+    ui_menu::popup_menu_end(&more, theme).show(|ui| {
         crate::git_menu::more_menu(app, ui, snap, theme);
-        ui.separator();
-        if ui.button("Collapse All").clicked() {
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(ui, theme, Some(ci::COLLAPSE_ALL), "Collapse All", "", true).clicked() {
             view.staged_closed = true;
             view.unstaged_closed = true;
+            ui.close();
         }
-        if ui.button("Expand All").clicked() {
+        if ui_menu::item(ui, theme, Some(ci::LIST_TREE), "Expand All", "", true).clicked() {
             view.staged_closed = false;
             view.unstaged_closed = false;
+            ui.close();
         }
     });
     if commit {
@@ -331,13 +336,16 @@ fn commit_editor(
             let (clicked, menu) = commit_button(ui, theme, message_id, app.git.action_pending());
             commit |= clicked;
             if let Some(menu) = menu {
-                egui::Popup::menu(&menu).show(|ui| {
-                    menu_style_accent(ui, theme);
-                    ui.set_min_width(170.0);
-                    crate::git_menu::commit_entries(app, ui, snap);
-                    ui.separator();
-                    if ui.button("Edit Commit Message").clicked() {
+                ui_menu::popup_menu_end(&menu, theme).show(|ui| {
+                    ui_menu::apply_style(ui, theme);
+                    ui.set_min_width(208.0);
+                    crate::git_menu::commit_entries(app, ui, snap, theme);
+                    ui_menu::separator(ui, theme);
+                    if ui_menu::item(ui, theme, Some(ci::EDIT), "Edit Commit Message", "", true)
+                        .clicked()
+                    {
                         ui.memory_mut(|m| m.request_focus(message_id));
+                        ui.close();
                     }
                 });
             }
@@ -529,7 +537,7 @@ fn file_row(
     let selected = app
         .git_diff
         .as_ref()
-        .is_some_and(|diff| diff.path == abs && diff.staged == staged);
+        .is_some_and(|diff| diff.labels.is_none() && diff.path == abs && diff.staged == staged);
     let hover = ui.rect_contains_pointer(r);
     if selected || hover {
         ui.painter().rect_filled(
@@ -606,26 +614,25 @@ fn file_row(
             .hline(left..=end, r.center().y, (1.0_f32, theme.text));
     }
     let mut open_diff = response.clicked();
-    response.context_menu(|ui| {
-        menu_style_accent(ui, theme);
-        ui.set_min_width(155.0);
-        if ui.button("Open Changes").clicked() {
+    ui_menu::context_menu(&response, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(196.0);
+        if ui_menu::item(ui, theme, Some(ci::DIFF), "Open Changes", "", true).clicked() {
             open_diff = true;
             ui.close();
         }
-        if ui
-            .add_enabled(can_open, egui::Button::new("Open File"))
-            .clicked()
-        {
+        if ui_menu::item(ui, theme, Some(ci::GO_TO_FILE), "Open File", "", can_open).clicked() {
             app.open_file(&abs);
             ui.close();
         }
-        ui.separator();
-        if ui.button(tip).clicked() {
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(ui, theme, Some(glyph), tip, "", true).clicked() {
             stage(app, snap, &[e], staged);
             ui.close();
         }
-        if discard && ui.button("Discard Changes").clicked() {
+        if discard
+            && ui_menu::danger_item(ui, theme, ci::DISCARD, "Discard Changes", true).clicked()
+        {
             app.confirm_discard = Some(e.path.clone());
             ui.close();
         }

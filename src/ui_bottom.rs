@@ -262,21 +262,22 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 {
                     app.pty.new_session();
                 }
-                ui.menu_button(
-                    egui::RichText::new(ci::CHEVRON_DOWN.to_string())
-                        .family(egui::FontFamily::Name("codicon".into()))
-                        .size(14.0),
-                    |ui| {
-                        let names: Vec<String> =
-                            app.pty.profiles.iter().map(|p| p.name.clone()).collect();
-                        for (i, name) in names.iter().enumerate() {
-                            if ui.button(name).clicked() {
-                                app.pty.new_session_with(i);
-                                ui.close();
-                            }
+                let profile_btn =
+                    icons::icon_button(ui, ci::CHEVRON_DOWN, "Launch Profile…", &theme);
+                crate::ui_menu::popup_menu_end(&profile_btn, &theme).show(|ui| {
+                    crate::ui_menu::apply_style(ui, &theme);
+                    ui.set_min_width(184.0);
+                    let names: Vec<String> =
+                        app.pty.profiles.iter().map(|p| p.name.clone()).collect();
+                    for (i, name) in names.iter().enumerate() {
+                        if crate::ui_menu::item(ui, &theme, Some(ci::TERMINAL), name, "", true)
+                            .clicked()
+                        {
+                            app.pty.new_session_with(i);
+                            ui.close();
                         }
-                    },
-                );
+                    }
+                });
             }
         });
 

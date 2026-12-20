@@ -289,7 +289,7 @@ pub fn bridge(app: &mut OxideApp, ctx: &egui::Context) {
                     theme.accent,
                     theme.ground(),
                 );
-                egui::Popup::menu(&mresp)
+                crate::ui_menu::popup_menu(&mresp, &theme)
                     .id(egui::Id::new("horizon-main-menu"))
                     .show(|ui| app.studio_menu(ui));
                 mresp
@@ -307,20 +307,31 @@ pub fn bridge(app: &mut OxideApp, ctx: &egui::Context) {
                     30.0,
                     12.5,
                 );
-                egui::Popup::menu(&project)
+                crate::ui_menu::popup_menu(&project, &theme)
                     .id(egui::Id::new("horizon-project-menu"))
                     .show(|ui| {
-                        crate::app::menu_style_accent(ui, &theme);
-                        ui.set_min_width(248.0);
-                        if ui.button("Open Folder…").clicked() {
+                        crate::ui_menu::apply_style(ui, &theme);
+                        ui.set_min_width(256.0);
+                        if crate::ui_menu::item(
+                            ui,
+                            &theme,
+                            Some(ci::FOLDER_OPENED),
+                            "Open Folder…",
+                            "",
+                            true,
+                        )
+                        .clicked()
+                        {
                             app.pick(Picker::Folder);
                             ui.close();
                         }
-                        if ui.button("Open File…").clicked() {
+                        if crate::ui_menu::item(ui, &theme, Some(ci::FILE), "Open File…", "", true)
+                            .clicked()
+                        {
                             app.pick(Picker::Files);
                             ui.close();
                         }
-                        ui.separator();
+                        crate::ui_menu::separator(ui, &theme);
                         app.recent_menu(ui);
                     });
                 project.on_hover_text("Switch project folder");
@@ -469,18 +480,20 @@ pub fn bridge(app: &mut OxideApp, ctx: &egui::Context) {
 
                     // Theme Swatch quick menu.
                     let swatch = theme_swatch_pill(ui, &theme);
-                    egui::Popup::menu(&swatch)
+                    crate::ui_menu::popup_menu_end(&swatch, &theme)
                         .id(egui::Id::new("horizon-theme-menu"))
                         .show(|ui| {
-                            crate::app::menu_style_accent(ui, &theme);
-                            ui.set_min_width(210.0);
+                            crate::ui_menu::apply_style(ui, &theme);
+                            ui.set_width(232.0);
                             egui::ScrollArea::vertical()
-                                .max_height(340.0)
+                                .max_height(360.0)
                                 .show(ui, |ui| {
                                     for (name, kind) in ThemeKind::all() {
                                         let on = app.extension_theme.is_none()
                                             && app.theme_kind == *kind;
-                                        if ui.selectable_label(on, *name).clicked() {
+                                        if crate::ui_menu::check_item(ui, &theme, on, name, "")
+                                            .clicked()
+                                        {
                                             app.select_theme(*kind);
                                             ui.close();
                                         }
@@ -641,11 +654,11 @@ fn cargo_run_split(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
     if main_resp.clicked() {
         app.run_cargo("run");
     }
-    egui::Popup::menu(&drop_resp)
+    crate::ui_menu::popup_menu_end(&drop_resp, theme)
         .id(egui::Id::new("horizon-cargo-menu"))
         .show(|ui| {
-            crate::app::menu_style_accent(ui, theme);
-            ui.set_min_width(168.0);
+            crate::ui_menu::apply_style(ui, theme);
+            ui.set_min_width(184.0);
             for (label, task) in [
                 ("cargo run", "run"),
                 ("cargo check", "check"),
@@ -654,7 +667,7 @@ fn cargo_run_split(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
                 ("cargo build", "build"),
                 ("cargo fmt --all", "fmt"),
             ] {
-                if ui.button(label).clicked() {
+                if crate::ui_menu::item(ui, theme, Some(ci::PLAY), label, "", true).clicked() {
                     app.run_cargo(task);
                     ui.close();
                 }
@@ -980,17 +993,25 @@ pub fn dock(app: &mut OxideApp, ctx: &egui::Context) {
 
                 // Quick Layout Switcher Pill (`Horizon ▾`).
                 let layout_resp = layout_switcher_pill(&mut rui, &theme, app.layout);
-                egui::Popup::menu(&layout_resp)
+                crate::ui_menu::popup_menu_end(&layout_resp, &theme)
                     .id(egui::Id::new("horizon-layout-menu"))
                     .show(|ui| {
-                        crate::app::menu_style_accent(ui, &theme);
-                        ui.set_min_width(188.0);
-                        for (layout, desc) in [
-                            (UiLayout::Horizon, "Horizon  ·  3-plane + Dock"),
-                            (UiLayout::Studio, "Studio  ·  Floating islands"),
-                            (UiLayout::Classic, "Classic  ·  VS Code"),
+                        crate::ui_menu::apply_style(ui, &theme);
+                        ui.set_min_width(244.0);
+                        for (layout, label, desc) in [
+                            (UiLayout::Horizon, "Horizon", "3-plane + Dock"),
+                            (UiLayout::Studio, "Studio", "Floating islands"),
+                            (UiLayout::Classic, "Classic", "VS Code"),
                         ] {
-                            if ui.selectable_label(app.layout == layout, desc).clicked() {
+                            if crate::ui_menu::check_item(
+                                ui,
+                                &theme,
+                                app.layout == layout,
+                                label,
+                                desc,
+                            )
+                            .clicked()
+                            {
                                 app.set_layout(layout);
                                 ui.close();
                             }
@@ -1352,7 +1373,8 @@ pub fn stage_header(app: &mut OxideApp, ui: &mut egui::Ui) {
     );
 
     let (line, col) = app.cursor;
-    let right_w = 248.0_f32.min(bar_rect.width() * 0.48);
+    let lock_w: f32 = if app.group_locked { 26.0 } else { 0.0 };
+    let right_w = (336.0 + lock_w).min(bar_rect.width() * 0.68);
     let right_rect = Rect::from_min_max(
         egui::pos2(bar_rect.right() - right_w, bar_rect.top()),
         bar_rect.max,
@@ -1362,18 +1384,20 @@ pub fn stage_header(app: &mut OxideApp, ui: &mut egui::Ui) {
         egui::pos2(right_rect.left() - 6.0, bar_rect.bottom()),
     );
 
-    // Left: scrollable sleek file pills.
+    // Left: scrollable sleek file pills. Use `top_down` outside ScrollArea so
+    // the scroll region fills `tabs_rect` instead of shifting downward.
     let mut tabs_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(tabs_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .layout(egui::Layout::top_down(egui::Align::Min)),
     );
+    tabs_ui.shrink_clip_rect(tabs_rect);
     egui::ScrollArea::horizontal()
         .id_salt("horizon-tabs-scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .auto_shrink([false, false])
         .show(&mut tabs_ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for tab in &tabs {
                     horizon_tab_pill(app, ui, tab, &theme);
@@ -1381,63 +1405,34 @@ pub fn stage_header(app: &mut OxideApp, ui: &mut egui::Ui) {
             });
         });
 
-    // Right: inline stage utilities.
+    // Right: unified VS Code / GitLens editor action strip + optional utilities.
+    let right_inner = right_rect.shrink2(Vec2::new(8.0, 0.0));
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(right_rect.shrink2(Vec2::new(8.0, 0.0)))
+            .max_rect(right_inner)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    right_ui.spacing_mut().item_spacing.x = 3.0;
+    right_ui.shrink_clip_rect(right_inner);
+    right_ui.spacing_mut().item_spacing.x = 2.0;
 
-    if stage_icon_btn(
-        &mut right_ui,
-        &theme,
-        ci::SPLIT_HORIZONTAL,
-        "Split Editor (Ctrl+\\)",
-        app.split_open,
-    )
-    .clicked()
-    {
-        app.split_open = !app.split_open;
-    }
-    if stage_icon_btn(
-        &mut right_ui,
-        &theme,
-        ci::DIFF,
-        "Diff vs Saved",
-        app.diff_mode,
-    )
-    .clicked()
-    {
-        app.diff_mode = !app.diff_mode;
-    }
-    if stage_icon_btn(
-        &mut right_ui,
-        &theme,
-        ci::GIT_COMMIT,
-        "Toggle Inline Git Blame",
-        app.gitlens_blame,
-    )
-    .clicked()
-    {
-        app.gitlens_blame = !app.gitlens_blame;
-        app.save_config();
-    }
-    if stage_icon_btn(
-        &mut right_ui,
-        &theme,
-        ci::LIST_FLAT,
-        "Toggle Minimap",
-        app.minimap_enabled,
-    )
-    .clicked()
+    crate::ui_editor::editor_actions_strip(app, &mut right_ui, &theme, 25.0);
+
+    if right_ui.available_width() > 30.0
+        && stage_icon_btn(
+            &mut right_ui,
+            &theme,
+            ci::LIST_FLAT,
+            "Toggle Minimap",
+            app.minimap_enabled,
+        )
+        .clicked()
     {
         app.minimap_enabled = !app.minimap_enabled;
         app.save_config();
     }
 
     // Cursor position jump chip (`Ln 42, Col 18`).
-    if right_ui.available_width() > 86.0
+    if right_ui.available_width() > 74.0
         && chip(
             &mut right_ui,
             &theme,
@@ -1489,11 +1484,21 @@ fn horizon_tab_pill(app: &mut OxideApp, ui: &mut egui::Ui, tab: &Path, theme: &T
         .is_some_and(|b| b.is_dirty());
     let selected = app.active.as_deref() == Some(tab);
 
-    let g = ui
-        .painter()
-        .layout_no_wrap(name.clone(), FontId::proportional(12.5), theme.text);
+    let is_preview = app.preview_tab.as_deref() == Some(tab);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &name,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(12.5),
+            color: theme.text,
+            italics: is_preview,
+            ..Default::default()
+        },
+    );
+    let g = ui.painter().layout_job(job);
     let w = 10.0 + 14.0 + 7.0 + g.size().x + 24.0;
-    let (slot, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+    let (slot, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
     let rect = Rect::from_center_size(slot.center(), Vec2::new(w, 28.0));
     let t = hover_t(ui, &resp);
     let on = active_t(ui, resp.id, selected);
@@ -1552,6 +1557,9 @@ fn horizon_tab_pill(app: &mut OxideApp, ui: &mut egui::Ui, tab: &Path, theme: &T
         app.close_tab(tab);
         return;
     }
+    if resp.double_clicked() {
+        app.pin_tab(tab);
+    }
     if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             if pos.x > r.right() - 24.0 {
@@ -1564,25 +1572,27 @@ fn horizon_tab_pill(app: &mut OxideApp, ui: &mut egui::Ui, tab: &Path, theme: &T
         app.diff_mode = false;
     }
     let tab_path = tab.to_path_buf();
-    resp.context_menu(|ui| {
-        crate::app::menu_style_accent(ui, theme);
-        if ui.button("Close").clicked() {
+    crate::ui_menu::context_menu(&resp, theme).show(|ui| {
+        crate::ui_menu::apply_style(ui, theme);
+        ui.set_min_width(204.0);
+        if crate::ui_menu::item(ui, theme, Some(ci::CLOSE), "Close", "", true).clicked() {
             app.close_tab(&tab_path);
             ui.close();
         }
-        if ui.button("Close Others").clicked() {
+        if crate::ui_menu::item(ui, theme, None, "Close Others", "", true).clicked() {
             app.close_others(&tab_path);
             ui.close();
         }
-        if ui.button("Close to the Right").clicked() {
+        if crate::ui_menu::item(ui, theme, None, "Close to the Right", "", true).clicked() {
             app.close_to_right(&tab_path);
             ui.close();
         }
-        if ui.button("Close Saved").clicked() {
+        if crate::ui_menu::item(ui, theme, None, "Close Saved", "", true).clicked() {
             app.close_saved();
             ui.close();
         }
-        if ui.button("Close All").clicked() {
+        crate::ui_menu::separator(ui, theme);
+        if crate::ui_menu::item(ui, theme, Some(ci::CLEAR_ALL), "Close All", "", true).clicked() {
             app.close_all();
             ui.close();
         }
@@ -1650,11 +1660,13 @@ pub fn file_context_ribbon(app: &mut OxideApp, ui: &mut egui::Ui) {
         Stroke::new(1.0_f32, with_alpha(theme.text, 0.05)),
     );
 
+    let row_inner = rect.shrink2(Vec2::new(12.0, 0.0));
     let mut row_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(Vec2::new(12.0, 0.0)))
+            .max_rect(row_inner)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    row_ui.shrink_clip_rect(row_inner);
     row_ui.spacing_mut().item_spacing.x = 6.0;
 
     // Path + active enclosing symbol.

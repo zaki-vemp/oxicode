@@ -80,6 +80,12 @@ const MENUS: &[(&str, &[Entry])] = &[
                 a.close_diff();
                 a.close_all();
             }),
+            chord(
+                "Close Saved Editors",
+                Mods::NONE,
+                Key::U,
+                OxideApp::close_saved,
+            ),
             chord("Close Folder", Mods::NONE, Key::F, OxideApp::close_folder),
             Separator,
             key("Exit", CMD, Key::Q, |a| {
@@ -125,6 +131,9 @@ const MENUS: &[(&str, &[Entry])] = &[
                 a.intellisense.completion_requested = true
             }),
             item("Insert Snippet…", |a| a.show_snippets = true),
+            item("Surgical Timespan Un-Patch…", |a| {
+                crate::ui_patch::open(a, crate::ui_patch::PatchSource::Local)
+            }),
             Separator,
             item("Copy Path", |a| a.copy_path(false)),
             item("Copy Relative Path", |a| a.copy_path(true)),
@@ -253,6 +262,66 @@ const MENUS: &[(&str, &[Entry])] = &[
     ),
 ];
 
+fn top_menu_icon(name: &str) -> Option<char> {
+    Some(match name {
+        "File" => ci::FILE,
+        "Edit" => ci::EDIT,
+        "Selection" => ci::LIST_FLAT,
+        "View" => ci::LAYOUT_SIDEBAR_LEFT,
+        "Go" => ci::ARROW_RIGHT,
+        "Run" => ci::PLAY,
+        "Terminal" => ci::TERMINAL,
+        "Help" => ci::INFO,
+        _ => return None,
+    })
+}
+
+fn menu_item_icon(label: &str) -> Option<char> {
+    Some(match label {
+        "New File…" => ci::NEW_FILE,
+        "New Folder…" => ci::NEW_FOLDER,
+        "New Rust Project…" => ci::FILE_CODE,
+        "Open File…" => ci::FILE,
+        "Open Folder…" => ci::FOLDER_OPENED,
+        "Settings" => ci::SETTINGS_GEAR,
+        "Close Editor" | "Close All Editors" | "Close Folder" | "Exit" => ci::CLOSE,
+        "Undo" => ci::DISCARD,
+        "Find" | "Find in Files" | "Search" => ci::SEARCH,
+        "Replace" => ci::REPLACE,
+        "Copy" | "Copy Path" | "Copy Relative Path" => ci::COPY,
+        "Insert Snippet…" => ci::SYMBOL_SNIPPET,
+        "Trigger Suggest" => ci::LIGHTBULB,
+        "Command Palette…" | "Show All Commands" => ci::SYMBOL_EVENT,
+        "Explorer" => ci::FILES,
+        "Source Control" => ci::SOURCE_CONTROL,
+        "Run and Debug" => ci::DEBUG_ALT,
+        "Extensions" => ci::EXTENSIONS,
+        "Problems" => ci::WARNING,
+        "Output" => ci::LIST_FLAT,
+        "Terminal" | "New Terminal" => ci::TERMINAL,
+        "Toggle Primary Side Bar" => ci::LAYOUT_SIDEBAR_LEFT,
+        "Toggle Panel" => ci::LAYOUT_PANEL,
+        "Split Editor Right" | "Split Terminal" => ci::SPLIT_HORIZONTAL,
+        "Toggle Diff vs Saved" => ci::DIFF,
+        "Clear Terminal" => ci::CLEAR_ALL,
+        "Kill Terminal" => ci::TRASH,
+        "Previous Editor" => ci::ARROW_LEFT,
+        "Next Editor" => ci::ARROW_RIGHT,
+        "Go to File…" => ci::GO_TO_FILE,
+        "Go to Symbol in Editor…" => ci::SYMBOL_STRUCT,
+        "Go to Definition" => ci::SYMBOL_METHOD,
+        "Restart Language Server" => ci::REFRESH,
+        "Run Without Debugging"
+        | "Run cargo check"
+        | "Run cargo build"
+        | "Run cargo test"
+        | "Run cargo clippy"
+        | "Run Build Task" => ci::PLAY,
+        "About OxideCode" => ci::INFO,
+        _ => return None,
+    })
+}
+
 fn shortcut(key: Key, modifiers: Mods, chord: bool) -> Option<&'static Entry> {
     MENUS.iter().flat_map(|(_, items)| *items).find(|item| {
         let binding = match item {
@@ -370,6 +439,7 @@ impl OxideApp {
             | "Run cargo build"
             | "Run cargo test"
             | "Run cargo clippy"
+            | "Surgical Timespan Un-Patch…"
             | "Run Build Task" => self.workspace.is_some(),
             "Copy Path" | "Copy Relative Path" | "Restart Language Server" => self.active.is_some(),
             "Close Editor" | "Close All Editors" => {
@@ -405,7 +475,7 @@ impl OxideApp {
             buttons.push(response);
         }
         for ((name, items), button) in MENUS.iter().zip(buttons) {
-            Popup::menu(&button)
+            crate::ui_menu::popup_menu(&button, &self.theme)
                 .id(id(name))
                 .show(|ui| self.menu_entries(ui, items));
         }
@@ -413,50 +483,89 @@ impl OxideApp {
 
     /// The rows of one menu, shared by the menu bar and the Studio menu.
     fn menu_entries(&mut self, ui: &mut Ui, items: &[Entry]) {
-        menu_style_accent(ui, &self.theme);
-        ui.set_min_width(308.0);
-        ui.spacing_mut().interact_size.y = 23.0;
-        ui.spacing_mut().button_padding.x = 18.0;
-        ui.spacing_mut().item_spacing.y = 1.0;
+        let theme = self.theme.clone();
+        crate::ui_menu::apply_style(ui, &theme);
+        ui.set_min_width(220.0);
         for entry in items {
             match entry {
                 Separator => {
-                    ui.separator();
+                    crate::ui_menu::separator(ui, &theme);
                 }
                 Recent => {
-                    ui.menu_button("Open Recent", |ui| self.recent_menu(ui));
+                    crate::ui_menu::submenu(
+                        ui,
+                        &theme,
+                        Some(ci::FOLDER_OPENED),
+                        "Open Recent",
+                        |ui| self.recent_menu(ui),
+                    );
                 }
                 Layouts => {
-                    ui.menu_button("Layout", |ui| {
-                        menu_style_accent(ui, &self.theme);
-                        for (layout, label) in [
-                            (crate::studio::UiLayout::Horizon, "Horizon (3-Plane + Dock)"),
-                            (crate::studio::UiLayout::Studio, "Studio (Floating Islands)"),
-                            (crate::studio::UiLayout::Classic, "Classic (VS Code)"),
-                        ] {
-                            if ui.selectable_label(self.layout == layout, label).clicked() {
-                                self.set_layout(layout);
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-                Themes => {
-                    ui.menu_button("Color Theme", |ui| {
-                        menu_style_accent(ui, &self.theme);
-                        for (name, kind) in ThemeKind::all() {
-                            if ui
-                                .selectable_label(
-                                    self.extension_theme.is_none() && self.theme_kind == *kind,
-                                    *name,
+                    crate::ui_menu::submenu(
+                        ui,
+                        &theme,
+                        Some(ci::LAYOUT_SIDEBAR_LEFT),
+                        "Layout",
+                        |ui| {
+                            ui.set_min_width(248.0);
+                            for (layout, label, detail) in [
+                                (
+                                    crate::studio::UiLayout::Horizon,
+                                    "Horizon",
+                                    "3-Plane + Dock",
+                                ),
+                                (
+                                    crate::studio::UiLayout::Studio,
+                                    "Studio",
+                                    "Floating Islands",
+                                ),
+                                (crate::studio::UiLayout::Classic, "Classic", "VS Code"),
+                            ] {
+                                if crate::ui_menu::check_item(
+                                    ui,
+                                    &theme,
+                                    self.layout == layout,
+                                    label,
+                                    detail,
                                 )
                                 .clicked()
-                            {
-                                self.select_theme(*kind);
-                                ui.close();
+                                {
+                                    self.set_layout(layout);
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
+                }
+                Themes => {
+                    crate::ui_menu::submenu(
+                        ui,
+                        &theme,
+                        Some(ci::SYMBOL_COLOR),
+                        "Color Theme",
+                        |ui| {
+                            ui.set_width(236.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(380.0)
+                                .show(ui, |ui| {
+                                    for (name, kind) in ThemeKind::all() {
+                                        if crate::ui_menu::check_item(
+                                            ui,
+                                            &theme,
+                                            self.extension_theme.is_none()
+                                                && self.theme_kind == *kind,
+                                            name,
+                                            "",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.select_theme(*kind);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        },
+                    );
                 }
                 Item(label, binding, action) => {
                     let keys = match binding {
@@ -468,15 +577,20 @@ impl OxideApp {
                             ui.ctx().format_shortcut(k)
                         ),
                         Binding::None => String::new(),
-                    };
-                    let button = egui::Button::new(*label).shortcut_text(
-                        keys.replace("Comma", ",")
-                            .replace("Backtick", "`")
-                            .replace("Backslash", "\\"),
-                    );
-                    if ui
-                        .add_enabled(self.command_enabled(label), button)
-                        .clicked()
+                    }
+                    .replace("Comma", ",")
+                    .replace("Backtick", "`")
+                    .replace("Backslash", "\\");
+                    let icon = menu_item_icon(label);
+                    if crate::ui_menu::item(
+                        ui,
+                        &theme,
+                        icon,
+                        label,
+                        &keys,
+                        self.command_enabled(label),
+                    )
+                    .clicked()
                     {
                         ui.close();
                         self.menu_action = Some(*action);
@@ -487,14 +601,15 @@ impl OxideApp {
         }
     }
 
-    /// Studio header menu: every top-level menu as a submenu of one button.
+    /// Studio/Horizon header menu: every top-level menu as a submenu of one button.
     pub(crate) fn studio_menu(&mut self, ui: &mut Ui) {
-        menu_style_accent(ui, &self.theme);
-        ui.set_min_width(180.0);
-        ui.spacing_mut().interact_size.y = 26.0;
-        ui.spacing_mut().button_padding.x = 12.0;
+        let theme = self.theme.clone();
+        crate::ui_menu::apply_style(ui, &theme);
+        ui.set_min_width(188.0);
         for (name, items) in MENUS {
-            ui.menu_button(*name, |ui| self.menu_entries(ui, items));
+            crate::ui_menu::submenu(ui, &theme, top_menu_icon(name), name, |ui| {
+                self.menu_entries(ui, items)
+            });
         }
     }
 
@@ -515,7 +630,7 @@ impl OxideApp {
         }
     }
 
-    fn show_activity(&mut self, activity: Activity) {
+    pub(crate) fn show_activity(&mut self, activity: Activity) {
         if self.layout.is_horizon() && activity == Activity::Git {
             self.inspector_tab = crate::horizon::InspectorTab::Git;
             self.inspector_open = true;
@@ -582,7 +697,7 @@ impl OxideApp {
         self.refresh_file_list();
     }
 
-    fn close_diff(&mut self) {
+    pub(crate) fn close_diff(&mut self) {
         self.git_diff = None;
         self.git.cancel_diff();
     }
