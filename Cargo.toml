@@ -33,6 +33,7 @@ csv = "1.4"
 calamine = "0.26"
 quick-xml = "0.41"
 libc = "0.2"
+arboard = { version = "3.7", default-features = false }
 
 [profile.release]
 lto = true

@@ -6,9 +6,11 @@
 //! inspect thinking, tool calls, inline diffs, and Accept or Reject changes.
 
 pub mod cli_bridge;
+pub mod context;
+pub mod options;
 pub mod protocol;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -19,7 +21,9 @@ use serde_json::{json, Value};
 
 use crate::diff::{self, DiffRow, DiffTag};
 
-use self::cli_bridge::{BridgeEvent, CliDialect, CliTurn};
+use self::cli_bridge::{BridgeEvent, CliDialect, CliRunOptions, CliTurn};
+use self::context::ContextItem;
+use self::options::{AgentOptions, OptionCategory, OptionSetter};
 use self::protocol::{
     AcpDiffContent, AcpIncoming, AcpPermissionOption, AcpPlanEntry, AcpProcess, AcpSessionUpdate,
 };
@@ -149,17 +153,46 @@ pub struct AgentOverride {
     pub prefer_acp_adapter: bool,
 }
 
+/// Per-agent persisted model, reasoning effort, and mode preferences.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentPrefs {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+impl AgentPrefs {
+    pub fn get(&self, cat: OptionCategory) -> Option<&str> {
+        match cat {
+            OptionCategory::Model => self.model.as_deref(),
+            OptionCategory::Effort => self.effort.as_deref(),
+            OptionCategory::Mode => self.mode.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, cat: OptionCategory, value: Option<String>) {
+        match cat {
+            OptionCategory::Model => self.model = value,
+            OptionCategory::Effort => self.effort = value,
+            OptionCategory::Mode => self.mode = value,
+        }
+    }
+}
+
 /// Persisted settings for the Agent ACP harness.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentSettings {
     #[serde(default)]
     pub selected: AgentKind,
     #[serde(default = "default_true")]
-    pub auto_approve_tools: bool,
-    #[serde(default = "default_true")]
     pub include_active_file: bool,
     #[serde(default)]
     pub overrides: HashMap<String, AgentOverride>,
+    #[serde(default)]
+    pub prefs: HashMap<String, AgentPrefs>,
 }
 
 fn default_true() -> bool {
@@ -170,11 +203,40 @@ impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             selected: AgentKind::Claude,
-            auto_approve_tools: true,
             include_active_file: true,
             overrides: HashMap::new(),
+            prefs: HashMap::new(),
         }
     }
+}
+
+/// Which upward composer / header popup is currently open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerPopup {
+    Agent,
+    Mode,
+    Model,
+    Context,
+    More,
+}
+
+/// Modal state for adding or editing a custom / pasted text context chip.
+#[derive(Clone, Debug, Default)]
+pub struct CustomDialog {
+    pub title: String,
+    pub text: String,
+    /// When `Some(idx)`, saving replaces `harness.context[idx]`.
+    pub editing: Option<usize>,
+}
+
+/// Transient UI state owned by the Agent harness.
+#[derive(Clone, Debug, Default)]
+pub struct AgentUiState {
+    pub open_popup: Option<ComposerPopup>,
+    pub popup_query: String,
+    pub custom_dialog: Option<CustomDialog>,
+    pub settings_open: bool,
+    pub log_open: bool,
 }
 
 /// Resolved executable and transport for one agent on this machine.
@@ -360,6 +422,7 @@ pub struct ChatMessage {
     pub id: u64,
     pub role: MessageRole,
     pub agent: AgentKind,
+    pub model_label: Option<String>,
     pub parts: Vec<TurnPart>,
     pub attached_files: Vec<String>,
     pub in_progress: bool,
@@ -597,6 +660,18 @@ struct ActiveAcp {
     process: AcpProcess,
     rpc_state: AcpRpcState,
     queued_prompt: Option<String>,
+    pending_setters: HashMap<i64, (OptionCategory, String)>,
+}
+
+impl ActiveAcp {
+    fn session_id(&self) -> Option<&str> {
+        match &self.rpc_state {
+            AcpRpcState::Ready { session_id, .. } | AcpRpcState::Prompting { session_id, .. } => {
+                Some(session_id.as_str())
+            }
+            AcpRpcState::Initializing { .. } | AcpRpcState::CreatingSession { .. } => None,
+        }
+    }
 }
 
 struct ActiveCli {
@@ -612,11 +687,9 @@ pub struct AcpHarness {
     pub messages: Vec<ChatMessage>,
     pub changes: Vec<FileChange>,
     pub input: String,
-    pub attached_files: Vec<PathBuf>,
-    pub show_settings: bool,
-    pub show_logs: bool,
-    pub show_attach_picker: bool,
-    pub attach_query: String,
+    pub context: Vec<ContextItem>,
+    pub ui: AgentUiState,
+    pub notice: Option<String>,
     pub logs: VecDeque<String>,
     pub scroll_to_bottom: bool,
     pub review_expanded: bool,
@@ -628,6 +701,8 @@ pub struct AcpHarness {
     active_cli: Option<ActiveCli>,
     cli_sessions: HashMap<AgentKind, String>,
     baseline: Option<WorkspaceBaseline>,
+    options: HashMap<AgentKind, AgentOptions>,
+    auto_connect_tried: HashSet<AgentKind>,
 }
 
 impl AcpHarness {
@@ -639,11 +714,9 @@ impl AcpHarness {
             messages: Vec::new(),
             changes: Vec::new(),
             input: String::new(),
-            attached_files: Vec::new(),
-            show_settings: false,
-            show_logs: false,
-            show_attach_picker: false,
-            attach_query: String::new(),
+            context: Vec::new(),
+            ui: AgentUiState::default(),
+            notice: None,
             logs: VecDeque::new(),
             scroll_to_bottom: false,
             review_expanded: false,
@@ -655,6 +728,8 @@ impl AcpHarness {
             active_cli: None,
             cli_sessions: HashMap::new(),
             baseline: None,
+            options: HashMap::new(),
+            auto_connect_tried: HashSet::new(),
         };
         harness.refresh_detection();
         harness
@@ -667,6 +742,7 @@ impl AcpHarness {
         self.cwd = cwd;
         self.disconnect();
         self.cli_sessions.clear();
+        self.auto_connect_tried.clear();
         self.refresh_detection();
     }
 
@@ -675,7 +751,214 @@ impl AcpHarness {
             .iter()
             .map(|&kind| detect_agent(kind, &self.cwd, self.override_for(kind)))
             .collect();
+        self.populate_static_options();
         self.sync_idle_connection_state();
+    }
+
+    fn populate_static_options(&mut self) {
+        let codex_home = codex_home_dir();
+        let detected = self.detected.clone();
+        for det in detected {
+            match det.transport {
+                AgentTransport::AcpStdio => {
+                    // Drop any stale CLI-flag options if the user switched to an ACP adapter.
+                    let was_cli = self.options.get(&det.kind).is_some_and(|o| {
+                        o.model
+                            .as_ref()
+                            .is_some_and(|c| c.setter == OptionSetter::CliFlag)
+                            || o.mode
+                                .as_ref()
+                                .is_some_and(|c| c.setter == OptionSetter::CliFlag)
+                    });
+                    if was_cli {
+                        self.options.remove(&det.kind);
+                    }
+                }
+                AgentTransport::CliStream(CliDialect::ClaudeStreamJson) => {
+                    let mut opts = options::claude_static_options();
+                    self.apply_saved_prefs_to_static(det.kind, &mut opts);
+                    self.options.insert(det.kind, opts);
+                }
+                AgentTransport::CliStream(CliDialect::CodexExecJson) => {
+                    let mut opts = match codex_home.as_deref() {
+                        Some(home) => options::codex_static_options(home),
+                        None => options::codex_static_options(Path::new("")),
+                    };
+                    if let Some(saved_model) = self
+                        .settings
+                        .prefs
+                        .get(det.kind.id())
+                        .and_then(|p| p.model.as_deref())
+                    {
+                        if let Some(home) = codex_home.as_deref() {
+                            if let Some(eff) = opts.effort.as_mut() {
+                                eff.items = options::codex_efforts_for(home, saved_model);
+                            }
+                        }
+                    }
+                    self.apply_saved_prefs_to_static(det.kind, &mut opts);
+                    self.options.insert(det.kind, opts);
+                }
+                AgentTransport::CliStream(CliDialect::DevinCli) => {
+                    self.options.insert(det.kind, AgentOptions::default());
+                }
+            }
+        }
+    }
+
+    fn apply_saved_prefs_to_static(&self, kind: AgentKind, opts: &mut AgentOptions) {
+        let Some(prefs) = self.settings.prefs.get(kind.id()) else {
+            return;
+        };
+        for cat in [
+            OptionCategory::Model,
+            OptionCategory::Effort,
+            OptionCategory::Mode,
+        ] {
+            if let (Some(saved), Some(cat_opts)) = (prefs.get(cat), opts.category_mut(cat).as_mut())
+            {
+                if cat_opts.items.iter().any(|it| it.value == saved) {
+                    cat_opts.current = Some(saved.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn options_for(&self, kind: AgentKind) -> Option<&AgentOptions> {
+        self.options.get(&kind)
+    }
+
+    /// Return the currently effective value for `cat` on `kind`.
+    pub fn effective(&self, kind: AgentKind, cat: OptionCategory) -> Option<String> {
+        if let Some(cat_opts) = self.options.get(&kind).and_then(|o| o.category(cat)) {
+            if cat_opts.setter == OptionSetter::CliFlag {
+                if let Some(saved) = self.settings.prefs.get(kind.id()).and_then(|p| p.get(cat)) {
+                    if cat_opts.items.iter().any(|it| it.value == saved) {
+                        return Some(saved.to_string());
+                    }
+                }
+                return cat_opts.current.clone();
+            }
+            // For live ACP sessions, trust the server-reported current value.
+            if let Some(cur) = cat_opts.current.as_ref() {
+                return Some(cur.clone());
+            }
+        }
+        self.settings
+            .prefs
+            .get(kind.id())
+            .and_then(|p| p.get(cat))
+            .map(str::to_string)
+    }
+
+    /// Return the human-readable display name for the effective value of `cat`.
+    pub fn effective_display(&self, kind: AgentKind, cat: OptionCategory) -> Option<String> {
+        let val = self.effective(kind, cat)?;
+        let cat_opts = self.options.get(&kind)?.category(cat)?;
+        Some(cat_opts.display_name(&val))
+    }
+
+    /// True while an ACP agent is connecting and has not yet advertised options.
+    pub fn options_loading(&self, kind: AgentKind) -> bool {
+        let is_acp = self
+            .detected_for(kind)
+            .is_some_and(|d| d.available() && d.transport == AgentTransport::AcpStdio);
+        if !is_acp {
+            return false;
+        }
+        let empty = self.options.get(&kind).is_none_or(AgentOptions::is_empty);
+        empty
+            && (matches!(self.connection, ConnectionState::Connecting)
+                || self.active_acp.as_ref().is_some_and(|a| a.kind == kind))
+    }
+
+    /// Persist a model, effort, or mode choice and apply it to any live ACP session.
+    pub fn set_pref(&mut self, kind: AgentKind, cat: OptionCategory, value: String) {
+        self.notice = None;
+        let is_cli = self
+            .detected_for(kind)
+            .is_some_and(|d| matches!(d.transport, AgentTransport::CliStream(_)));
+        self.settings
+            .prefs
+            .entry(kind.id().to_string())
+            .or_default()
+            .set(cat, Some(value.clone()));
+
+        if cat == OptionCategory::Model && kind == AgentKind::Codex && is_cli {
+            let new_efforts = codex_home_dir()
+                .map(|home| options::codex_efforts_for(&home, &value))
+                .unwrap_or_else(|| options::codex_efforts_for(Path::new(""), &value));
+            let saved_effort = self
+                .settings
+                .prefs
+                .get(kind.id())
+                .and_then(|p| p.effort.clone());
+            let still_valid = saved_effort
+                .as_deref()
+                .is_some_and(|e| new_efforts.iter().any(|it| it.value == e));
+            if let Some(opts) = self.options.get_mut(&kind) {
+                if let Some(eff) = opts.effort.as_mut() {
+                    eff.items = new_efforts;
+                    if !still_valid {
+                        eff.current = Some(String::new());
+                    }
+                }
+            }
+            if !still_valid {
+                if let Some(p) = self.settings.prefs.get_mut(kind.id()) {
+                    p.effort = None;
+                }
+            }
+        }
+
+        if let Some(cat_opts) = self
+            .options
+            .get_mut(&kind)
+            .and_then(|o| o.category_mut(cat).as_mut())
+        {
+            if cat_opts.setter == OptionSetter::CliFlag {
+                cat_opts.current = Some(value);
+                return;
+            }
+            let setter = cat_opts.setter.clone();
+            if self
+                .active_acp
+                .as_ref()
+                .is_some_and(|a| a.kind == kind && a.session_id().is_some())
+            {
+                if let Some(acp) = self.active_acp.as_mut() {
+                    send_setter(acp, &setter, cat, &value);
+                }
+            }
+        }
+    }
+
+    /// Auto-connect the selected ACP agent once so models, effort, and modes load.
+    pub fn ensure_connected(&mut self) {
+        let kind = self.settings.selected;
+        if self.active_acp.as_ref().is_some_and(|a| a.kind == kind) {
+            return;
+        }
+        if self.auto_connect_tried.contains(&kind) {
+            return;
+        }
+        let should_connect = self
+            .detected_for(kind)
+            .is_some_and(|d| d.available() && d.transport == AgentTransport::AcpStdio);
+        if should_connect {
+            self.auto_connect_tried.insert(kind);
+            self.connect_now();
+        }
+    }
+
+    /// Force a clean disconnect, redetect, and reconnect for the active agent.
+    pub fn reconnect(&mut self) {
+        let kind = self.settings.selected;
+        self.notice = None;
+        self.auto_connect_tried.remove(&kind);
+        self.disconnect();
+        self.refresh_detection();
+        self.connect_now();
     }
 
     pub fn override_for(&self, kind: AgentKind) -> Option<&AgentOverride> {
@@ -735,10 +1018,13 @@ impl AcpHarness {
 
     pub fn select_agent(&mut self, kind: AgentKind) {
         if self.settings.selected == kind {
+            self.auto_connect_tried.remove(&kind);
             return;
         }
         self.cancel_turn();
         self.disconnect();
+        self.notice = None;
+        self.auto_connect_tried.remove(&kind);
         self.settings.selected = kind;
         self.sync_idle_connection_state();
         self.push_log(format!("Switched agent to {}", kind.name()));
@@ -748,7 +1034,8 @@ impl AcpHarness {
         self.cancel_turn();
         self.messages.clear();
         self.changes.clear();
-        self.attached_files.clear();
+        self.context.clear();
+        self.notice = None;
         self.baseline = None;
         self.cli_sessions.remove(&self.settings.selected);
         // Reset persistent ACP session so the agent starts with clean context.
@@ -758,6 +1045,7 @@ impl AcpHarness {
                 let new_id = acp
                     .process
                     .request("session/new", protocol::session_new_params(&acp.cwd));
+                acp.pending_setters.clear();
                 acp.rpc_state = AcpRpcState::CreatingSession {
                     new_id,
                     server_label: label,
@@ -825,7 +1113,7 @@ impl AcpHarness {
         open_buffers: &[(PathBuf, String)],
     ) {
         let trimmed = prompt_text.trim().to_string();
-        if trimmed.is_empty() || self.is_busy() {
+        if (trimmed.is_empty() && self.context.is_empty()) || self.is_busy() {
             return;
         }
         let kind = self.settings.selected;
@@ -839,35 +1127,25 @@ impl AcpHarness {
             return;
         }
 
-        // Build attached file labels + context header for the agent prompt.
+        // Build attached chip labels + structured prompt body.
         let mut attached_labels = Vec::new();
-        let mut full_prompt = String::new();
-        let mut context_blocks = Vec::new();
-
-        if self.settings.include_active_file {
-            if let Some((path, rel, line)) = active_file {
+        let active_ctx = if self.settings.include_active_file {
+            active_file.as_ref().map(|(_, rel, line)| {
                 attached_labels.push(format!("{rel}:{line}"));
-                context_blocks.push(format!("Active editor file: `{rel}` (cursor line {line})"));
-                let _ = path;
-            }
+                (rel.as_str(), *line)
+            })
+        } else {
+            None
+        };
+        for item in &self.context {
+            attached_labels.push(item.label());
         }
-        for path in &self.attached_files {
-            let rel = rel_display(&self.cwd, path);
-            if !attached_labels.iter().any(|l| l.starts_with(&rel)) {
-                attached_labels.push(rel.clone());
-                context_blocks.push(format!("Attached context file: `{rel}`"));
-            }
-        }
-        if !context_blocks.is_empty() {
-            full_prompt.push_str("[Workspace context]\n");
-            for line in &context_blocks {
-                full_prompt.push_str("- ");
-                full_prompt.push_str(line);
-                full_prompt.push('\n');
-            }
-            full_prompt.push('\n');
-        }
-        full_prompt.push_str(&trimmed);
+        let full_prompt = context::build_prompt(&trimmed, active_ctx, &self.context);
+        self.context.clear();
+
+        let model_label = self
+            .effective_display(kind, OptionCategory::Model)
+            .filter(|s| !s.is_empty());
 
         // Capture workspace baseline before the agent touches anything.
         self.baseline = Some(WorkspaceBaseline::capture(&self.cwd, open_buffers));
@@ -878,6 +1156,7 @@ impl AcpHarness {
             id: user_id,
             role: MessageRole::User,
             agent: kind,
+            model_label: None,
             parts: vec![TurnPart::Markdown { text: trimmed }],
             attached_files: attached_labels,
             in_progress: false,
@@ -888,6 +1167,7 @@ impl AcpHarness {
             id: asst_id,
             role: MessageRole::Assistant,
             agent: kind,
+            model_label,
             parts: Vec::new(),
             attached_files: Vec::new(),
             in_progress: true,
@@ -945,6 +1225,11 @@ impl AcpHarness {
                 };
                 let resume = self.cli_sessions.get(&kind).cloned();
                 let path_env = augmented_path(&self.cwd);
+                let run = CliRunOptions {
+                    model: self.effective(kind, OptionCategory::Model),
+                    effort: self.effective(kind, OptionCategory::Effort),
+                    mode: self.effective(kind, OptionCategory::Mode),
+                };
                 self.push_log(format!(
                     "Spawning {} CLI ({})",
                     kind.name(),
@@ -958,7 +1243,7 @@ impl AcpHarness {
                     Some(path_env.as_os_str()),
                     &full_prompt,
                     resume.as_deref(),
-                    self.settings.auto_approve_tools,
+                    &run,
                     self.ctx.clone(),
                 ) {
                     Ok(turn) => {
@@ -1124,17 +1409,21 @@ impl AcpHarness {
             return;
         }
         let kind = self.settings.selected;
+        let model_label = self
+            .effective_display(kind, OptionCategory::Model)
+            .filter(|s| !s.is_empty());
         let user_id = self.alloc_msg_id();
         self.messages.push(ChatMessage {
             id: user_id,
             role: MessageRole::User,
             agent: kind,
+            model_label: None,
             parts: vec![TurnPart::Markdown {
                 text:
                     "Add retry backoff to the HTTP client and guard against empty workspace paths."
                         .into(),
             }],
-            attached_files: vec!["src/client.rs:42".into()],
+            attached_files: vec!["src/client.rs:42".into(), "Pasted text · 12 lines".into()],
             in_progress: false,
             error: None,
         });
@@ -1179,6 +1468,7 @@ impl AcpHarness {
             id: asst_id,
             role: MessageRole::Assistant,
             agent: kind,
+            model_label,
             parts: vec![
                 TurnPart::Thinking {
                     text: "Checked `src/client.rs` and `src/workspace.rs`. Transient network errors should retry with exponential backoff (120ms, 240ms) without blocking forever, and `resolve` should reject empty paths early before touching the filesystem."
@@ -1220,6 +1510,29 @@ impl AcpHarness {
         self.connection = ConnectionState::Ready {
             server_label: format!("{} ACP", kind.name()),
         };
+        if self.context.is_empty() {
+            self.context.push(ContextItem::File {
+                path: self.cwd.join("src/client.rs"),
+                rel: "src/client.rs".into(),
+            });
+            self.context.push(ContextItem::Pasted {
+                text: [
+                    "thread 'http::tests::retries_503' panicked at src/client.rs:42:9:",
+                    "assertion `left == right` failed",
+                    "  left: Err(Timeout)",
+                    " right: Ok(200)",
+                    "stack backtrace:",
+                    "   0: rust_begin_unwind",
+                    "   1: core::panicking::assert_failed",
+                    "   2: client::send_request (src/client.rs:42)",
+                    "   3: http::tests::retries_503 (src/client.rs:118)",
+                    "   4: test::__rust_begin_short_backtrace",
+                    "note: run with `RUST_BACKTRACE=1` for a backtrace",
+                    "test http::tests::retries_503 ... FAILED",
+                ]
+                .join("\n"),
+            });
+        }
     }
 
     // ---------- internal ACP & CLI polling ----------
@@ -1253,6 +1566,7 @@ impl AcpHarness {
                     process,
                     rpc_state: AcpRpcState::Initializing { init_id },
                     queued_prompt: initial_prompt,
+                    pending_setters: HashMap::new(),
                 });
                 self.connection = ConnectionState::Connecting;
             }
@@ -1350,6 +1664,45 @@ impl AcpHarness {
     }
 
     fn handle_acp_response(&mut self, id: i64, value: &Value, effect: &mut PollEffect) {
+        // Handle option setter responses before generic RPC errors so a rejected
+        // model/effort/mode switch never aborts an active turn.
+        let pending_setter = self.active_acp.as_mut().and_then(|acp| {
+            acp.pending_setters
+                .remove(&id)
+                .map(|entry| (acp.kind, entry))
+        });
+        if let Some((kind, (cat, value_sent))) = pending_setter {
+            if let Some(err) = value.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request rejected")
+                    .to_string();
+                self.push_log(format!("[set {} error] {msg}", cat.label()));
+                self.notice = Some(format!("Could not switch {}: {msg}", cat.label()));
+                let prev = self
+                    .options
+                    .get(&kind)
+                    .and_then(|o| o.category(cat))
+                    .and_then(|c| c.current.clone());
+                if let Some(prefs) = self.settings.prefs.get_mut(kind.id()) {
+                    prefs.set(cat, prev);
+                }
+            } else {
+                let result = value.get("result").unwrap_or(&Value::Null);
+                if result.get("configOptions").is_some() {
+                    self.merge_acp_config_options(kind, result);
+                } else if let Some(cat_opts) = self
+                    .options
+                    .get_mut(&kind)
+                    .and_then(|o| o.category_mut(cat).as_mut())
+                {
+                    cat_opts.current = Some(value_sent);
+                }
+            }
+            return;
+        }
+
         if let Some(err) = value.get("error") {
             let msg = err
                 .get("message")
@@ -1383,7 +1736,7 @@ impl AcpHarness {
         }
 
         let result = value.get("result").unwrap_or(&Value::Null);
-        let mut next_action: Option<(String, String, Option<String>)> = None;
+        let mut next_action: Option<(AgentKind, String, String, Option<String>)> = None;
         let mut prompt_finished = false;
         let mut ready_label: Option<String> = None;
 
@@ -1427,7 +1780,7 @@ impl AcpHarness {
                         .to_string();
                     let label = server_label.clone();
                     let queued = acp.queued_prompt.take();
-                    next_action = Some((session_id, label, queued));
+                    next_action = Some((acp.kind, session_id, label, queued));
                 }
                 AcpRpcState::Prompting {
                     session_id,
@@ -1447,10 +1800,40 @@ impl AcpHarness {
             }
         }
 
-        if let Some((session_id, server_label, queued)) = next_action {
+        if let Some((kind, session_id, server_label, queued)) = next_action {
+            let parsed_opts = options::parse_acp_session_options(result);
+            self.options.insert(kind, parsed_opts.clone());
             self.push_log(format!("ACP session ready ({session_id})"));
-            if let Some(prompt) = queued {
-                if let Some(acp) = self.active_acp.as_mut() {
+
+            // Collect saved prefs to apply BEFORE any queued prompt is sent.
+            let mut to_apply = Vec::new();
+            if let Some(prefs) = self.settings.prefs.get(kind.id()) {
+                for cat in [
+                    OptionCategory::Model,
+                    OptionCategory::Effort,
+                    OptionCategory::Mode,
+                ] {
+                    if let (Some(saved), Some(cat_opts)) =
+                        (prefs.get(cat), parsed_opts.category(cat))
+                    {
+                        if cat_opts.items.iter().any(|it| it.value == saved)
+                            && cat_opts.current.as_deref() != Some(saved)
+                        {
+                            to_apply.push((cat_opts.setter.clone(), cat, saved.to_string()));
+                        }
+                    }
+                }
+            }
+
+            if let Some(acp) = self.active_acp.as_mut() {
+                acp.rpc_state = AcpRpcState::Ready {
+                    session_id: session_id.clone(),
+                    server_label: server_label.clone(),
+                };
+                for (setter, cat, val) in to_apply {
+                    send_setter(acp, &setter, cat, &val);
+                }
+                if let Some(prompt) = queued {
                     let prompt_id = acp.process.request(
                         "session/prompt",
                         protocol::session_prompt_params(&session_id, &prompt),
@@ -1461,13 +1844,9 @@ impl AcpHarness {
                         server_label,
                     };
                     self.connection = ConnectionState::Running;
+                } else {
+                    self.connection = ConnectionState::Ready { server_label };
                 }
-            } else if let Some(acp) = self.active_acp.as_mut() {
-                acp.rpc_state = AcpRpcState::Ready {
-                    session_id,
-                    server_label: server_label.clone(),
-                };
-                self.connection = ConnectionState::Ready { server_label };
             }
         }
 
@@ -1479,6 +1858,20 @@ impl AcpHarness {
                     server_label: label,
                 };
             }
+        }
+    }
+
+    fn merge_acp_config_options(&mut self, kind: AgentKind, payload: &Value) {
+        let parsed = options::parse_acp_session_options(payload);
+        let entry = self.options.entry(kind).or_default();
+        if let Some(m) = parsed.model {
+            entry.model = Some(m);
+        }
+        if let Some(e) = parsed.effort {
+            entry.effort = Some(e);
+        }
+        if let Some(md) = parsed.mode {
+            entry.mode = Some(md);
         }
     }
 
@@ -1563,21 +1956,6 @@ impl AcpHarness {
             }
             "session/request_permission" => {
                 let (title, detail, options) = protocol::parse_permission_request(params);
-                if self.settings.auto_approve_tools {
-                    let chosen = options
-                        .iter()
-                        .find(|o| o.kind.starts_with("allow"))
-                        .or_else(|| options.first())
-                        .map(|o| o.option_id.clone());
-                    if let (Some(acp), Some(opt_id)) = (self.active_acp.as_ref(), chosen) {
-                        acp.process.respond(
-                            rpc_id,
-                            json!({ "outcome": { "outcome": "selected", "optionId": opt_id } }),
-                        );
-                        self.push_log(format!("Auto-approved: {title}"));
-                        return;
-                    }
-                }
                 if let Some(msg) = self.active_assistant_mut() {
                     msg.parts.push(TurnPart::Permission {
                         rpc_id,
@@ -1671,6 +2049,16 @@ impl AcpHarness {
             }
             AcpSessionUpdate::ModeChanged(mode) => {
                 self.push_log(format!("Agent mode: {mode}"));
+                if let Some(kind) = self.active_acp.as_ref().map(|a| a.kind) {
+                    if let Some(md) = self.options.get_mut(&kind).and_then(|o| o.mode.as_mut()) {
+                        md.current = Some(mode);
+                    }
+                }
+            }
+            AcpSessionUpdate::ConfigOptions(payload) => {
+                if let Some(kind) = self.active_acp.as_ref().map(|a| a.kind) {
+                    self.merge_acp_config_options(kind, &payload);
+                }
             }
             AcpSessionUpdate::Ignored => {}
         }
@@ -2098,6 +2486,44 @@ impl AcpHarness {
         }
         self.logs.push_back(line);
     }
+}
+
+fn send_setter(acp: &mut ActiveAcp, setter: &OptionSetter, cat: OptionCategory, value: &str) {
+    let Some(session_id) = acp.session_id().map(str::to_string) else {
+        return;
+    };
+    let rpc_id = match setter {
+        OptionSetter::ConfigOption(config_id) => acp.process.request(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": config_id,
+                "value": value,
+            }),
+        ),
+        OptionSetter::SetModel => acp.process.request(
+            "session/set_model",
+            json!({
+                "sessionId": session_id,
+                "modelId": value,
+            }),
+        ),
+        OptionSetter::SetMode => acp.process.request(
+            "session/set_mode",
+            json!({
+                "sessionId": session_id,
+                "modeId": value,
+            }),
+        ),
+        OptionSetter::CliFlag => return,
+    };
+    acp.pending_setters.insert(rpc_id, (cat, value.to_string()));
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".codex")))
 }
 
 // ---------- Binary Discovery & Path Utilities ----------
@@ -2613,5 +3039,159 @@ for line in sys.stdin:
 
         harness.disconnect();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_acp_applies_saved_mode_pref_before_prompt() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxide-acp-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("events.log");
+
+        let mock_script = dir.join("mock_opts.py");
+        std::fs::write(
+            &mock_script,
+            format!(
+                r#"import sys, json
+log_path = {log_path:?}
+def record(s):
+    with open(log_path, "a") as f:
+        f.write(s + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{
+            "protocolVersion": 1,
+            "agentInfo": {{"name": "MockOpts", "version": "1.0"}}
+        }}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{
+            "sessionId": "sess_opts",
+            "configOptions": [
+                {{
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "m1",
+                    "options": [{{"value": "m1", "name": "Model 1"}}]
+                }},
+                {{
+                    "id": "mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [
+                        {{"value": "default", "name": "Default"}},
+                        {{"value": "plan", "name": "Plan"}}
+                    ]
+                }}
+            ]
+        }}}})
+    elif method == "session/set_config_option":
+        p = msg["params"]
+        record(f"set:{{p['configId']}}={{p['value']}}")
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}})
+    elif method == "session/prompt":
+        record("prompt")
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}})
+"#,
+                log_path = log_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let mut settings = AgentSettings {
+            selected: AgentKind::Antigravity,
+            ..Default::default()
+        };
+        settings.overrides.insert(
+            AgentKind::Antigravity.id().into(),
+            AgentOverride {
+                command: format!("python3 {}", mock_script.display()),
+                prefer_acp_adapter: false,
+            },
+        );
+        settings.prefs.insert(
+            AgentKind::Antigravity.id().into(),
+            AgentPrefs {
+                mode: Some("plan".into()),
+                ..Default::default()
+            },
+        );
+        let mut harness = AcpHarness::new(egui::Context::default(), dir.clone(), settings);
+        harness.send_prompt("Plan this".into(), None, &[]);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while harness.is_busy() {
+            harness.poll();
+            assert!(Instant::now() < deadline, "timed out waiting for mock ACP");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let events = std::fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = events.lines().collect();
+        assert_eq!(lines, vec!["set:mode=plan", "prompt"]);
+        assert_eq!(
+            harness
+                .options_for(AgentKind::Antigravity)
+                .and_then(|o| o.mode.as_ref())
+                .and_then(|m| m.current.as_deref()),
+            Some("plan")
+        );
+
+        harness.disconnect();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_agy_lists_models_and_modes() {
+        let cwd = std::env::current_dir().unwrap();
+        let settings = AgentSettings {
+            selected: AgentKind::Antigravity,
+            ..Default::default()
+        };
+        let mut harness = AcpHarness::new(egui::Context::default(), cwd, settings);
+        harness.ensure_connected();
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            harness.poll();
+            if let Some(opts) = harness.options_for(AgentKind::Antigravity) {
+                let has_model = opts.model.as_ref().is_some_and(|c| !c.items.is_empty());
+                let has_mode = opts.mode.as_ref().is_some_and(|c| !c.items.is_empty());
+                let has_effort = opts.effort.as_ref().is_some_and(|c| !c.items.is_empty());
+                if has_model && has_mode && has_effort {
+                    println!(
+                        "agy models={} modes={} efforts={}",
+                        opts.model.as_ref().unwrap().items.len(),
+                        opts.mode.as_ref().unwrap().items.len(),
+                        opts.effort.as_ref().unwrap().items.len()
+                    );
+                    harness.disconnect();
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for agy options; state={:?} logs={:?}",
+                harness.connection,
+                harness.logs
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }

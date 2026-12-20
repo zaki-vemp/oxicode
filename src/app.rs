@@ -248,6 +248,9 @@ impl OxideApp {
             || self.show_snippets
             || self.unsaved_action.is_some()
             || self.find.open
+            || self.agent.ui.custom_dialog.is_some()
+            || self.agent.ui.settings_open
+            || self.agent.ui.log_open
     }
 
     fn selected_theme_colors(&self) -> Theme {
@@ -637,6 +640,43 @@ impl OxideApp {
         }
         if std::env::var_os("OXIDE_AGENT_MAX").is_some() {
             app.toggle_agent_maximized();
+        }
+        if let Ok(popup_env) = std::env::var("OXIDE_AGENT_POPUP") {
+            app.agent.ui.open_popup = match popup_env.trim().to_ascii_lowercase().as_str() {
+                "agent" => Some(crate::acp::ComposerPopup::Agent),
+                "mode" => Some(crate::acp::ComposerPopup::Mode),
+                "model" => Some(crate::acp::ComposerPopup::Model),
+                "context" => {
+                    if app.file_list.is_empty() {
+                        app.refresh_file_list();
+                    }
+                    Some(crate::acp::ComposerPopup::Context)
+                }
+                "more" => Some(crate::acp::ComposerPopup::More),
+                _ => None,
+            };
+        }
+        if let Ok(dlg_env) = std::env::var("OXIDE_AGENT_DIALOG") {
+            match dlg_env.trim().to_ascii_lowercase().as_str() {
+                "custom" => {
+                    app.agent.ui.custom_dialog = Some(crate::acp::CustomDialog {
+                        title: "Error log".into(),
+                        text: [
+                            "error[E0308]: mismatched types",
+                            "  --> src/client.rs:42:12",
+                            "   |",
+                            "42 |     return Ok(resp.body);",
+                            "   |            ^^^^^^^^^^^^^ expected Result<String, Error>",
+                            "note: retry backoff expects transient 503 responses only",
+                        ]
+                        .join("\n"),
+                        editing: None,
+                    });
+                }
+                "settings" => app.agent.ui.settings_open = true,
+                "log" => app.agent.ui.log_open = true,
+                _ => {}
+            }
         }
 
         theme::apply(
@@ -3652,6 +3692,10 @@ impl eframe::App for OxideApp {
             self.unsaved_action = None;
             self.show_snippets = false;
             self.find.open = false;
+            self.agent.ui.open_popup = None;
+            self.agent.ui.custom_dialog = None;
+            self.agent.ui.settings_open = false;
+            self.agent.ui.log_open = false;
         }
         self.handle_shortcuts(ctx);
         self.terminal.poll();
@@ -3978,6 +4022,7 @@ impl eframe::App for OxideApp {
         }
         self.show_palette(ctx);
         self.show_dialogs(ctx);
+        crate::ui_agent::show_dialogs(self, ctx);
         if self.picker_task.is_some() {
             egui::Modal::new(egui::Id::new("native-picker"))
                 .frame(egui::Frame::NONE)
@@ -4010,7 +4055,16 @@ impl eframe::App for OxideApp {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 self.quit_confirmed = true;
-            } else if !*requested && start.elapsed() > std::time::Duration::from_secs(2) {
+            } else if !*requested
+                && start.elapsed()
+                    > std::time::Duration::from_secs_f32(
+                        std::env::var("OXIDE_CAPTURE_DELAY")
+                            .ok()
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .unwrap_or(2.0),
+                    )
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 *requested = true;
             }

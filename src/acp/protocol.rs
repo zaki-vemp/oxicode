@@ -74,6 +74,7 @@ pub enum AcpSessionUpdate {
     },
     Plan(Vec<AcpPlanEntry>),
     ModeChanged(String),
+    ConfigOptions(Value),
     Ignored,
 }
 
@@ -487,6 +488,15 @@ pub fn parse_session_update(params: &Value) -> AcpSessionUpdate {
                 .and_then(Value::as_str)
             {
                 AcpSessionUpdate::ModeChanged(mode.to_string())
+            } else {
+                AcpSessionUpdate::Ignored
+            }
+        }
+        "config_option_update" => {
+            if update.get("configOptions").is_some() {
+                AcpSessionUpdate::ConfigOptions(update.clone())
+            } else if params.get("configOptions").is_some() {
+                AcpSessionUpdate::ConfigOptions(params.clone())
             } else {
                 AcpSessionUpdate::Ignored
             }

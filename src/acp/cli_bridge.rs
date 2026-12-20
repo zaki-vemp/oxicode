@@ -56,6 +56,92 @@ pub struct CliTurn {
     pub rx: Receiver<BridgeEvent>,
 }
 
+/// Per-turn model, reasoning effort, and mode flags for direct CLI bridges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliRunOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+}
+
+impl CliRunOptions {
+    fn clean(opt: &Option<String>) -> Option<&str> {
+        opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+/// Build CLI arguments for Claude Code `stream-json` mode.
+pub fn claude_args(
+    run: &CliRunOptions,
+    resume_session: Option<&str>,
+    extra_args: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--include-partial-messages".into(),
+    ];
+    let mode = CliRunOptions::clean(&run.mode).unwrap_or("acceptEdits");
+    args.push("--permission-mode".into());
+    args.push(mode.to_string());
+    if let Some(model) = CliRunOptions::clean(&run.model) {
+        args.push("--model".into());
+        args.push(model.to_string());
+    }
+    if let Some(effort) = CliRunOptions::clean(&run.effort) {
+        args.push("--effort".into());
+        args.push(effort.to_string());
+    }
+    if let Some(session_id) = resume_session.filter(|s| !s.is_empty()) {
+        args.push("--resume".into());
+        args.push(session_id.to_string());
+    }
+    args.extend(extra_args.iter().cloned());
+    args
+}
+
+/// Build CLI arguments for Codex `exec --json` / `exec resume` mode.
+pub fn codex_args(
+    run: &CliRunOptions,
+    resume_session: Option<&str>,
+    cwd: &Path,
+    extra_args: &[String],
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(thread_id) = resume_session.filter(|s| !s.is_empty()) {
+        args.extend(["exec", "resume", thread_id, "--json"].map(String::from));
+    } else {
+        args.extend(["exec", "--json", "-C"].map(String::from));
+        args.push(cwd.to_string_lossy().into_owned());
+    }
+    match CliRunOptions::clean(&run.mode) {
+        Some("read-only") => {
+            args.push("-c".into());
+            args.push("sandbox_mode=\"read-only\"".into());
+        }
+        Some("full-access") => {
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
+        }
+        _ => {
+            args.push("-c".into());
+            args.push("sandbox_mode=\"workspace-write\"".into());
+        }
+    }
+    if let Some(model) = CliRunOptions::clean(&run.model) {
+        args.push("-m".into());
+        args.push(model.to_string());
+    }
+    if let Some(effort) = CliRunOptions::clean(&run.effort) {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort=\"{effort}\""));
+    }
+    args.extend(extra_args.iter().cloned());
+    args.push("-".into());
+    args
+}
+
 impl CliTurn {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
@@ -66,7 +152,7 @@ impl CliTurn {
         path_env: Option<&OsStr>,
         prompt: &str,
         resume_session: Option<&str>,
-        auto_approve: bool,
+        run: &CliRunOptions,
         ctx: egui::Context,
     ) -> std::io::Result<Self> {
         let mut command = Command::new(program);
@@ -87,32 +173,10 @@ impl CliTurn {
         let mut pipe_prompt_stdin = true;
         match dialect {
             CliDialect::ClaudeStreamJson => {
-                command.args([
-                    "-p",
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                    "--include-partial-messages",
-                ]);
-                if auto_approve {
-                    command.args(["--permission-mode", "acceptEdits"]);
-                }
-                if let Some(session_id) = resume_session {
-                    if !session_id.is_empty() {
-                        command.args(["--resume", session_id]);
-                    }
-                }
-                command.args(extra_args);
+                command.args(claude_args(run, resume_session, extra_args));
             }
             CliDialect::CodexExecJson => {
-                if let Some(thread_id) = resume_session.filter(|s| !s.is_empty()) {
-                    command.args(["exec", "resume", thread_id, "--json"]);
-                } else {
-                    command.args(["exec", "--json", "--sandbox", "workspace-write"]);
-                }
-                command.args(["--cd", &cwd.to_string_lossy()]);
-                command.args(extra_args);
-                command.arg("-");
+                command.args(codex_args(run, resume_session, cwd, extra_args));
             }
             CliDialect::DevinCli => {
                 pipe_prompt_stdin = false;
@@ -715,5 +779,87 @@ mod tests {
             r#"{"type":"item.completed","item":{"id":"fc1","type":"file_change","status":"completed","changes":[{"path":"src/app.rs","kind":"modified"}]}}"#,
         );
         assert!(e4.contains(&BridgeEvent::FileTouched("src/app.rs".into())));
+    }
+
+    #[test]
+    fn builds_claude_and_codex_cli_flags() {
+        let run = CliRunOptions {
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            mode: Some("plan".into()),
+        };
+        let c_args = claude_args(&run, Some("sess_1"), &["--debug".into()]);
+        assert_eq!(
+            c_args,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--permission-mode",
+                "plan",
+                "--model",
+                "opus",
+                "--effort",
+                "high",
+                "--resume",
+                "sess_1",
+                "--debug",
+            ]
+        );
+
+        let empty_run = CliRunOptions {
+            model: Some(String::new()),
+            effort: None,
+            mode: None,
+        };
+        let default_claude = claude_args(&empty_run, None, &[]);
+        assert!(default_claude
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "acceptEdits"]));
+        assert!(!default_claude.iter().any(|a| a == "--model"));
+        assert!(!default_claude.iter().any(|a| a == "--effort"));
+
+        let x_run = CliRunOptions {
+            model: Some("gpt-6-luna".into()),
+            effort: Some("xhigh".into()),
+            mode: Some("full-access".into()),
+        };
+        let new_codex = codex_args(&x_run, None, Path::new("/repo"), &[]);
+        assert_eq!(
+            new_codex,
+            vec![
+                "exec",
+                "--json",
+                "-C",
+                "/repo",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-m",
+                "gpt-6-luna",
+                "-c",
+                "model_reasoning_effort=\"xhigh\"",
+                "-",
+            ]
+        );
+
+        let ro_run = CliRunOptions {
+            model: None,
+            effort: None,
+            mode: Some("read-only".into()),
+        };
+        let resume_codex = codex_args(&ro_run, Some("thr_7"), Path::new("/repo"), &[]);
+        assert_eq!(
+            resume_codex,
+            vec![
+                "exec",
+                "resume",
+                "thr_7",
+                "--json",
+                "-c",
+                "sandbox_mode=\"read-only\"",
+                "-",
+            ]
+        );
     }
 }

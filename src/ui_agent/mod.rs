@@ -3,10 +3,16 @@
 //! Renders inside Horizon's Right Live Inspector as the `Agent` tab, and as a
 //! dedicated right-side panel/island in Classic and Studio layouts. Supports:
 //! - Switching between Claude, Antigravity, Codex, OpenCode, and Devin CLI
+//! - Real model, reasoning effort, and execution mode selection per agent
+//! - Structured context attachments (files, editor selection, pasted text, notes)
 //! - Live streaming Thinking blocks, Tool Calls, Plans, and Permission prompts
-//! - Syntax-highlighted Markdown + fenced code blocks
 //! - Inline file change diff cards with per-file and bulk Accept / Reject
-//! - One-click handoff to OxideCode's center side-by-side Diff View
+//! - Modal dialogs for custom context, agent settings, and protocol log
+
+mod composer;
+mod dialogs;
+
+pub use dialogs::show_dialogs;
 
 use std::path::{Path, PathBuf};
 
@@ -14,9 +20,10 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Rect, Response, Sense, Stroke, Vec2,
 };
 
+use crate::acp::options::OptionCategory;
 use crate::acp::{
-    AgentKind, AppliedFileOp, ChangeStatus, ConnectionState, FileChange, FileChangeKind,
-    MessageRole, ToolStatus, TurnPart,
+    AgentKind, AppliedFileOp, ChangeStatus, ComposerPopup, ConnectionState, FileChange,
+    FileChangeKind, MessageRole, ToolStatus, TurnPart,
 };
 use crate::app::OxideApp;
 use crate::diff::DiffTag;
@@ -27,15 +34,15 @@ use crate::languages::Language;
 use crate::theme::{mix, Theme};
 use crate::ui_menu;
 
-fn bold(size: f32) -> FontId {
+pub(super) fn bold(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("bold".into()))
 }
 
-fn with_alpha(c: Color32, a: f32) -> Color32 {
+pub(super) fn with_alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-fn on_accent(theme: &Theme) -> Color32 {
+pub(super) fn on_accent(theme: &Theme) -> Color32 {
     let lum = theme.accent.r() as u16 * 3 + theme.accent.g() as u16 * 6 + theme.accent.b() as u16;
     if lum > 1580 {
         Color32::from_rgb(16, 16, 18)
@@ -44,12 +51,12 @@ fn on_accent(theme: &Theme) -> Color32 {
     }
 }
 
-fn hover_t(ui: &egui::Ui, resp: &Response) -> f32 {
+pub(super) fn hover_t(ui: &egui::Ui, resp: &Response) -> f32 {
     ui.ctx()
         .animate_bool_with_time(resp.id.with("ag-hover"), resp.hovered(), 0.12)
 }
 
-fn pressed_rect(rect: Rect, resp: &Response) -> Rect {
+pub(super) fn pressed_rect(rect: Rect, resp: &Response) -> Rect {
     if resp.is_pointer_button_down_on() {
         rect.shrink(0.8)
     } else {
@@ -57,23 +64,23 @@ fn pressed_rect(rect: Rect, resp: &Response) -> Rect {
     }
 }
 
-fn radius(app: &OxideApp) -> f32 {
+pub(super) fn radius(app: &OxideApp) -> f32 {
     if app.layout.is_elevated() {
-        8.0
+        10.0
     } else {
-        5.0
+        6.0
     }
 }
 
-fn surface_card(theme: &Theme) -> Color32 {
+pub(super) fn surface_card(theme: &Theme) -> Color32 {
     if theme.dark {
-        mix(theme.sidebar, theme.raised(), 0.55)
+        mix(theme.sidebar, theme.raised(), 0.52)
     } else {
         theme.bg
     }
 }
 
-fn surface_subtle(theme: &Theme) -> Color32 {
+pub(super) fn surface_subtle(theme: &Theme) -> Color32 {
     if theme.dark {
         mix(theme.sidebar, theme.ground(), 0.42)
     } else {
@@ -81,12 +88,53 @@ fn surface_subtle(theme: &Theme) -> Color32 {
     }
 }
 
-fn edge_color(theme: &Theme) -> Color32 {
+pub(super) fn edge_color(theme: &Theme) -> Color32 {
     if theme.dark {
         with_alpha(theme.text, 0.10)
     } else {
         with_alpha(theme.text, 0.13)
     }
+}
+
+pub(super) fn status_dot_color(conn: &ConnectionState, available: bool, theme: &Theme) -> Color32 {
+    match conn {
+        ConnectionState::Ready { .. } => theme.git_added,
+        ConnectionState::Connecting | ConnectionState::Running => theme.warning,
+        ConnectionState::Error(_) | ConnectionState::NotInstalled => theme.error,
+        ConnectionState::Idle => {
+            if available {
+                theme.git_added
+            } else {
+                theme.error
+            }
+        }
+    }
+}
+
+pub(super) fn monogram_badge(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    kind: AgentKind,
+    active: bool,
+    theme: &Theme,
+) {
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    let rad = (size * 0.28).clamp(3.5, 9.0);
+    let bg = if active {
+        with_alpha(theme.accent, 0.18)
+    } else {
+        with_alpha(theme.text, 0.08)
+    };
+    let fg = if active { theme.accent } else { theme.text };
+    p.rect_filled(rect, rad, bg);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        kind.short_badge(),
+        FontId::monospace((size * 0.44).clamp(7.5, 13.0)),
+        fg,
+    );
 }
 
 /// Render the standalone right-side Agent panel in Classic and Studio layouts.
@@ -98,7 +146,7 @@ pub fn show_side_panel(app: &mut OxideApp, ctx: &egui::Context) {
     let theme = app.theme.clone();
     let max_w = (ctx.screen_rect().width() * 0.48).max(360.0);
     let default_w = if ctx.screen_rect().width() < 1200.0 {
-        330.0
+        336.0
     } else {
         380.0
     };
@@ -142,8 +190,7 @@ pub fn show_side_panel(app: &mut OxideApp, ctx: &egui::Context) {
     }
 }
 
-/// Render the Agent harness maximized across the entire editor workspace
-/// (Antigravity / full-screen focus mode), with a centered reading column.
+/// Render the Agent harness maximized across the entire editor workspace.
 pub fn show_maximized(app: &mut OxideApp, ctx: &egui::Context) {
     let theme = app.theme.clone();
     let horizon = app.layout.is_horizon();
@@ -202,45 +249,30 @@ fn show_contents_mode(
     show_close: bool,
     maximized: bool,
 ) {
+    // Auto-connect the selected ACP agent once so model/effort/mode lists populate.
+    app.agent.ensure_connected();
+
     let rad = radius(app);
     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-    // 1. Top Agent Switcher & Toolbar (full width).
-    header_bar(app, ui, theme, rad, show_close, maximized);
+    // 1. Minimal 34px header bar.
+    header_bar(app, ui, theme, show_close, maximized);
 
-    // 2. Optional inline Settings or Protocol Logs drawer (centered when maximized).
-    if app.agent.show_settings {
-        centered_column(ui, maximized, |ui| settings_drawer(app, ui, theme, rad));
-    }
-    if app.agent.show_logs {
-        centered_column(ui, maximized, |ui| logs_drawer(app, ui, theme, rad));
-    }
-
-    // 3. Allocate remaining vertical area: scrollable conversation + bottom composer stack.
-    let pending_count = app.agent.pending_changes_count();
-    let review_h = if pending_count > 0 {
-        let extra = if app.agent.review_expanded {
-            (pending_count.min(4) as f32) * 24.0 + 8.0
-        } else {
-            0.0
-        };
-        40.0 + extra
-    } else {
-        0.0
-    };
-    let attach_picker_h = if app.agent.show_attach_picker {
-        142.0
-    } else {
-        0.0
-    };
-    let composer_h = (if maximized { 132.0 } else { 118.0 }) + review_h + attach_picker_h;
-
+    // 2. Measure the bottom dock stack dynamically via previous-frame temp height
+    //    so auto-growing input, wrapping context chips, notice banners, and the
+    //    pending review bar never clip or leave dead vertical gaps.
+    let dock_h_id = egui::Id::new(("agent-dock-h", maximized));
     let avail = ui.available_rect_before_wrap();
-    let feed_h = (avail.height() - composer_h).max(120.0);
+    let est_dock_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(dock_h_id))
+        .unwrap_or(if maximized { 126.0 } else { 112.0 })
+        .clamp(80.0, (avail.height() * 0.62).max(160.0));
+    let feed_h = (avail.height() - est_dock_h).max(110.0);
     let feed_rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), feed_h));
     let dock_rect = Rect::from_min_max(egui::pos2(avail.left(), feed_rect.bottom()), avail.max);
 
-    // Conversation timeline / welcome.
+    // 3. Conversation timeline or calm centered empty state.
     let mut feed_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(feed_rect)
@@ -249,38 +281,68 @@ fn show_contents_mode(
     feed_ui.shrink_clip_rect(feed_rect);
     conversation_feed(app, &mut feed_ui, theme, rad, maximized);
 
-    // Bottom docked stack: Pending Review Bar + optional Attach Picker + Composer.
+    // 4. Bottom dock: natural top-to-bottom order (notice -> review bar -> composer).
     let mut dock_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(dock_rect)
-            .id_salt(("agent-dock-area", maximized)),
+            .id_salt(("agent-dock-area", maximized))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     dock_ui.shrink_clip_rect(dock_rect);
+
+    let pending_count = app.agent.pending_changes_count();
+    let mut actual_h = 0.0;
     centered_column(&mut dock_ui, maximized, |ui| {
-        if pending_count > 0 {
-            pending_review_bar(app, ui, theme, rad);
-        }
-        if app.agent.show_attach_picker {
-            attach_file_drawer(app, ui, theme, rad);
-        }
-        composer_box(app, ui, theme, rad, maximized);
+        let side_pad = if maximized { 14 } else { 10 };
+        let resp = egui::Frame::NONE
+            .inner_margin(Margin {
+                left: side_pad,
+                right: side_pad,
+                top: 4,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                if app.agent.notice.is_some() {
+                    notice_banner(app, ui, theme);
+                    ui.add_space(6.0);
+                }
+                if pending_count > 0 {
+                    pending_review_bar(app, ui, theme, rad);
+                }
+                let ctx = ui.ctx().clone();
+                composer::show(app, ui, &ctx, theme, rad, maximized, pending_count > 0);
+            });
+        actual_h = resp.response.rect.height();
     });
 
-    // Keep repainting smoothly while thinking/streaming so timers stay live.
-    if app.agent.is_busy() {
+    if (actual_h - est_dock_h).abs() > 1.5 && actual_h > 40.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(dock_h_id, actual_h));
+        ui.ctx().request_repaint();
+    } else if actual_h > 40.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(dock_h_id, actual_h));
+    }
+
+    if app.agent.is_busy() || app.agent.options_loading(app.agent.selected_agent()) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(80));
     }
 }
 
-/// Center content in a comfortable 860px reading column when maximized; full width when docked.
-fn centered_column(ui: &mut egui::Ui, maximized: bool, body: impl FnOnce(&mut egui::Ui)) {
+/// Center content in a comfortable 820px reading column when maximized.
+pub(super) fn centered_column(
+    ui: &mut egui::Ui,
+    maximized: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
     if !maximized {
         body(ui);
         return;
     }
     let avail = ui.available_width();
-    let col_w = avail.min(860.0);
+    let col_w = avail.min(820.0);
     let side = ((avail - col_w) * 0.5).max(0.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -298,190 +360,66 @@ fn centered_column(ui: &mut egui::Ui, maximized: bool, body: impl FnOnce(&mut eg
     });
 }
 
-// ---------- Header Bar & Agent Switcher ----------
+// ---------- Header Bar (34px) ----------
 
 fn header_bar(
     app: &mut OxideApp,
     ui: &mut egui::Ui,
     theme: &Theme,
-    rad: f32,
     show_close: bool,
     maximized: bool,
 ) {
-    let bar_h = if maximized { 46.0 } else { 40.0 };
+    let bar_h = 34.0;
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
-    let p = ui.painter();
-    p.line_segment(
+    ui.painter().line_segment(
         [
-            egui::pos2(bar.left() + 8.0, bar.bottom() - 0.5),
-            egui::pos2(bar.right() - 8.0, bar.bottom() - 0.5),
+            egui::pos2(bar.left(), bar.bottom() - 0.5),
+            egui::pos2(bar.right(), bar.bottom() - 0.5),
         ],
         Stroke::new(1.0_f32, with_alpha(theme.text, 0.07)),
     );
 
+    let pad_x = if maximized { 16.0 } else { 10.0 };
     let mut row = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(bar.shrink2(Vec2::new(if maximized { 16.0 } else { 10.0 }, 0.0)))
+            .max_rect(bar.shrink2(Vec2::new(pad_x, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    row.spacing_mut().item_spacing.x = 6.0;
+    row.spacing_mut().item_spacing.x = 4.0;
 
-    // Agent Switcher dropdown pill.
-    let selected = app.agent.selected_agent();
-    let detected = app.agent.selected_detected().cloned();
-    let dot_col = status_dot_color(
-        &app.agent.connection,
-        detected.as_ref().is_some_and(|d| d.available()),
-        theme,
+    // Right toolbar icons width reservation so title truncates cleanly.
+    let btn_count = if show_close { 4.0 } else { 3.0 };
+    let right_reserve = btn_count * 26.0 + 8.0;
+    let title_max_w = (row.available_width() - right_reserve).max(40.0);
+
+    let (title_text, title_col) = app
+        .agent
+        .messages
+        .iter()
+        .find(|m| m.role == MessageRole::User)
+        .and_then(|m| {
+            m.parts.iter().find_map(|p| match p {
+                TurnPart::Markdown { text } if !text.trim().is_empty() => {
+                    Some(text.lines().next().unwrap_or(text).trim().to_string())
+                }
+                _ => None,
+            })
+        })
+        .map(|t| (t, theme.text))
+        .unwrap_or_else(|| ("New chat".to_string(), theme.dim));
+
+    let mut job = egui::text::LayoutJob::simple_singleline(title_text, bold(12.0), title_col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(title_max_w);
+    let g = row.painter().layout_job(job);
+    let (tr, _) = row.allocate_exact_size(Vec2::new(title_max_w, bar_h), Sense::hover());
+    row.painter().galley(
+        egui::pos2(tr.left() + 2.0, tr.center().y - g.size().y / 2.0),
+        g,
+        title_col,
     );
-    let transport_tag = detected
-        .as_ref()
-        .map(|d| d.transport.badge())
-        .unwrap_or("ACP");
 
-    let switcher = agent_switcher_pill(&mut row, theme, rad, selected, dot_col, transport_tag);
-    ui_menu::popup_menu(&switcher, theme)
-        .id(egui::Id::new("agent-switcher-menu"))
-        .show(|ui| {
-            ui_menu::apply_style(ui, theme);
-            ui.set_min_width(248.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
-
-            let heading_r = ui
-                .allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover())
-                .0;
-            ui.painter().text(
-                egui::pos2(heading_r.left() + 8.0, heading_r.center().y),
-                Align2::LEFT_CENTER,
-                "SELECT ACP AGENT",
-                bold(10.0),
-                theme.dim,
-            );
-
-            let detected_list = app.agent.detected.clone();
-            let mut pick_agent: Option<AgentKind> = None;
-            for det in &detected_list {
-                let is_sel = det.kind == selected;
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let mp = ui.painter();
-                if is_sel {
-                    mp.rect_filled(r, 6.0, ui_menu::open_fill(theme));
-                } else if resp.hovered() {
-                    mp.rect_filled(r, 6.0, ui_menu::hover_fill(theme));
-                }
-
-                // 2-letter agent monogram badge.
-                let chip_r = Rect::from_center_size(
-                    egui::pos2(r.left() + 18.0, r.center().y),
-                    Vec2::new(22.0, 20.0),
-                );
-                let chip_bg = if is_sel {
-                    with_alpha(theme.accent, 0.22)
-                } else {
-                    with_alpha(theme.text, 0.08)
-                };
-                let chip_fg = if is_sel { theme.accent } else { theme.text };
-                mp.rect_filled(chip_r, 5.0, chip_bg);
-                mp.text(
-                    chip_r.center(),
-                    Align2::CENTER_CENTER,
-                    det.kind.short_badge(),
-                    FontId::monospace(9.5),
-                    chip_fg,
-                );
-
-                // Name + vendor.
-                mp.text(
-                    egui::pos2(chip_r.right() + 8.0, r.center().y - 5.5),
-                    Align2::LEFT_CENTER,
-                    det.kind.name(),
-                    bold(12.0),
-                    theme.text,
-                );
-                let sub = if det.available() {
-                    format!("{}  ·  {}", det.kind.vendor(), det.transport.badge())
-                } else {
-                    format!("{}  ·  Not found", det.kind.vendor())
-                };
-                mp.text(
-                    egui::pos2(chip_r.right() + 8.0, r.center().y + 7.5),
-                    Align2::LEFT_CENTER,
-                    sub,
-                    FontId::proportional(10.0),
-                    theme.dim,
-                );
-
-                // Availability dot + active checkmark on right.
-                let status_c = if det.available() {
-                    theme.git_added
-                } else {
-                    with_alpha(theme.dim, 0.5)
-                };
-                mp.circle_filled(egui::pos2(r.right() - 28.0, r.center().y), 3.3, status_c);
-                if is_sel {
-                    icons::codicon(
-                        mp,
-                        egui::pos2(r.right() - 12.0, r.center().y),
-                        ci::CHECK,
-                        13.0,
-                        theme.accent,
-                    );
-                }
-
-                if resp.clicked() {
-                    pick_agent = Some(det.kind);
-                    ui.close();
-                }
-            }
-            if let Some(kind) = pick_agent {
-                app.agent.select_agent(kind);
-                app.save_config();
-            }
-
-            ui_menu::separator(ui, theme);
-            if ui_menu::item(
-                ui,
-                theme,
-                Some(ci::SETTINGS_GEAR),
-                "Configure Harness...",
-                "",
-                true,
-            )
-            .clicked()
-            {
-                app.agent.show_settings = true;
-                ui.close();
-            }
-            if ui_menu::item(
-                ui,
-                theme,
-                Some(ci::REFRESH),
-                "Redetect Installed CLIs",
-                "",
-                true,
-            )
-            .clicked()
-            {
-                app.agent.refresh_detection();
-                ui.close();
-            }
-        });
-
-    if maximized {
-        let ws_name = app.workspace_name();
-        row.add_space(4.0);
-        row.label(
-            egui::RichText::new(format!("{ws_name}  ·  Full Screen"))
-                .size(11.5)
-                .color(theme.dim),
-        );
-    }
-
-    // Right toolbar icons.
     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.x = 2.0;
         if show_close
             && tool_icon_btn(ui, theme, "ag-close", ci::CLOSE, "Close Agent Panel", false).clicked()
         {
@@ -489,371 +427,139 @@ fn header_bar(
             app.agent_maximized = false;
             app.save_config();
         }
-        if maximized {
-            if restore_split_btn(ui, theme, rad)
-                .on_hover_text("Restore Split View (Ctrl+Shift+L)")
-                .clicked()
-            {
-                app.toggle_agent_maximized();
-            }
-        } else if tool_icon_btn(
-            ui,
-            theme,
-            "ag-maximize",
-            ci::SCREEN_FULL,
-            "Maximize Agent Full Screen (Ctrl+Shift+L)",
-            false,
-        )
-        .clicked()
-        {
+        let max_glyph = if maximized {
+            ci::SCREEN_NORMAL
+        } else {
+            ci::SCREEN_FULL
+        };
+        let max_tip = if maximized {
+            "Restore split view (Ctrl+Shift+L)"
+        } else {
+            "Maximize Agent (Ctrl+Shift+L)"
+        };
+        if tool_icon_btn(ui, theme, "ag-maximize", max_glyph, max_tip, false).clicked() {
             app.toggle_agent_maximized();
         }
-        if tool_icon_btn(
+
+        let more_open = app.agent.ui.open_popup == Some(ComposerPopup::More);
+        let more_resp = tool_icon_btn(
             ui,
             theme,
-            "ag-settings",
-            ci::SETTINGS_GEAR,
-            "ACP Harness Settings",
-            app.agent.show_settings,
-        )
-        .clicked()
-        {
-            app.agent.show_settings = !app.agent.show_settings;
-            if app.agent.show_settings {
-                app.agent.show_logs = false;
+            "ag-more",
+            ci::ELLIPSIS,
+            "More actions",
+            more_open,
+        );
+        if more_resp.clicked() {
+            app.agent.ui.open_popup = if more_open {
+                None
+            } else {
+                Some(ComposerPopup::More)
+            };
+        }
+
+        let popup_resp = ui_menu::popup_menu_end(&more_resp, theme)
+            .id(egui::Id::new("agent-more-menu"))
+            .open(app.agent.ui.open_popup == Some(ComposerPopup::More))
+            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+            .show(|ui| {
+                ui_menu::apply_style(ui, theme);
+                ui.set_min_width(196.0);
+                if ui_menu::item(
+                    ui,
+                    theme,
+                    Some(ci::SETTINGS_GEAR),
+                    "Agent settings...",
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    app.agent.ui.settings_open = true;
+                    app.agent.ui.open_popup = None;
+                }
+                if ui_menu::item(ui, theme, Some(ci::TERMINAL), "Protocol log...", "", true)
+                    .clicked()
+                {
+                    app.agent.ui.log_open = true;
+                    app.agent.ui.open_popup = None;
+                }
+                if ui_menu::item(ui, theme, Some(ci::REFRESH), "Redetect CLIs", "", true).clicked()
+                {
+                    app.agent.refresh_detection();
+                    app.agent.ui.open_popup = None;
+                }
+                ui_menu::separator(ui, theme);
+                if ui_menu::danger_item(
+                    ui,
+                    theme,
+                    ci::DISCARD,
+                    "Clear conversation",
+                    !app.agent.messages.is_empty(),
+                )
+                .clicked()
+                {
+                    app.agent.new_chat();
+                    app.agent.ui.open_popup = None;
+                }
+            });
+        if let Some(inner) = popup_resp {
+            let outside_click = inner.response.clicked_elsewhere() && !more_resp.clicked();
+            if outside_click {
+                app.agent.ui.open_popup = None;
             }
         }
-        if tool_icon_btn(
-            ui,
-            theme,
-            "ag-logs",
-            ci::TERMINAL,
-            "ACP Connection & Protocol Log",
-            app.agent.show_logs,
-        )
-        .clicked()
-        {
-            app.agent.show_logs = !app.agent.show_logs;
-            if app.agent.show_logs {
-                app.agent.show_settings = false;
-            }
-        }
-        if tool_icon_btn(ui, theme, "ag-new-chat", ci::ADD, "New Chat Session", false).clicked() {
+
+        if tool_icon_btn(ui, theme, "ag-new-chat", ci::ADD, "New chat", false).clicked() {
             app.agent.new_chat();
         }
     });
 }
 
-fn agent_switcher_pill(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    rad: f32,
-    agent: AgentKind,
-    dot_col: Color32,
-    tag: &str,
-) -> Response {
-    let name_g = ui
-        .painter()
-        .layout_no_wrap(agent.name().to_string(), bold(12.0), theme.text);
-    let tag_g = ui
-        .painter()
-        .layout_no_wrap(tag.to_string(), FontId::monospace(9.5), theme.accent);
-    let w = 10.0 + 8.0 + 7.0 + name_g.size().x + 6.0 + tag_g.size().x + 10.0 + 18.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
-    let resp = resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Switch active coding agent");
-    let ht = hover_t(ui, &resp);
-    let r = pressed_rect(rect, &resp);
-    let p = ui.painter();
-    let fill = mix(surface_card(theme), theme.raised(), 0.4 * ht);
-    p.rect_filled(r, rad.min(7.0), fill);
-    icons::rect_outline(
-        p,
-        r,
-        mix(edge_color(theme), theme.accent, 0.45 * ht),
-        1.0,
-        rad.min(7.0),
-    );
-
-    let cy = r.center().y;
-    let dot_c = egui::pos2(r.left() + 12.0, cy);
-    p.circle_filled(dot_c, 5.5, with_alpha(dot_col, 0.22));
-    p.circle_filled(dot_c, 3.1, dot_col);
-
-    let nx = r.left() + 23.0;
-    p.galley(
-        egui::pos2(nx, cy - name_g.size().y / 2.0),
-        name_g.clone(),
-        theme.text,
-    );
-
-    let tag_x = nx + name_g.size().x + 6.0;
-    let tag_r = Rect::from_min_size(
-        egui::pos2(tag_x, cy - 8.0),
-        Vec2::new(tag_g.size().x + 8.0, 16.0),
-    );
-    p.rect_filled(tag_r, 4.0, with_alpha(theme.accent, 0.16));
-    p.galley(
-        egui::pos2(tag_r.left() + 4.0, cy - tag_g.size().y / 2.0),
-        tag_g,
-        theme.accent,
-    );
-
-    icons::codicon(
-        p,
-        egui::pos2(r.right() - 10.0, cy),
-        ci::CHEVRON_DOWN,
-        12.0,
-        theme.dim,
-    );
-    resp
-}
-
-fn tool_icon_btn(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    salt: &str,
-    glyph: char,
-    tip: &str,
-    active: bool,
-) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    let resp = resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip);
-    let ht = hover_t(ui, &resp);
-    let r = pressed_rect(rect, &resp);
-    let p = ui.painter();
-    if active {
-        p.rect_filled(r, 6.0, with_alpha(theme.accent, 0.18));
-    } else if ht > 0.0 {
-        p.rect_filled(r, 6.0, with_alpha(theme.raised(), ht));
-    }
-    let col = if active {
-        theme.accent
-    } else {
-        mix(theme.dim, theme.text, ht)
+fn notice_banner(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
+    let Some(msg) = app.agent.notice.clone() else {
+        return;
     };
-    let _ = salt;
-    icons::codicon(p, r.center(), glyph, 14.0, col);
-    resp
-}
-
-fn restore_split_btn(ui: &mut egui::Ui, theme: &Theme, rad: f32) -> Response {
-    let g =
-        ui.painter()
-            .layout_no_wrap("Split View".into(), FontId::proportional(11.5), theme.text);
-    let w = 8.0 + 14.0 + 5.0 + g.size().x + 9.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let ht = hover_t(ui, &resp);
-    let r = pressed_rect(rect, &resp);
-    let p = ui.painter();
-    p.rect_filled(
-        r,
-        rad.min(7.0),
-        mix(surface_card(theme), theme.raised(), 0.55 * ht),
-    );
-    icons::rect_outline(
-        p,
-        r,
-        mix(edge_color(theme), theme.accent, 0.5 * ht),
-        1.0,
-        rad.min(7.0),
-    );
-    icons::codicon(
-        p,
-        egui::pos2(r.left() + 14.0, r.center().y),
-        ci::SCREEN_NORMAL,
-        13.0,
-        mix(theme.dim, theme.accent, ht),
-    );
-    p.galley(
-        egui::pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0),
-        g,
-        theme.text,
-    );
-    resp
-}
-
-fn status_dot_color(conn: &ConnectionState, available: bool, theme: &Theme) -> Color32 {
-    match conn {
-        ConnectionState::Ready { .. } => theme.git_added,
-        ConnectionState::Connecting | ConnectionState::Running => theme.warning,
-        ConnectionState::Error(_) | ConnectionState::NotInstalled => theme.error,
-        ConnectionState::Idle => {
-            if available {
-                theme.git_added
-            } else {
-                theme.error
-            }
-        }
-    }
-}
-
-// ---------- Settings & Logs Drawers ----------
-
-fn settings_drawer(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
-    let mut changed_cfg = false;
-    let selected = app.agent.selected_agent();
-    let detected = app.agent.selected_detected().cloned();
-
+    let mut dismiss = false;
     egui::Frame::NONE
-        .fill(surface_subtle(theme))
-        .inner_margin(Margin::symmetric(12, 10))
-        .stroke(Stroke::new(1.0_f32, with_alpha(theme.text, 0.07)))
+        .fill(with_alpha(theme.warning, 0.10))
+        .corner_radius(CornerRadius::same(7))
+        .stroke(Stroke::new(1.0_f32, with_alpha(theme.warning, 0.36)))
+        .inner_margin(Margin::symmetric(9, 6))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 7.0;
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{} Harness Configuration", selected.name()))
-                        .font(bold(11.5))
-                        .color(theme.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if small_pill_btn(ui, theme, rad, "Done", false).clicked() {
-                        app.agent.show_settings = false;
-                    }
-                });
-            });
-
-            // Detected command summary.
-            let status_line = match &detected {
-                Some(d) if d.available() => {
-                    format!("Detected ({}): {}", d.transport.badge(), d.display_cmd)
-                }
-                _ => selected.install_hint().to_string(),
-            };
-            ui.label(
-                egui::RichText::new(status_line)
-                    .font(FontId::monospace(10.5))
-                    .color(if detected.as_ref().is_some_and(|d| d.available()) {
-                        theme.dim
-                    } else {
-                        theme.error
-                    }),
-            );
-
-            if ui
-                .checkbox(
-                    &mut app.agent.settings.auto_approve_tools,
-                    egui::RichText::new("Auto-approve ACP tool permissions")
-                        .size(11.5)
-                        .color(theme.text),
-                )
-                .changed()
-            {
-                changed_cfg = true;
-            }
-            if ui
-                .checkbox(
-                    &mut app.agent.settings.include_active_file,
-                    egui::RichText::new("Include active editor file context")
-                        .size(11.5)
-                        .color(theme.text),
-                )
-                .changed()
-            {
-                changed_cfg = true;
-            }
-
-            if let Some(pkg) = selected.npx_acp_package() {
-                let ovr = app.agent.override_mut(selected);
-                if ui
-                    .checkbox(
-                        &mut ovr.prefer_acp_adapter,
-                        egui::RichText::new(format!("Use npx ACP adapter ({pkg})"))
-                            .size(11.5)
-                            .color(theme.text),
-                    )
-                    .changed()
-                {
-                    changed_cfg = true;
-                }
-            }
-
-            ui.label(
-                egui::RichText::new("Custom ACP command override (optional)")
-                    .size(11.0)
-                    .color(theme.dim),
-            );
-            let ovr = app.agent.override_mut(selected);
-            let cmd_resp = ui.add(
-                egui::TextEdit::singleline(&mut ovr.command)
-                    .hint_text("e.g. agy acp, opencode acp, claude-agent-acp")
-                    .font(FontId::monospace(11.0))
-                    .desired_width(f32::INFINITY),
-            );
-            if cmd_resp.changed() {
-                changed_cfg = true;
-            }
-
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if small_pill_btn(ui, theme, rad, "Redetect CLIs", false).clicked() {
-                    app.agent.refresh_detection();
-                }
-                if small_pill_btn(ui, theme, rad, "Connect ACP", true).clicked() {
-                    app.agent.disconnect();
-                    app.agent.refresh_detection();
-                    app.agent.connect_now();
-                }
-            });
-        });
-
-    if changed_cfg {
-        app.agent.disconnect();
-        app.agent.refresh_detection();
-        app.save_config();
-    }
-}
-
-fn logs_drawer(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
-    egui::Frame::NONE
-        .fill(surface_subtle(theme))
-        .inner_margin(Margin::symmetric(12, 8))
-        .stroke(Stroke::new(1.0_f32, with_alpha(theme.text, 0.07)))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("ACP Protocol Log")
-                        .font(bold(11.5))
-                        .color(theme.text),
+                let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                icons::codicon(ui.painter(), ir.center(), ci::WARNING, 12.5, theme.warning);
+                let text_w = (ui.available_width() - 22.0).max(40.0);
+                ui.add_sized(
+                    [text_w, 0.0],
+                    egui::Label::new(egui::RichText::new(msg).size(11.0).color(theme.text)).wrap(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if small_pill_btn(ui, theme, rad, "Hide", false).clicked() {
-                        app.agent.show_logs = false;
-                    }
-                    if small_pill_btn(ui, theme, rad, "Clear", false).clicked() {
-                        app.agent.logs.clear();
-                    }
-                });
-            });
-            egui::ScrollArea::vertical()
-                .id_salt("agent-logs-scroll")
-                .max_height(120.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if app.agent.logs.is_empty() {
-                        ui.label(
-                            egui::RichText::new("No protocol events recorded yet.")
-                                .size(11.0)
-                                .color(theme.dim),
-                        );
+                let (cr, cresp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+                let cresp = cresp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss");
+                icons::codicon(
+                    ui.painter(),
+                    cr.center(),
+                    ci::CLOSE,
+                    11.0,
+                    if cresp.hovered() {
+                        theme.text
                     } else {
-                        for line in &app.agent.logs {
-                            ui.label(
-                                egui::RichText::new(line)
-                                    .font(FontId::monospace(10.5))
-                                    .color(theme.dim),
-                            );
-                        }
-                    }
-                });
+                        theme.dim
+                    },
+                );
+                if cresp.clicked() {
+                    dismiss = true;
+                }
+            });
         });
+    if dismiss {
+        app.agent.notice = None;
+    }
 }
 
 // ---------- Conversation Feed ----------
@@ -870,14 +576,6 @@ fn conversation_feed(
         return;
     }
 
-    let mut scroll = egui::ScrollArea::vertical()
-        .id_salt(("agent-chat-scroll", maximized))
-        .auto_shrink([false, false]);
-    if app.agent.scroll_to_bottom {
-        scroll = scroll.stick_to_bottom(true);
-    }
-
-    // Deferred UI actions collected while rendering messages.
     let mut toggle_thinking: Option<(u64, usize)> = None;
     let mut toggle_tool: Option<(u64, usize)> = None;
     let mut toggle_change_expand: Option<u64> = None;
@@ -890,19 +588,22 @@ fn conversation_feed(
     let mut insert_snippet: Option<String> = None;
     let mut copy_snippet: Option<String> = None;
 
-    let msg_count = app.agent.messages.len();
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt(("agent-timeline-scroll", maximized))
+        .auto_shrink([false, false])
+        .stick_to_bottom(app.agent.scroll_to_bottom || app.agent.is_busy());
+
     scroll.show(ui, |ui| {
         centered_column(ui, maximized, |ui| {
             egui::Frame::NONE
-                .inner_margin(Margin::symmetric(10, if maximized { 18 } else { 10 }))
+                .inner_margin(Margin::symmetric(if maximized { 16 } else { 10 }, 12))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = if maximized { 14.0 } else { 10.0 };
-                    for m_idx in 0..msg_count {
-                        let msg = app.agent.messages[m_idx].clone();
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 14.0;
+
+                    for msg in &app.agent.messages {
                         match msg.role {
-                            MessageRole::User => {
-                                render_user_message(ui, theme, rad, &msg);
-                            }
+                            MessageRole::User => render_user_message(ui, theme, rad, msg),
                             MessageRole::Assistant => {
                                 render_assistant_message(
                                     app,
@@ -910,7 +611,7 @@ fn conversation_feed(
                                     theme,
                                     rad,
                                     maximized,
-                                    &msg,
+                                    msg,
                                     &mut toggle_thinking,
                                     &mut toggle_tool,
                                     &mut toggle_change_expand,
@@ -926,7 +627,7 @@ fn conversation_feed(
                             }
                         }
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                 });
         });
     });
@@ -995,174 +696,128 @@ fn conversation_feed(
     }
 }
 
+// ---------- Calm Centered Empty State ----------
+
 fn empty_welcome(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32, maximized: bool) {
     let selected = app.agent.selected_agent();
     let detected = app.agent.selected_detected().cloned();
     let avail = detected.as_ref().is_some_and(|d| d.available());
     let has_active = app.active.is_some();
+    let model_name = app
+        .agent
+        .effective_display(selected, OptionCategory::Model)
+        .filter(|s| !s.is_empty());
+    let mode_name = app
+        .agent
+        .effective_display(selected, OptionCategory::Mode)
+        .filter(|s| !s.is_empty());
 
     let mut chosen_prompt: Option<String> = None;
-    let mut pick_agent: Option<AgentKind> = None;
+    let avail_h = ui.available_height();
+    let top_pad = (avail_h * 0.18).max(20.0);
 
     egui::ScrollArea::vertical()
         .id_salt(("agent-welcome-scroll", maximized))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            centered_column(ui, maximized, |ui| {
-                egui::Frame::NONE
-                    .inner_margin(Margin::symmetric(14, if maximized { 56 } else { 18 }))
-                    .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.0;
+            let full_w = ui.available_width();
+            let col_w = full_w.min(420.0);
+            let side = ((full_w - col_w) * 0.5).max(0.0);
+            ui.add_space(top_pad);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                if side > 0.0 {
+                    ui.add_space(side);
+                }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 8.0;
 
-                    // Calm icon mark + title.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let (mark_r, _) =
-                            ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
-                        let p = ui.painter();
-                        p.rect_filled(mark_r, rad, with_alpha(theme.accent, 0.14));
-                        icons::rect_outline(p, mark_r, with_alpha(theme.accent, 0.35), 1.0, rad);
-                        icons::codicon(p, mark_r.center(), ci::CHAT_SPARKLE, 18.0, theme.accent);
+                        // 36x36 agent monogram badge.
+                        let (badge_r, _) =
+                            ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::hover());
+                        monogram_badge(ui.painter(), badge_r.center(), 36.0, selected, true, theme);
+                        ui.add_space(4.0);
 
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                egui::RichText::new("ACP Agent Harness")
-                                    .font(bold(14.0))
-                                    .color(theme.text),
-                            );
-                            let sub = if avail {
-                                let d = detected.as_ref().unwrap();
-                                format!(
-                                    "{} ready via {} ({})",
-                                    selected.name(),
-                                    d.transport.badge(),
-                                    d.display_cmd
-                                )
-                            } else {
-                                format!("{} CLI not detected on PATH", selected.name())
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(sub).size(11.5).color(if avail {
-                                        theme.dim
-                                    } else {
-                                        theme.error
-                                    }),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
-
-                    // Missing binary hint card if unavailable.
-                    if !avail {
-                        egui::Frame::NONE
-                            .fill(with_alpha(theme.error, 0.08))
-                            .corner_radius(CornerRadius::same(rad as u8))
-                            .stroke(Stroke::new(1.0_f32, with_alpha(theme.error, 0.32)))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                ui.label(
-                                    egui::RichText::new(selected.install_hint())
-                                        .size(11.5)
-                                        .color(theme.text),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if small_pill_btn(ui, theme, rad, "Configure Command", true)
-                                        .clicked()
-                                    {
-                                        app.agent.show_settings = true;
-                                    }
-                                    if small_pill_btn(ui, theme, rad, "Redetect", false).clicked() {
-                                        app.agent.refresh_detection();
-                                    }
-                                });
-                            });
-                    }
-
-                    // Quick 5-Agent Selector Grid.
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(
-                            egui::RichText::new("AGENTS")
-                                .font(bold(10.0))
-                                .color(theme.dim),
+                            egui::RichText::new(format!("What should {} work on?", selected.name()))
+                                .font(bold(15.0))
+                                .color(theme.text),
                         );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                            for det in &app.agent.detected {
-                                let is_sel = det.kind == selected;
-                                let g = ui.painter().layout_no_wrap(
-                                    det.kind.name().to_string(),
-                                    FontId::proportional(11.5),
-                                    theme.text,
-                                );
-                                let w = 10.0 + 7.0 + 6.0 + g.size().x + 10.0;
-                                let (r, resp) = ui.allocate_exact_size(
-                                    Vec2::new(w, 26.0),
-                                    Sense::click(),
-                                );
-                                let resp = resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(if det.available() {
-                                        format!("{} ({})", det.display_cmd, det.transport.badge())
+
+                        let sub = if !avail {
+                            format!("{} is not installed on PATH.", selected.name())
+                        } else {
+                            let prefix = match (model_name.as_deref(), mode_name.as_deref()) {
+                                (Some(m), Some(md)) => format!("{m} · {md}. "),
+                                (Some(m), None) => format!("{m}. "),
+                                (None, Some(md)) => format!("{md}. "),
+                                (None, None) => {
+                                    if app.agent.options_loading(selected) {
+                                        "Loading models and modes. ".to_string()
                                     } else {
-                                        det.kind.install_hint().to_string()
-                                    });
-                                let ht = hover_t(ui, &resp);
-                                let rr = pressed_rect(r, &resp);
-                                let p = ui.painter();
-                                let fill = if is_sel {
-                                    with_alpha(theme.accent, 0.16)
-                                } else {
-                                    mix(surface_card(theme), theme.raised(), 0.5 * ht)
-                                };
-                                p.rect_filled(rr, rad.min(7.0), fill);
-                                icons::rect_outline(
-                                    p,
-                                    rr,
-                                    if is_sel {
-                                        with_alpha(theme.accent, 0.6)
-                                    } else {
-                                        edge_color(theme)
-                                    },
-                                    1.0,
-                                    rad.min(7.0),
-                                );
-                                let dot = if det.available() {
-                                    theme.git_added
-                                } else {
-                                    with_alpha(theme.dim, 0.45)
-                                };
-                                p.circle_filled(egui::pos2(rr.left() + 11.0, rr.center().y), 3.0, dot);
-                                p.galley(
-                                    egui::pos2(rr.left() + 20.0, rr.center().y - g.size().y / 2.0),
-                                    g,
-                                    if is_sel { theme.text } else { mix(theme.dim, theme.text, 0.65 + 0.35 * ht) },
-                                );
-                                if resp.clicked() {
-                                    pick_agent = Some(det.kind);
+                                        String::new()
+                                    }
                                 }
-                            }
-                        });
-                    });
+                            };
+                            format!("{prefix}Edits stay pending until you accept them.")
+                        };
 
-                    // Quick starter prompts.
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        ui.label(
-                            egui::RichText::new("QUICK ACTIONS")
-                                .font(bold(10.0))
-                                .color(theme.dim),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sub)
+                                    .size(11.5)
+                                    .color(if avail { theme.dim } else { theme.error }),
+                            )
+                            .wrap(),
                         );
+
+                        // Not-installed card with Configure / Redetect actions.
+                        if !avail {
+                            ui.add_space(6.0);
+                            egui::Frame::NONE
+                                .fill(with_alpha(theme.error, 0.08))
+                                .corner_radius(CornerRadius::same(rad.min(8.0) as u8))
+                                .stroke(Stroke::new(1.0_f32, with_alpha(theme.error, 0.32)))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width((col_w - 28.0).max(160.0));
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(selected.install_hint())
+                                                .size(11.0)
+                                                .color(theme.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if small_pill_btn(ui, theme, rad, "Configure", true)
+                                            .clicked()
+                                        {
+                                            app.agent.ui.settings_open = true;
+                                        }
+                                        if small_pill_btn(ui, theme, rad, "Redetect", false)
+                                            .clicked()
+                                        {
+                                            app.agent.refresh_detection();
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.add_space(12.0);
+
+                        // 3 borderless 30px suggestion rows.
                         let starters: [(char, &str, &str); 3] = if has_active {
                             [
                                 (
                                     ci::CODE,
-                                    "Explain active file",
+                                    "Explain this file",
                                     "Explain the architecture and key responsibilities of the active file.",
                                 ),
                                 (
@@ -1195,61 +850,48 @@ fn empty_welcome(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32,
                                 ),
                             ]
                         };
+                        let row_w = (col_w - 24.0).max(160.0);
                         for (glyph, title, prompt) in starters {
-                            let (r, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 32.0),
-                                Sense::click(),
-                            );
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::click());
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let ht = hover_t(ui, &resp);
-                            let rr = pressed_rect(r, &resp);
                             let p = ui.painter();
-                            p.rect_filled(
-                                rr,
-                                rad,
-                                mix(surface_card(theme), theme.raised(), 0.5 * ht),
-                            );
-                            icons::rect_outline(
-                                p,
-                                rr,
-                                mix(edge_color(theme), theme.accent, 0.4 * ht),
-                                1.0,
-                                rad,
-                            );
+                            if ht > 0.0 {
+                                p.rect_filled(r, 6.0, with_alpha(theme.text, 0.055 * ht));
+                            }
                             icons::codicon(
                                 p,
-                                egui::pos2(rr.left() + 16.0, rr.center().y),
+                                egui::pos2(r.left() + 14.0, r.center().y),
                                 glyph,
-                                13.5,
+                                13.0,
                                 mix(theme.dim, theme.accent, ht),
                             );
                             p.text(
-                                egui::pos2(rr.left() + 30.0, rr.center().y),
+                                egui::pos2(r.left() + 28.0, r.center().y),
                                 Align2::LEFT_CENTER,
                                 title,
                                 FontId::proportional(12.0),
-                                theme.text,
+                                mix(theme.dim, theme.text, 0.72 + 0.28 * ht),
                             );
-                            icons::codicon(
-                                p,
-                                egui::pos2(rr.right() - 14.0, rr.center().y),
-                                ci::ARROW_RIGHT,
-                                12.0,
-                                with_alpha(theme.dim, 0.4 + 0.6 * ht),
-                            );
+                            if ht > 0.01 {
+                                icons::codicon(
+                                    p,
+                                    egui::pos2(r.right() - 12.0, r.center().y),
+                                    ci::ARROW_RIGHT,
+                                    11.5,
+                                    with_alpha(theme.dim, ht),
+                                );
+                            }
                             if resp.clicked() {
                                 chosen_prompt = Some(prompt.to_string());
                             }
                         }
-                    });
-                });
+                    },
+                );
             });
         });
 
-    if let Some(kind) = pick_agent {
-        app.agent.select_agent(kind);
-        app.save_config();
-    }
     if let Some(prompt) = chosen_prompt {
         submit_prompt(app, prompt);
     }
@@ -1260,12 +902,12 @@ fn empty_welcome(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32,
 fn render_user_message(ui: &mut egui::Ui, theme: &Theme, rad: f32, msg: &crate::acp::ChatMessage) {
     egui::Frame::NONE
         .fill(surface_card(theme))
-        .corner_radius(CornerRadius::same(rad as u8))
+        .corner_radius(CornerRadius::same(rad.min(8.0) as u8))
         .stroke(Stroke::new(1.0_f32, edge_color(theme)))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
             for part in &msg.parts {
                 if let TurnPart::Markdown { text } = part {
                     ui.add(
@@ -1277,27 +919,35 @@ fn render_user_message(ui: &mut egui::Ui, theme: &Theme, rad: f32, msg: &crate::
             if !msg.attached_files.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    for rel in &msg.attached_files {
-                        let g = ui.painter().layout_no_wrap(
-                            rel.clone(),
-                            FontId::monospace(10.0),
+                    for label in &msg.attached_files {
+                        let glyph = if label.starts_with("Pasted text") {
+                            ci::COPY
+                        } else if label.contains('.') && !label.contains(' ') {
+                            ci::FILE_CODE
+                        } else {
+                            ci::COMMENT
+                        };
+                        let max_w = 160.0;
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            label.clone(),
+                            FontId::proportional(10.5),
                             theme.dim,
                         );
-                        let (r, _) = ui.allocate_exact_size(
-                            Vec2::new(g.size().x + 22.0, 18.0),
-                            Sense::hover(),
-                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(max_w - 26.0);
+                        let g = ui.painter().layout_job(job);
+                        let w = (g.size().x + 24.0).min(max_w);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
                         let p = ui.painter();
-                        p.rect_filled(r, 4.5, with_alpha(theme.text, 0.06));
+                        p.rect_filled(r, 6.0, with_alpha(theme.text, 0.06));
                         icons::codicon(
                             p,
                             egui::pos2(r.left() + 9.0, r.center().y),
-                            ci::FILE_CODE,
+                            glyph,
                             10.5,
                             theme.dim,
                         );
                         p.galley(
-                            egui::pos2(r.left() + 17.0, r.center().y - g.size().y / 2.0),
+                            egui::pos2(r.left() + 18.0, r.center().y - g.size().y / 2.0),
                             g,
                             theme.dim,
                         );
@@ -1331,24 +981,30 @@ fn render_assistant_message(
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 7.0;
 
-        // Assistant header line: compact badge + agent name + live pulse if active.
+        // Assistant header: 16px monogram + agent name + dim " · {model}".
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let (badge_r, _) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(badge_r, 4.5, with_alpha(theme.accent, 0.18));
-            p.text(
-                badge_r.center(),
-                Align2::CENTER_CENTER,
-                msg.agent.short_badge(),
-                FontId::monospace(9.0),
-                theme.accent,
-            );
+            let (badge_r, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+            monogram_badge(ui.painter(), badge_r.center(), 16.0, msg.agent, true, theme);
             ui.label(
                 egui::RichText::new(msg.agent.name())
                     .font(bold(11.5))
                     .color(theme.text),
             );
+            let model_txt = msg.model_label.as_deref().or_else(|| {
+                app.agent
+                    .options_for(msg.agent)
+                    .and_then(|o| o.model.as_ref())
+                    .and_then(|m| m.current.as_deref())
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(m) = model_txt {
+                ui.label(
+                    egui::RichText::new(format!("· {m}"))
+                        .size(11.0)
+                        .color(theme.dim),
+                );
+            }
             if msg.in_progress {
                 let pulse = (ui.input(|i| i.time) * 3.5).sin() as f32 * 0.5 + 0.5;
                 let (dot_r, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
@@ -1365,7 +1021,6 @@ fn render_assistant_message(
             }
         });
 
-        // Empty streaming placeholder before the first token arrives.
         if msg.parts.is_empty() && msg.in_progress {
             let (sk_r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
@@ -1476,7 +1131,7 @@ fn render_assistant_message(
         if let Some(err) = &msg.error {
             egui::Frame::NONE
                 .fill(with_alpha(theme.error, 0.10))
-                .corner_radius(CornerRadius::same(rad as u8))
+                .corner_radius(CornerRadius::same(rad.min(8.0) as u8))
                 .stroke(Stroke::new(1.0_f32, with_alpha(theme.error, 0.35)))
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
@@ -1513,7 +1168,7 @@ fn render_thinking_block(
 
     let resp_frame = egui::Frame::NONE
         .fill(surface_subtle(theme))
-        .corner_radius(CornerRadius::same(rad as u8))
+        .corner_radius(CornerRadius::same(rad.min(8.0) as u8))
         .stroke(Stroke::new(1.0_f32, with_alpha(theme.text, 0.06)))
         .inner_margin(Margin {
             left: 11,
@@ -1575,7 +1230,6 @@ fn render_thinking_block(
             }
         });
 
-    // Crisp 2.5px left accent rail.
     let fr = resp_frame.response.rect;
     ui.painter().rect_filled(
         Rect::from_min_size(
@@ -1689,7 +1343,7 @@ fn render_plan_card(
 ) {
     egui::Frame::NONE
         .fill(surface_subtle(theme))
-        .corner_radius(CornerRadius::same(rad as u8))
+        .corner_radius(CornerRadius::same(rad.min(8.0) as u8))
         .stroke(Stroke::new(1.0_f32, with_alpha(theme.text, 0.07)))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
@@ -1744,7 +1398,7 @@ fn render_permission_card(
         } else {
             with_alpha(theme.warning, 0.08)
         })
-        .corner_radius(CornerRadius::same(rad as u8))
+        .corner_radius(CornerRadius::same(rad.min(8.0) as u8))
         .stroke(Stroke::new(1.0_f32, border))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -1820,6 +1474,7 @@ fn render_code_change_card(
     open_diff_out: &mut Option<u64>,
     open_file_out: &mut Option<PathBuf>,
 ) {
+    let cr = rad.min(8.0) as u8;
     let border_col = match change.status {
         ChangeStatus::Pending => with_alpha(theme.accent, 0.40),
         ChangeStatus::Accepted => with_alpha(theme.git_added, 0.42),
@@ -1828,29 +1483,27 @@ fn render_code_change_card(
 
     egui::Frame::NONE
         .fill(theme.bg)
-        .corner_radius(CornerRadius::same(rad as u8))
+        .corner_radius(CornerRadius::same(cr))
         .stroke(Stroke::new(1.0_f32, border_col))
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // Header row.
             let (hdr_r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
             let p = ui.painter();
             p.rect_filled(
                 hdr_r,
                 CornerRadius {
-                    nw: rad as u8,
-                    ne: rad as u8,
-                    sw: if change.expanded { 0 } else { rad as u8 },
-                    se: if change.expanded { 0 } else { rad as u8 },
+                    nw: cr,
+                    ne: cr,
+                    sw: if change.expanded { 0 } else { cr },
+                    se: if change.expanded { 0 } else { cr },
                 },
                 surface_card(theme),
             );
 
-            // Expand chevron button.
             let chev_r = Rect::from_min_size(hdr_r.min, Vec2::new(24.0, hdr_r.height()));
             let chev_resp = ui
                 .interact(
@@ -1874,7 +1527,6 @@ fn render_code_change_card(
                 *toggle_expand = Some(change.id);
             }
 
-            // Right-side controls: Diff view icon + +N / -M + kind badge.
             let diff_r = Rect::from_center_size(
                 egui::pos2(hdr_r.right() - 15.0, hdr_r.center().y),
                 Vec2::new(22.0, 22.0),
@@ -1931,7 +1583,6 @@ fn render_code_change_card(
                 rx -= 6.0;
             }
 
-            // Kind chip (NEW / MOD / DEL).
             let kind_col = match change.kind {
                 FileChangeKind::Created => theme.git_added,
                 FileChangeKind::Modified => theme.warning,
@@ -1953,7 +1604,6 @@ fn render_code_change_card(
             );
             rx = kr.left() - 6.0;
 
-            // File icon + clickable relative path.
             let icon_r = Rect::from_center_size(
                 egui::pos2(chev_r.right() + 7.0, hdr_r.center().y),
                 Vec2::new(13.0, 13.0),
@@ -1989,7 +1639,6 @@ fn render_code_change_card(
                 *open_file_out = Some(change.abs_path.clone());
             }
 
-            // Expanded inline diff preview.
             if change.expanded {
                 ui.painter().line_segment(
                     [
@@ -2001,7 +1650,6 @@ fn render_code_change_card(
                 render_inline_diff_preview(ui, theme, change, maximized, open_diff_out);
             }
 
-            // Action footer row: Accept / Reject (or status + undo).
             let (foot_r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
             ui.painter().line_segment(
@@ -2104,7 +1752,6 @@ fn render_inline_diff_preview(
     maximized: bool,
     open_diff_out: &mut Option<u64>,
 ) {
-    // Select changed lines plus surrounding context.
     let ctx_lines = if maximized { 2 } else { 1 };
     let rows = &change.diff_rows;
     let n = rows.len();
@@ -2232,7 +1879,7 @@ fn render_inline_diff_preview(
         });
 }
 
-// ---------- Lightweight Markdown + Syntax-Highlighted Code Blocks ----------
+// ---------- Markdown + Syntax-Highlighted Code Blocks ----------
 
 fn render_markdown(
     ui: &mut egui::Ui,
@@ -2394,24 +2041,24 @@ fn render_code_fence(
 ) {
     let lang = language_from_fence(lang_tag);
     let full_code = code_lines.join("\n");
+    let cr = rad.min(8.0) as u8;
 
     egui::Frame::NONE
         .fill(theme.bg)
-        .corner_radius(CornerRadius::same(rad as u8))
+        .corner_radius(CornerRadius::same(cr))
         .stroke(Stroke::new(1.0_f32, edge_color(theme)))
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-            // Code header strip: language + Copy / Insert buttons.
             let (hdr_r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
             ui.painter().rect_filled(
                 hdr_r,
                 CornerRadius {
-                    nw: rad as u8,
-                    ne: rad as u8,
+                    nw: cr,
+                    ne: cr,
                     sw: 0,
                     se: 0,
                 },
@@ -2442,7 +2089,6 @@ fn render_code_fence(
                 }
             });
 
-            // Syntax-highlighted code body.
             egui::ScrollArea::horizontal()
                 .id_salt(("ag-code", lang_tag, code_lines.len()))
                 .show(ui, |ui| {
@@ -2521,7 +2167,7 @@ fn language_from_fence(tag: &str) -> Language {
     }
 }
 
-// ---------- Pending Changes Sticky Review Bar ----------
+// ---------- Pending Review Bar (docked flush atop composer) ----------
 
 fn pending_review_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
     let count = app.agent.pending_changes_count();
@@ -2529,88 +2175,90 @@ fn pending_review_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad:
     let mut do_accept_all = false;
     let mut do_reject_all = false;
     let mut open_diff_id: Option<u64> = None;
+    let top_r = rad as u8;
 
     egui::Frame::NONE
         .fill(surface_card(theme))
-        .stroke(Stroke::new(1.0_f32, with_alpha(theme.text, 0.08)))
-        .inner_margin(Margin::symmetric(10, 6))
+        .corner_radius(CornerRadius {
+            nw: top_r,
+            ne: top_r,
+            sw: 0,
+            se: 0,
+        })
+        .stroke(Stroke::new(1.0_f32, edge_color(theme)))
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let chev = if app.agent.review_expanded {
-                    ci::CHEVRON_DOWN
-                } else {
-                    ci::CHEVRON_RIGHT
-                };
-                let label = format!("{count} file{} changed", if count == 1 { "" } else { "s" });
-                let lg = ui.painter().layout_no_wrap(label, bold(11.5), theme.text);
-                let (sr, sresp) =
-                    ui.allocate_exact_size(Vec2::new(lg.size().x + 18.0, 24.0), Sense::click());
-                let sresp = sresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                icons::codicon(
-                    ui.painter(),
-                    egui::pos2(sr.left() + 6.0, sr.center().y),
-                    chev,
-                    12.0,
-                    theme.dim,
-                );
-                ui.painter().galley(
-                    egui::pos2(sr.left() + 16.0, sr.center().y - lg.size().y / 2.0),
-                    lg,
-                    theme.text,
-                );
-                if sresp.clicked() {
-                    app.agent.review_expanded = !app.agent.review_expanded;
-                }
-
-                if added > 0 {
-                    ui.label(
-                        egui::RichText::new(format!("+{added}"))
-                            .font(FontId::monospace(10.5))
-                            .color(theme.added_text),
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let chev = if app.agent.review_expanded {
+                        ci::CHEVRON_DOWN
+                    } else {
+                        ci::CHEVRON_RIGHT
+                    };
+                    let label =
+                        format!("{count} file{} changed", if count == 1 { "" } else { "s" });
+                    let lg = ui.painter().layout_no_wrap(label, bold(11.5), theme.text);
+                    let (sr, sresp) =
+                        ui.allocate_exact_size(Vec2::new(lg.size().x + 18.0, 22.0), Sense::click());
+                    let sresp = sresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    icons::codicon(
+                        ui.painter(),
+                        egui::pos2(sr.left() + 6.0, sr.center().y),
+                        chev,
+                        12.0,
+                        theme.dim,
                     );
-                }
-                if removed > 0 {
-                    ui.label(
-                        egui::RichText::new(format!("-{removed}"))
-                            .font(FontId::monospace(10.5))
-                            .color(theme.removed_text),
+                    ui.painter().galley(
+                        egui::pos2(sr.left() + 16.0, sr.center().y - lg.size().y / 2.0),
+                        lg,
+                        theme.text,
                     );
-                }
+                    if sresp.clicked() {
+                        app.agent.review_expanded = !app.agent.review_expanded;
+                    }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if semantic_action_btn(
-                        ui,
-                        theme,
-                        rad,
-                        ci::CHECK_ALL,
-                        "Accept All",
-                        theme.git_added,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        do_accept_all = true;
+                    if added > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("+{added}"))
+                                .font(FontId::monospace(10.5))
+                                .color(theme.added_text),
+                        );
                     }
-                    if semantic_action_btn(
-                        ui,
-                        theme,
-                        rad,
-                        ci::DISCARD,
-                        "Reject All",
-                        theme.error,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        do_reject_all = true;
+                    if removed > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("-{removed}"))
+                                .font(FontId::monospace(10.5))
+                                .color(theme.removed_text),
+                        );
                     }
-                });
-            });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if semantic_action_btn(
+                            ui,
+                            theme,
+                            6.0,
+                            ci::CHECK_ALL,
+                            "Accept all",
+                            theme.git_added,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            do_accept_all = true;
+                        }
+                        if ghost_btn(ui, theme, "Reject all").clicked() {
+                            do_reject_all = true;
+                        }
+                    });
+                },
+            );
 
             if app.agent.review_expanded {
                 let pending: Vec<(u64, String, usize, usize)> = app
@@ -2671,359 +2319,39 @@ fn pending_review_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad:
     }
 }
 
-// ---------- Attach Workspace File Drawer ----------
-
-fn attach_file_drawer(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
-    if app.file_list.is_empty() {
-        app.refresh_file_list();
-    }
-    let cwd = app.cwd();
-    let mut pick_path: Option<PathBuf> = None;
-
-    egui::Frame::NONE
-        .fill(surface_subtle(theme))
-        .stroke(Stroke::new(1.0_f32, with_alpha(theme.text, 0.08)))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 5.0;
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.agent.attach_query)
-                        .hint_text("Filter workspace files to attach...")
-                        .font(FontId::proportional(11.5))
-                        .desired_width((ui.available_width() - 52.0).max(80.0)),
-                );
-                if small_pill_btn(ui, theme, rad, "Close", false).clicked() {
-                    app.agent.show_attach_picker = false;
-                }
-            });
-            let q = app.agent.attach_query.trim().to_ascii_lowercase();
-            let matches: Vec<PathBuf> = app
-                .file_list
-                .iter()
-                .filter(|p| q.is_empty() || p.to_string_lossy().to_ascii_lowercase().contains(&q))
-                .take(12)
-                .cloned()
-                .collect();
-            egui::ScrollArea::vertical()
-                .id_salt("agent-attach-scroll")
-                .max_height(96.0)
-                .show(ui, |ui| {
-                    for rel in matches {
-                        let label = rel.to_string_lossy().into_owned();
-                        let (r, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 22.0),
-                            Sense::click(),
-                        );
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.hovered() {
-                            ui.painter().rect_filled(r, 4.0, theme.list_hover);
-                        }
-                        let ir = Rect::from_center_size(
-                            egui::pos2(r.left() + 10.0, r.center().y),
-                            Vec2::new(12.0, 12.0),
-                        );
-                        icons::draw_file_icon(ui.painter(), ir, &label);
-                        ui.painter().text(
-                            egui::pos2(ir.right() + 6.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(11.0),
-                            theme.text,
-                        );
-                        if resp.clicked() {
-                            pick_path = Some(cwd.join(&rel));
-                        }
-                    }
-                });
-        });
-
-    if let Some(path) = pick_path {
-        if !app.agent.attached_files.contains(&path) {
-            app.agent.attached_files.push(path);
-        }
-        app.agent.show_attach_picker = false;
-        app.agent.attach_query.clear();
-    }
-}
-
-// ---------- Composer Box ----------
-
-fn composer_box(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32, maximized: bool) {
-    let selected = app.agent.selected_agent();
-    let busy = app.agent.is_busy();
-    let input_id = ui.id().with("agent-composer-input");
-
-    // Enter sends, Shift+Enter inserts a newline.
-    let mut trigger_send = false;
-    if !busy
-        && ui.memory(|m| m.has_focus(input_id))
-        && ui.input_mut(|i| {
-            let enter = i.key_pressed(egui::Key::Enter) && !i.modifiers.shift;
-            if enter {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-            }
-            enter
-        })
-    {
-        trigger_send = true;
-    }
-
-    let active_rel = app.active.as_ref().map(|p| {
-        app.workspace
-            .as_ref()
-            .map(|w| w.rel_path(p))
-            .unwrap_or_else(|| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
-    });
-
-    egui::Frame::NONE
-        .inner_margin(Margin {
-            left: 10,
-            right: 10,
-            top: 6,
-            bottom: 10,
-        })
-        .show(ui, |ui| {
-            let focused = ui.memory(|m| m.has_focus(input_id));
-            egui::Frame::NONE
-                .fill(theme.bg)
-                .corner_radius(CornerRadius::same(rad as u8))
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if focused {
-                        theme.accent
-                    } else {
-                        edge_color(theme)
-                    },
-                ))
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 5.0;
-
-                    // Context chips row: @ Attach + active file pill + attached files.
-                    let mut remove_idx: Option<usize> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        if context_chip(
-                            ui,
-                            theme,
-                            Some(ci::ADD),
-                            "Context",
-                            app.agent.show_attach_picker,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            app.agent.show_attach_picker = !app.agent.show_attach_picker;
-                        }
-                        if let Some(ref rel) = active_rel {
-                            let short = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
-                            let active_on = app.agent.settings.include_active_file;
-                            if context_chip(
-                                ui,
-                                theme,
-                                Some(ci::FILE_CODE),
-                                short,
-                                active_on,
-                                active_on,
-                            )
-                            .on_hover_text(if active_on {
-                                format!("Active file attached: {rel} (click to exclude)")
-                            } else {
-                                format!("Click to attach active file: {rel}")
-                            })
-                            .clicked()
-                            {
-                                app.agent.settings.include_active_file = !active_on;
-                            }
-                        }
-                        for (idx, path) in app.agent.attached_files.iter().enumerate() {
-                            let short = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            if context_chip(ui, theme, Some(ci::FILE), &short, true, true)
-                                .on_hover_text("Click to remove attached file")
-                                .clicked()
-                            {
-                                remove_idx = Some(idx);
-                            }
-                        }
-                    });
-                    if let Some(idx) = remove_idx {
-                        app.agent.attached_files.remove(idx);
-                    }
-
-                    // Multiline prompt text input.
-                    egui::ScrollArea::vertical()
-                        .id_salt(("agent-input-scroll", maximized))
-                        .max_height(if maximized { 92.0 } else { 64.0 })
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut app.agent.input)
-                                    .id(input_id)
-                                    .frame(false)
-                                    .hint_text(
-                                        egui::RichText::new(format!(
-                                            "Ask {} to edit, fix, or explain... (Enter to send)",
-                                            selected.name()
-                                        ))
-                                        .color(with_alpha(theme.dim, 0.9)),
-                                    )
-                                    .font(FontId::proportional(if maximized { 13.0 } else { 12.5 }))
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(if maximized { 3 } else { 2 }),
-                            );
-                        });
-
-                    // Bottom bar inside composer: status hint left, Send/Stop right.
-                    ui.horizontal(|ui| {
-                        let status_txt = match &app.agent.connection {
-                            ConnectionState::Ready { server_label } => server_label.clone(),
-                            ConnectionState::Connecting => "Connecting ACP...".into(),
-                            ConnectionState::Running => format!("{} running...", selected.name()),
-                            ConnectionState::NotInstalled => {
-                                format!("{} not installed", selected.name())
-                            }
-                            ConnectionState::Error(_) => "Connection error".into(),
-                            ConnectionState::Idle => {
-                                let badge = app
-                                    .agent
-                                    .selected_detected()
-                                    .map(|d| d.transport.badge())
-                                    .unwrap_or("ACP");
-                                format!("{} · {badge}", selected.name())
-                            }
-                        };
-                        ui.label(egui::RichText::new(status_txt).size(10.5).color(theme.dim));
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if busy {
-                                if semantic_action_btn(
-                                    ui,
-                                    theme,
-                                    rad,
-                                    ci::DEBUG_STOP,
-                                    "Stop",
-                                    theme.error,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    app.agent.cancel_turn();
-                                }
-                            } else {
-                                let can_send = !app.agent.input.trim().is_empty();
-                                let (btn_r, resp) =
-                                    ui.allocate_exact_size(Vec2::new(62.0, 24.0), Sense::click());
-                                let resp = resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Send prompt (Enter)");
-                                let ht = hover_t(ui, &resp);
-                                let r = pressed_rect(btn_r, &resp);
-                                let p = ui.painter();
-                                let fill = if can_send {
-                                    mix(theme.accent, theme.text, 0.10 * ht)
-                                } else {
-                                    with_alpha(theme.text, 0.08)
-                                };
-                                let fg = if can_send {
-                                    on_accent(theme)
-                                } else {
-                                    theme.dim
-                                };
-                                p.rect_filled(r, rad.min(6.0), fill);
-                                icons::codicon(
-                                    p,
-                                    egui::pos2(r.left() + 14.0, r.center().y),
-                                    ci::ARROW_UP,
-                                    12.5,
-                                    fg,
-                                );
-                                p.text(
-                                    egui::pos2(r.left() + 24.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    "Send",
-                                    bold(11.0),
-                                    fg,
-                                );
-                                if resp.clicked() && can_send {
-                                    trigger_send = true;
-                                }
-                            }
-                        });
-                    });
-                });
-        });
-
-    if trigger_send {
-        let prompt = std::mem::take(&mut app.agent.input);
-        submit_prompt(app, prompt);
-    }
-}
-
 // ---------- Compact Reusable Primitives ----------
 
-fn context_chip(
+pub(super) fn tool_icon_btn(
     ui: &mut egui::Ui,
     theme: &Theme,
-    glyph: Option<char>,
-    label: &str,
+    salt: &str,
+    glyph: char,
+    tip: &str,
     active: bool,
-    removable: bool,
 ) -> Response {
-    let fg = if active { theme.text } else { theme.dim };
-    let g = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(10.5), fg);
-    let icon_w = if glyph.is_some() { 14.0 } else { 0.0 };
-    let rem_w = if removable { 12.0 } else { 0.0 };
-    let w = 6.0 + icon_w + g.size().x + rem_w + 6.0;
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
     let ht = hover_t(ui, &resp);
+    let r = pressed_rect(rect, &resp);
     let p = ui.painter();
-    let fill = if active {
-        with_alpha(theme.accent, 0.14 + 0.06 * ht)
-    } else {
-        with_alpha(theme.text, 0.05 + 0.05 * ht)
-    };
-    p.rect_filled(r, 5.0, fill);
     if active {
-        icons::rect_outline(p, r, with_alpha(theme.accent, 0.35), 1.0, 5.0);
+        p.rect_filled(r, 6.0, with_alpha(theme.accent, 0.18));
+    } else if ht > 0.0 {
+        p.rect_filled(r, 6.0, with_alpha(theme.raised(), ht));
     }
-    let mut x = r.left() + 6.0;
-    if let Some(gl) = glyph {
-        icons::codicon(
-            p,
-            egui::pos2(x + 5.0, r.center().y),
-            gl,
-            11.0,
-            if active { theme.accent } else { theme.dim },
-        );
-        x += 14.0;
-    }
-    p.galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, fg);
-    if removable {
-        icons::codicon(
-            p,
-            egui::pos2(r.right() - 8.0, r.center().y),
-            ci::CLOSE,
-            9.5,
-            theme.dim,
-        );
-    }
+    let col = if active {
+        theme.accent
+    } else {
+        mix(theme.dim, theme.text, ht)
+    };
+    let _ = salt;
+    icons::codicon(p, r.center(), glyph, 14.0, col);
     resp
 }
 
-fn semantic_action_btn(
+pub(super) fn semantic_action_btn(
     ui: &mut egui::Ui,
     theme: &Theme,
     rad: f32,
@@ -3032,16 +2360,7 @@ fn semantic_action_btn(
     color: Color32,
     solid: bool,
 ) -> Response {
-    let fg = if solid {
-        let lum = color.r() as u16 * 3 + color.g() as u16 * 6 + color.b() as u16;
-        if lum > 1580 {
-            Color32::from_rgb(16, 16, 18)
-        } else {
-            Color32::WHITE
-        }
-    } else {
-        color
-    };
+    let fg = if solid { ui_menu::ink_on(color) } else { color };
     let g = ui
         .painter()
         .layout_no_wrap(label.to_string(), bold(11.0), fg);
@@ -3072,7 +2391,31 @@ fn semantic_action_btn(
     resp
 }
 
-fn small_pill_btn(
+fn ghost_btn(ui: &mut egui::Ui, theme: &Theme, label: &str) -> Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.0), theme.dim);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 22.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ht = hover_t(ui, &resp);
+    let r = pressed_rect(rect, &resp);
+    if ht > 0.0 {
+        ui.painter()
+            .rect_filled(r, 6.0, with_alpha(theme.text, 0.07 * ht));
+    }
+    let col = mix(theme.dim, theme.text, ht);
+    ui.painter().galley(
+        egui::pos2(
+            r.center().x - g.size().x / 2.0,
+            r.center().y - g.size().y / 2.0,
+        ),
+        g,
+        col,
+    );
+    resp
+}
+
+pub(super) fn small_pill_btn(
     ui: &mut egui::Ui,
     theme: &Theme,
     rad: f32,
@@ -3087,7 +2430,7 @@ fn small_pill_btn(
     let g = ui
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(11.0), fg);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 16.0, 22.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 16.0, 24.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let ht = hover_t(ui, &resp);
     let r = pressed_rect(rect, &resp);
@@ -3134,8 +2477,8 @@ fn subtle_text_btn(ui: &mut egui::Ui, theme: &Theme, label: &str) -> Response {
 
 // ---------- App Integration Helpers ----------
 
-fn submit_prompt(app: &mut OxideApp, prompt: String) {
-    if prompt.trim().is_empty() {
+pub(super) fn submit_prompt(app: &mut OxideApp, prompt: String) {
+    if prompt.trim().is_empty() && app.agent.context.is_empty() {
         return;
     }
     let active_file = app.active.clone().map(|path| {
