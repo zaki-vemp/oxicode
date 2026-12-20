@@ -105,6 +105,30 @@ pub mod ci {
     pub const UNLOCK: char = '\u{eb72}';
     pub const HISTORY: char = '\u{ea82}';
     pub const REPO: char = '\u{ea62}';
+    pub const ARROW_UP: char = '\u{eaa1}';
+    pub const CHECK_ALL: char = '\u{ebb1}';
+    pub const CIRCLE_SLASH: char = '\u{eabd}';
+    pub const CODE: char = '\u{eac4}';
+    pub const COMMENT: char = '\u{ea6b}';
+    pub const CHAT_SPARKLE: char = '\u{ec4f}';
+    pub const DEBUG_STOP: char = '\u{ead7}';
+    pub const DIFF_ADDED: char = '\u{eadc}';
+    pub const DIFF_MODIFIED: char = '\u{eade}';
+    pub const DIFF_REMOVED: char = '\u{eadf}';
+    pub const EDIT_CODE: char = '\u{ec68}';
+    pub const LAYOUT_SIDEBAR_RIGHT: char = '\u{ebf4}';
+    pub const LAYOUT_SIDEBAR_RIGHT_OFF: char = '\u{ec00}';
+    pub const LOADING: char = '\u{eb19}';
+    pub const PASS: char = '\u{eba4}';
+    pub const PASS_FILLED: char = '\u{ebb3}';
+    pub const PLUG: char = '\u{eb2d}';
+    pub const ROBOT: char = '\u{ec20}';
+    pub const SEND: char = '\u{ec0f}';
+    pub const SHIELD: char = '\u{eb53}';
+    pub const SPARKLE: char = '\u{ec10}';
+    pub const SPARKLE_FILLED: char = '\u{ec21}';
+    pub const STOP_CIRCLE: char = '\u{eba5}';
+    pub const TOOLS: char = '\u{eb6d}';
 }
 
 /// Draw crisp vector GitLens toolbar glyphs matching the editor title bar:

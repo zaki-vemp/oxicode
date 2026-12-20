@@ -187,6 +187,12 @@ const MENUS: &[(&str, &[Entry])] = &[
                 a.inspector_open = !a.inspector_open;
                 a.save_config();
             }),
+            key(
+                "Toggle Agent Harness",
+                SHIFT,
+                Key::A,
+                OxideApp::toggle_agent,
+            ),
             Layouts,
             Themes,
         ],

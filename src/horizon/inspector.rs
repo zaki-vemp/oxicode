@@ -45,7 +45,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
     let theme = app.theme.clone();
     let fade = entrance(app, ctx, 0.10);
     let screen_w = ctx.screen_rect().width();
-    let default_w = if screen_w < 1120.0 { 256.0 } else { 300.0 };
+    let default_w = if screen_w < 1120.0 { 290.0 } else { 356.0 };
     let frame = plane_frame(
         &theme,
         theme.sidebar,
@@ -59,8 +59,8 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
     let open = app.inspector_open;
     egui::SidePanel::right("horizon_inspector")
         .default_width(default_w)
-        .min_width(236.0)
-        .max_width(420.0)
+        .min_width(268.0)
+        .max_width(580.0)
         .show_separator_line(false)
         .frame(frame)
         .show_animated(ctx, open, |ui| {
@@ -72,6 +72,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 InspectorTab::Git => show_git(app, ui, &theme),
                 InspectorTab::Symbols => show_symbols(app, ui, &theme),
                 InspectorTab::Checks => show_checks(app, ui, &theme),
+                InspectorTab::Agent => crate::ui_agent::show_contents(app, ui, &theme, false),
             }
         });
 }
@@ -85,11 +86,13 @@ fn inspector_mode_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
         .unwrap_or(0);
     let sym_count = app.active_symbols().len();
     let diag_count = app.diagnostics.len();
+    let agent_pending = app.agent.pending_changes_count();
 
-    let tabs: [(InspectorTab, &str, usize); 3] = [
+    let tabs: [(InspectorTab, &str, usize); 4] = [
         (InspectorTab::Git, "Git", changes),
         (InspectorTab::Symbols, "Symbols", sym_count),
         (InspectorTab::Checks, "Checks", diag_count),
+        (InspectorTab::Agent, "Agent", agent_pending),
     ];
 
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
@@ -105,7 +108,7 @@ fn inspector_mode_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
         ),
     );
 
-    let slot_w = (inner.width() - 4.0) / 3.0;
+    let slot_w = (inner.width() - 4.0) / tabs.len() as f32;
     let active_idx = tabs
         .iter()
         .position(|(t, _, _)| *t == app.inspector_tab)

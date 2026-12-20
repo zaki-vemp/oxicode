@@ -359,7 +359,7 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
 
                 // Open files live in the title bar.
                 let has_run = app.cwd().join("Cargo.toml").is_file();
-                let right_w = 200.0 + 2.0 * 32.0 + if has_run { 78.0 } else { 0.0 } + 16.0;
+                let right_w = 200.0 + 3.0 * 32.0 + if has_run { 78.0 } else { 0.0 } + 16.0;
                 let room = ui.available_width() - right_w;
                 if !app.tabs.is_empty() && room > 160.0 {
                     ui.add_space(8.0);
@@ -383,6 +383,17 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                             app.run_cargo("run");
                         }
                         ui.add_space(6.0);
+                    }
+                    if icon_pill(
+                        ui,
+                        &theme,
+                        ci::CHAT_SPARKLE,
+                        "Toggle ACP Agent Panel (Ctrl+Shift+A)",
+                        app.agent_open,
+                    )
+                    .clicked()
+                    {
+                        app.toggle_agent();
                     }
                     if icon_pill(
                         ui,

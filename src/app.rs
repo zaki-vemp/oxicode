@@ -80,6 +80,8 @@ struct SavedConfig {
     preview_editors: Option<bool>,
     layout: Option<String>,
     inspector_open: Option<bool>,
+    agent_open: Option<bool>,
+    agent: Option<crate::acp::AgentSettings>,
 }
 
 /// Metadata for a currently viewed historical commit diff.
@@ -117,6 +119,8 @@ pub struct OxideApp {
     pub sidebar_open: bool,
     pub inspector_open: bool,
     pub inspector_tab: crate::horizon::InspectorTab,
+    pub agent_open: bool,
+    pub agent: crate::acp::AcpHarness,
     pub bottom_open: bool,
     pub bottom_tab: BottomTab,
     pub split_open: bool,
@@ -265,6 +269,20 @@ impl OxideApp {
         self.save_config();
     }
 
+    pub fn toggle_agent(&mut self) {
+        if self.layout.is_horizon() {
+            if self.inspector_open && self.inspector_tab == crate::horizon::InspectorTab::Agent {
+                self.inspector_open = false;
+            } else {
+                self.inspector_tab = crate::horizon::InspectorTab::Agent;
+                self.inspector_open = true;
+            }
+        } else {
+            self.agent_open = !self.agent_open;
+        }
+        self.save_config();
+    }
+
     pub fn select_extension_theme(&mut self, id: String) {
         self.extension_theme = Some(id);
         self.save_config();
@@ -356,6 +374,12 @@ impl OxideApp {
             sidebar_open: true,
             inspector_open: true,
             inspector_tab: crate::horizon::InspectorTab::Git,
+            agent_open: false,
+            agent: crate::acp::AcpHarness::new(
+                ctx.clone(),
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                crate::acp::AgentSettings::default(),
+            ),
             bottom_open: true,
             bottom_tab: BottomTab::Terminal,
             split_open: false,
@@ -469,6 +493,7 @@ impl OxideApp {
         // config keeps the user's own choice.
         app.layout = crate::studio::UiLayout::Horizon;
         app.theme_kind = ThemeKind::OxideCarbon;
+        app.agent_open = true;
         let last_folder = app.load_config();
         // Screenshot and demo hooks.
         if let Some(layout) = std::env::var("OXIDE_LAYOUT")
@@ -481,9 +506,18 @@ impl OxideApp {
             let v = insp.trim().to_ascii_lowercase();
             if v == "off" || v == "false" || v == "0" {
                 app.inspector_open = false;
+                app.agent_open = false;
             } else if let Some(tab) = crate::horizon::InspectorTab::parse(&v) {
                 app.inspector_tab = tab;
                 app.inspector_open = true;
+                if tab == crate::horizon::InspectorTab::Agent {
+                    app.agent_open = true;
+                }
+            }
+        }
+        if let Ok(agent_env) = std::env::var("OXIDE_AGENT") {
+            if let Some(kind) = crate::acp::AgentKind::parse(&agent_env) {
+                app.agent.select_agent(kind);
             }
         }
         if std::env::var_os("OXIDE_HIDE_SIDEBAR").is_some() {
@@ -569,6 +603,9 @@ impl OxideApp {
                 _ => BottomTab::Terminal,
             };
         }
+        if std::env::var_os("OXIDE_AGENT_DEMO").is_some() {
+            app.agent.seed_demo_conversation();
+        }
 
         theme::apply(
             &cc.egui_ctx,
@@ -646,6 +683,7 @@ impl OxideApp {
         let root = self.cwd();
         self.terminal.set_cwd(root.clone());
         self.pty.set_cwd(root.clone());
+        self.agent.set_cwd(root.clone());
         if self.workspace.is_some() {
             self.git.reset(root.clone());
             self.local_history =
@@ -1606,6 +1644,13 @@ impl OxideApp {
         if let Some(value) = cfg.inspector_open {
             self.inspector_open = value;
         }
+        if let Some(value) = cfg.agent_open {
+            self.agent_open = value;
+        }
+        if let Some(agent_cfg) = cfg.agent {
+            self.agent.settings = agent_cfg;
+            self.agent.refresh_detection();
+        }
         for path in cfg.extensions {
             match crate::extensions::load(&path) {
                 Ok(extension) => self.extensions.push(extension),
@@ -1639,6 +1684,8 @@ impl OxideApp {
             preview_editors: Some(self.preview_editors),
             layout: Some(self.layout.key().to_string()),
             inspector_open: Some(self.inspector_open),
+            agent_open: Some(self.agent_open),
+            agent: Some(self.agent.settings.clone()),
         };
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
             let _ = std::fs::write(path, text);
@@ -1770,6 +1817,13 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("View", "View: Studio Layout", ""),
     ("View", "View: Classic Layout", ""),
     ("View", "View: Toggle Live Inspector", ""),
+    ("Agent", "Agent: Toggle ACP Harness Panel", "Ctrl+Shift+A"),
+    ("Agent", "Agent: New Chat Session", ""),
+    ("Agent", "Agent: Switch to Claude", ""),
+    ("Agent", "Agent: Switch to Antigravity", ""),
+    ("Agent", "Agent: Switch to Codex", ""),
+    ("Agent", "Agent: Switch to OpenCode", ""),
+    ("Agent", "Agent: Switch to Devin CLI", ""),
 ];
 
 impl OxideApp {
@@ -1870,6 +1924,36 @@ impl OxideApp {
             "View: Classic Layout" => self.set_layout(crate::studio::UiLayout::Classic),
             "View: Toggle Live Inspector" => {
                 self.inspector_open = !self.inspector_open;
+                self.save_config();
+            }
+            "Agent: Toggle ACP Harness Panel" => self.toggle_agent(),
+            "Agent: New Chat Session" => {
+                if self.layout.is_horizon() {
+                    self.inspector_open = true;
+                    self.inspector_tab = crate::horizon::InspectorTab::Agent;
+                } else {
+                    self.agent_open = true;
+                }
+                self.agent.new_chat();
+            }
+            "Agent: Switch to Claude" => {
+                self.agent.select_agent(crate::acp::AgentKind::Claude);
+                self.save_config();
+            }
+            "Agent: Switch to Antigravity" => {
+                self.agent.select_agent(crate::acp::AgentKind::Antigravity);
+                self.save_config();
+            }
+            "Agent: Switch to Codex" => {
+                self.agent.select_agent(crate::acp::AgentKind::Codex);
+                self.save_config();
+            }
+            "Agent: Switch to OpenCode" => {
+                self.agent.select_agent(crate::acp::AgentKind::OpenCode);
+                self.save_config();
+            }
+            "Agent: Switch to Devin CLI" => {
+                self.agent.select_agent(crate::acp::AgentKind::Devin);
                 self.save_config();
             }
             _ => {
@@ -1994,6 +2078,21 @@ impl OxideApp {
                             .clicked()
                         {
                             self.sidebar_open = !self.sidebar_open;
+                        }
+                        let ag_g = if self.agent_open {
+                            ci::LAYOUT_SIDEBAR_RIGHT
+                        } else {
+                            ci::LAYOUT_SIDEBAR_RIGHT_OFF
+                        };
+                        if icons::icon_button(
+                            ui,
+                            ag_g,
+                            "Toggle ACP Agent Panel (Ctrl+Shift+A)",
+                            &theme,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_agent();
                         }
                         title_drag_space(ui, ui.available_width());
                     });
@@ -3774,6 +3873,21 @@ impl eframe::App for OxideApp {
         }
         self.poll_diagnostics();
         self.lsp.poll();
+        let agent_effect = self.agent.poll();
+        if !agent_effect.reload_paths.is_empty() {
+            self.reload_paths(&agent_effect.reload_paths);
+            if let Some(ws) = self.workspace.as_mut() {
+                ws.refresh();
+            }
+        }
+        if agent_effect.refresh_git {
+            if let Some(ws) = &self.workspace {
+                self.git.request_status(ws.root.clone());
+            }
+        }
+        if let Some(msg) = agent_effect.notice {
+            self.status(msg);
+        }
         if self.lsp.diagnostics_version != self.lsp_diagnostics_seen {
             self.lsp_diagnostics_seen = self.lsp.diagnostics_version;
             self.merge_diagnostics();
@@ -3797,6 +3911,7 @@ impl eframe::App for OxideApp {
             crate::studio::UiLayout::Studio => {
                 crate::studio::header(self, ctx);
                 crate::ui_sidebar::show(self, ctx);
+                crate::ui_agent::show_side_panel(self, ctx);
                 crate::ui_bottom::show(self, ctx);
                 crate::ui_editor::show(self, ctx);
             }
@@ -3804,6 +3919,7 @@ impl eframe::App for OxideApp {
                 self.show_menu(ctx);
                 self.show_status(ctx);
                 crate::ui_sidebar::show(self, ctx);
+                crate::ui_agent::show_side_panel(self, ctx);
                 crate::ui_bottom::show(self, ctx);
                 crate::ui_editor::show(self, ctx);
             }
@@ -3849,7 +3965,7 @@ impl eframe::App for OxideApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
 
-        if self.terminal.is_busy() || self.diag_busy {
+        if self.terminal.is_busy() || self.diag_busy || self.agent.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }

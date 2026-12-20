@@ -42,7 +42,11 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             app.theme.bg,
             egui::Margin {
                 left: if app.sidebar_open { 0 } else { EDGE },
-                right: if app.bottom_open { 0 } else { EDGE },
+                right: if app.bottom_open || app.agent_open {
+                    0
+                } else {
+                    EDGE
+                },
                 top: 0,
                 bottom: EDGE,
             },

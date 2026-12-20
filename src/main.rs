@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod acp;
 mod app;
 mod buffer;
 mod diagnostics;
@@ -33,6 +34,7 @@ mod studio;
 mod terminal;
 mod theme;
 mod timespan_patch;
+mod ui_agent;
 mod ui_bottom;
 mod ui_editor;
 mod ui_menu;

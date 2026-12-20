@@ -34,6 +34,7 @@ pub enum InspectorTab {
     Git,
     Symbols,
     Checks,
+    Agent,
 }
 
 impl InspectorTab {
@@ -42,6 +43,7 @@ impl InspectorTab {
             "git" | "scm" => Some(Self::Git),
             "symbols" | "outline" => Some(Self::Symbols),
             "checks" | "problems" | "lsp" => Some(Self::Checks),
+            "agent" | "chat" | "acp" | "copilot" => Some(Self::Agent),
             _ => None,
         }
     }
@@ -598,7 +600,7 @@ fn inspector_toggle(ui: &mut egui::Ui, theme: &Theme, active: bool) -> Response 
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Toggle Live Git & Symbols Inspector")
+        .on_hover_text("Toggle Live Inspector (Git, Symbols, Checks, Agent)")
 }
 
 /// Accent split button (`▶ Run` + `▾` tasks menu) for Cargo projects.
@@ -720,8 +722,9 @@ pub fn dock(app: &mut OxideApp, ctx: &egui::Context) {
             let full = ui.max_rect();
 
             // Compute dock layout: centered floating capsule, flanked by left & right telemetry.
-            let compact = full.width() < 1140.0;
-            let items: [(&str, char, bool, usize, &str); 7] = [
+            let compact = full.width() < 1220.0;
+            let pending_agent = app.agent.pending_changes_count();
+            let items: [(&str, char, bool, usize, &str); 8] = [
                 (
                     "Files",
                     ci::FILES,
@@ -749,6 +752,13 @@ pub fn dock(app: &mut OxideApp, ctx: &egui::Context) {
                     app.inspector_open && app.inspector_tab == InspectorTab::Symbols,
                     0,
                     "Live Symbols Map",
+                ),
+                (
+                    "Agent",
+                    ci::CHAT_SPARKLE,
+                    app.inspector_open && app.inspector_tab == InspectorTab::Agent,
+                    pending_agent,
+                    "ACP Agent Harness (Ctrl+Shift+A)",
                 ),
                 (
                     "Terminal",
@@ -968,9 +978,10 @@ pub fn dock(app: &mut OxideApp, ctx: &egui::Context) {
                         1 => toggle_left_activity(app, Activity::Search),
                         2 => toggle_inspector(app, InspectorTab::Git),
                         3 => toggle_inspector(app, InspectorTab::Symbols),
-                        4 => app.toggle_terminal(),
-                        5 => toggle_left_activity(app, Activity::Debug),
-                        6 => toggle_left_activity(app, Activity::Settings),
+                        4 => toggle_inspector(app, InspectorTab::Agent),
+                        5 => app.toggle_terminal(),
+                        6 => toggle_left_activity(app, Activity::Debug),
+                        7 => toggle_left_activity(app, Activity::Settings),
                         _ => {}
                     }
                 }
