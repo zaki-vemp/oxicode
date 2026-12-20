@@ -979,7 +979,10 @@ pub fn dock(app: &mut OxideApp, ctx: &egui::Context) {
                         2 => toggle_inspector(app, InspectorTab::Git),
                         3 => toggle_inspector(app, InspectorTab::Symbols),
                         4 => toggle_inspector(app, InspectorTab::Agent),
-                        5 => app.toggle_terminal(),
+                        5 => {
+                            app.agent_maximized = false;
+                            app.toggle_terminal();
+                        }
                         6 => toggle_left_activity(app, Activity::Debug),
                         7 => toggle_left_activity(app, Activity::Settings),
                         _ => {}
@@ -1063,6 +1066,7 @@ pub fn dock(app: &mut OxideApp, ctx: &egui::Context) {
 }
 
 fn toggle_left_activity(app: &mut OxideApp, target: Activity) {
+    app.agent_maximized = false;
     if app.sidebar_open && app.activity == target {
         app.sidebar_open = false;
     } else {
@@ -1072,6 +1076,13 @@ fn toggle_left_activity(app: &mut OxideApp, target: Activity) {
 }
 
 fn toggle_inspector(app: &mut OxideApp, tab: InspectorTab) {
+    if app.agent_maximized && tab == InspectorTab::Agent {
+        app.agent_maximized = false;
+        return;
+    }
+    if tab != InspectorTab::Agent {
+        app.agent_maximized = false;
+    }
     if app.inspector_open && app.inspector_tab == tab {
         app.inspector_open = false;
     } else {

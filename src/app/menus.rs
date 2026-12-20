@@ -193,6 +193,12 @@ const MENUS: &[(&str, &[Entry])] = &[
                 Key::A,
                 OxideApp::toggle_agent,
             ),
+            key(
+                "Maximize Agent Full Screen",
+                SHIFT,
+                Key::L,
+                OxideApp::toggle_agent_maximized,
+            ),
             Layouts,
             Themes,
         ],
@@ -637,6 +643,7 @@ impl OxideApp {
     }
 
     pub(crate) fn show_activity(&mut self, activity: Activity) {
+        self.agent_maximized = false;
         if self.layout.is_horizon() && activity == Activity::Git {
             self.inspector_tab = crate::horizon::InspectorTab::Git;
             self.inspector_open = true;
@@ -647,6 +654,7 @@ impl OxideApp {
     }
 
     pub(crate) fn show_panel(&mut self, panel: BottomTab) {
+        self.agent_maximized = false;
         self.bottom_open = true;
         self.bottom_tab = panel;
         if panel == BottomTab::Terminal {

@@ -120,6 +120,7 @@ pub struct OxideApp {
     pub inspector_open: bool,
     pub inspector_tab: crate::horizon::InspectorTab,
     pub agent_open: bool,
+    pub agent_maximized: bool,
     pub agent: crate::acp::AcpHarness,
     pub bottom_open: bool,
     pub bottom_tab: BottomTab,
@@ -273,14 +274,41 @@ impl OxideApp {
         if self.layout.is_horizon() {
             if self.inspector_open && self.inspector_tab == crate::horizon::InspectorTab::Agent {
                 self.inspector_open = false;
+                self.agent_maximized = false;
             } else {
                 self.inspector_tab = crate::horizon::InspectorTab::Agent;
                 self.inspector_open = true;
             }
         } else {
             self.agent_open = !self.agent_open;
+            if !self.agent_open {
+                self.agent_maximized = false;
+            }
         }
         self.save_config();
+    }
+
+    pub fn agent_is_maximized(&self) -> bool {
+        self.agent_maximized
+            && if self.layout.is_horizon() {
+                self.inspector_open && self.inspector_tab == crate::horizon::InspectorTab::Agent
+            } else {
+                self.agent_open
+            }
+    }
+
+    pub fn toggle_agent_maximized(&mut self) {
+        if self.agent_is_maximized() {
+            self.agent_maximized = false;
+        } else {
+            if self.layout.is_horizon() {
+                self.inspector_open = true;
+                self.inspector_tab = crate::horizon::InspectorTab::Agent;
+            } else {
+                self.agent_open = true;
+            }
+            self.agent_maximized = true;
+        }
     }
 
     pub fn select_extension_theme(&mut self, id: String) {
@@ -375,6 +403,7 @@ impl OxideApp {
             inspector_open: true,
             inspector_tab: crate::horizon::InspectorTab::Git,
             agent_open: false,
+            agent_maximized: false,
             agent: crate::acp::AcpHarness::new(
                 ctx.clone(),
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -606,6 +635,9 @@ impl OxideApp {
         if std::env::var_os("OXIDE_AGENT_DEMO").is_some() {
             app.agent.seed_demo_conversation();
         }
+        if std::env::var_os("OXIDE_AGENT_MAX").is_some() {
+            app.toggle_agent_maximized();
+        }
 
         theme::apply(
             &cc.egui_ctx,
@@ -810,6 +842,7 @@ impl OxideApp {
     }
 
     pub fn open_file(&mut self, path: &Path) {
+        self.agent_maximized = false;
         self.git_diff = None;
         self.commit_diff_meta = None;
         self.git.cancel_diff();
@@ -1818,6 +1851,11 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("View", "View: Classic Layout", ""),
     ("View", "View: Toggle Live Inspector", ""),
     ("Agent", "Agent: Toggle ACP Harness Panel", "Ctrl+Shift+A"),
+    (
+        "Agent",
+        "Agent: Maximize / Restore Full Screen",
+        "Ctrl+Shift+L",
+    ),
     ("Agent", "Agent: New Chat Session", ""),
     ("Agent", "Agent: Switch to Claude", ""),
     ("Agent", "Agent: Switch to Antigravity", ""),
@@ -1927,6 +1965,7 @@ impl OxideApp {
                 self.save_config();
             }
             "Agent: Toggle ACP Harness Panel" => self.toggle_agent(),
+            "Agent: Maximize / Restore Full Screen" => self.toggle_agent_maximized(),
             "Agent: New Chat Session" => {
                 if self.layout.is_horizon() {
                     self.inspector_open = true;
@@ -3899,29 +3938,42 @@ impl eframe::App for OxideApp {
         }
         self.update_title(ctx);
 
+        let agent_full = self.agent_is_maximized();
         match self.layout {
             crate::studio::UiLayout::Horizon => {
                 crate::horizon::bridge(self, ctx);
                 crate::horizon::dock(self, ctx);
-                crate::ui_sidebar::show(self, ctx);
-                crate::horizon::inspector::show(self, ctx);
-                crate::ui_bottom::show(self, ctx);
-                crate::ui_editor::show(self, ctx);
+                if agent_full {
+                    crate::ui_agent::show_maximized(self, ctx);
+                } else {
+                    crate::ui_sidebar::show(self, ctx);
+                    crate::horizon::inspector::show(self, ctx);
+                    crate::ui_bottom::show(self, ctx);
+                    crate::ui_editor::show(self, ctx);
+                }
             }
             crate::studio::UiLayout::Studio => {
                 crate::studio::header(self, ctx);
-                crate::ui_sidebar::show(self, ctx);
-                crate::ui_agent::show_side_panel(self, ctx);
-                crate::ui_bottom::show(self, ctx);
-                crate::ui_editor::show(self, ctx);
+                if agent_full {
+                    crate::ui_agent::show_maximized(self, ctx);
+                } else {
+                    crate::ui_sidebar::show(self, ctx);
+                    crate::ui_agent::show_side_panel(self, ctx);
+                    crate::ui_bottom::show(self, ctx);
+                    crate::ui_editor::show(self, ctx);
+                }
             }
             crate::studio::UiLayout::Classic => {
                 self.show_menu(ctx);
                 self.show_status(ctx);
-                crate::ui_sidebar::show(self, ctx);
-                crate::ui_agent::show_side_panel(self, ctx);
-                crate::ui_bottom::show(self, ctx);
-                crate::ui_editor::show(self, ctx);
+                if agent_full {
+                    crate::ui_agent::show_maximized(self, ctx);
+                } else {
+                    crate::ui_sidebar::show(self, ctx);
+                    crate::ui_agent::show_side_panel(self, ctx);
+                    crate::ui_bottom::show(self, ctx);
+                    crate::ui_editor::show(self, ctx);
+                }
             }
         }
         self.show_palette(ctx);

@@ -123,6 +123,8 @@ pub mod ci {
     pub const PASS_FILLED: char = '\u{ebb3}';
     pub const PLUG: char = '\u{eb2d}';
     pub const ROBOT: char = '\u{ec20}';
+    pub const SCREEN_FULL: char = '\u{eb4c}';
+    pub const SCREEN_NORMAL: char = '\u{eb4d}';
     pub const SEND: char = '\u{ec0f}';
     pub const SHIELD: char = '\u{eb53}';
     pub const SPARKLE: char = '\u{ec10}';

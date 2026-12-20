@@ -142,20 +142,78 @@ pub fn show_side_panel(app: &mut OxideApp, ctx: &egui::Context) {
     }
 }
 
-/// Render the Agent harness body inside any container (Horizon inspector tab or side panel).
+/// Render the Agent harness maximized across the entire editor workspace
+/// (Antigravity / full-screen focus mode), with a centered reading column.
+pub fn show_maximized(app: &mut OxideApp, ctx: &egui::Context) {
+    let theme = app.theme.clone();
+    let horizon = app.layout.is_horizon();
+    let studio = app.layout.is_studio();
+    let frame = if horizon {
+        crate::horizon::plane_frame(
+            &theme,
+            theme.sidebar,
+            Margin {
+                left: crate::horizon::OUTER,
+                right: crate::horizon::OUTER,
+                top: 0,
+                bottom: 0,
+            },
+        )
+    } else if studio {
+        crate::studio::island(
+            &theme,
+            theme.sidebar,
+            Margin {
+                left: crate::studio::EDGE,
+                right: crate::studio::EDGE,
+                top: 0,
+                bottom: crate::studio::EDGE,
+            },
+        )
+    } else {
+        egui::Frame::central_panel(&ctx.style())
+            .fill(theme.sidebar)
+            .inner_margin(Margin::ZERO)
+    };
+
+    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        if horizon {
+            let outer_top = ui.max_rect();
+            crate::horizon::paint_top_highlight(
+                ui.painter(),
+                outer_top,
+                &theme,
+                crate::horizon::RADIUS as f32,
+            );
+        }
+        show_contents_mode(app, ui, &theme, !horizon, true);
+    });
+}
+
+/// Render the Agent harness body inside a docked right-side container.
 pub fn show_contents(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, show_close: bool) {
+    show_contents_mode(app, ui, theme, show_close, false);
+}
+
+fn show_contents_mode(
+    app: &mut OxideApp,
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    show_close: bool,
+    maximized: bool,
+) {
     let rad = radius(app);
     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-    // 1. Top Agent Switcher & Toolbar.
-    header_bar(app, ui, theme, rad, show_close);
+    // 1. Top Agent Switcher & Toolbar (full width).
+    header_bar(app, ui, theme, rad, show_close, maximized);
 
-    // 2. Optional inline Settings or Protocol Logs drawer.
+    // 2. Optional inline Settings or Protocol Logs drawer (centered when maximized).
     if app.agent.show_settings {
-        settings_drawer(app, ui, theme, rad);
+        centered_column(ui, maximized, |ui| settings_drawer(app, ui, theme, rad));
     }
     if app.agent.show_logs {
-        logs_drawer(app, ui, theme, rad);
+        centered_column(ui, maximized, |ui| logs_drawer(app, ui, theme, rad));
     }
 
     // 3. Allocate remaining vertical area: scrollable conversation + bottom composer stack.
@@ -175,7 +233,7 @@ pub fn show_contents(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, show_
     } else {
         0.0
     };
-    let composer_h = 118.0 + review_h + attach_picker_h;
+    let composer_h = (if maximized { 132.0 } else { 118.0 }) + review_h + attach_picker_h;
 
     let avail = ui.available_rect_before_wrap();
     let feed_h = (avail.height() - composer_h).max(120.0);
@@ -186,25 +244,27 @@ pub fn show_contents(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, show_
     let mut feed_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(feed_rect)
-            .id_salt("agent-feed-area"),
+            .id_salt(("agent-feed-area", maximized)),
     );
     feed_ui.shrink_clip_rect(feed_rect);
-    conversation_feed(app, &mut feed_ui, theme, rad);
+    conversation_feed(app, &mut feed_ui, theme, rad, maximized);
 
     // Bottom docked stack: Pending Review Bar + optional Attach Picker + Composer.
     let mut dock_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(dock_rect)
-            .id_salt("agent-dock-area"),
+            .id_salt(("agent-dock-area", maximized)),
     );
     dock_ui.shrink_clip_rect(dock_rect);
-    if pending_count > 0 {
-        pending_review_bar(app, &mut dock_ui, theme, rad);
-    }
-    if app.agent.show_attach_picker {
-        attach_file_drawer(app, &mut dock_ui, theme, rad);
-    }
-    composer_box(app, &mut dock_ui, theme, rad);
+    centered_column(&mut dock_ui, maximized, |ui| {
+        if pending_count > 0 {
+            pending_review_bar(app, ui, theme, rad);
+        }
+        if app.agent.show_attach_picker {
+            attach_file_drawer(app, ui, theme, rad);
+        }
+        composer_box(app, ui, theme, rad, maximized);
+    });
 
     // Keep repainting smoothly while thinking/streaming so timers stay live.
     if app.agent.is_busy() {
@@ -213,10 +273,43 @@ pub fn show_contents(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, show_
     }
 }
 
+/// Center content in a comfortable 860px reading column when maximized; full width when docked.
+fn centered_column(ui: &mut egui::Ui, maximized: bool, body: impl FnOnce(&mut egui::Ui)) {
+    if !maximized {
+        body(ui);
+        return;
+    }
+    let avail = ui.available_width();
+    let col_w = avail.min(860.0);
+    let side = ((avail - col_w) * 0.5).max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if side > 0.0 {
+            ui.add_space(side);
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(col_w, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(col_w);
+                body(ui);
+            },
+        );
+    });
+}
+
 // ---------- Header Bar & Agent Switcher ----------
 
-fn header_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32, show_close: bool) {
-    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+fn header_bar(
+    app: &mut OxideApp,
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    rad: f32,
+    show_close: bool,
+    maximized: bool,
+) {
+    let bar_h = if maximized { 46.0 } else { 40.0 };
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
     let p = ui.painter();
     p.line_segment(
         [
@@ -228,10 +321,10 @@ fn header_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32, sh
 
     let mut row = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(bar.shrink2(Vec2::new(10.0, 0.0)))
+            .max_rect(bar.shrink2(Vec2::new(if maximized { 16.0 } else { 10.0 }, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    row.spacing_mut().item_spacing.x = 4.0;
+    row.spacing_mut().item_spacing.x = 6.0;
 
     // Agent Switcher dropdown pill.
     let selected = app.agent.selected_agent();
@@ -376,14 +469,44 @@ fn header_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32, sh
             }
         });
 
+    if maximized {
+        let ws_name = app.workspace_name();
+        row.add_space(4.0);
+        row.label(
+            egui::RichText::new(format!("{ws_name}  ·  Full Screen"))
+                .size(11.5)
+                .color(theme.dim),
+        );
+    }
+
     // Right toolbar icons.
     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = 3.0;
         if show_close
             && tool_icon_btn(ui, theme, "ag-close", ci::CLOSE, "Close Agent Panel", false).clicked()
         {
             app.agent_open = false;
+            app.agent_maximized = false;
             app.save_config();
+        }
+        if maximized {
+            if restore_split_btn(ui, theme, rad)
+                .on_hover_text("Restore Split View (Ctrl+Shift+L)")
+                .clicked()
+            {
+                app.toggle_agent_maximized();
+            }
+        } else if tool_icon_btn(
+            ui,
+            theme,
+            "ag-maximize",
+            ci::SCREEN_FULL,
+            "Maximize Agent Full Screen (Ctrl+Shift+L)",
+            false,
+        )
+        .clicked()
+        {
+            app.toggle_agent_maximized();
         }
         if tool_icon_btn(
             ui,
@@ -514,6 +637,43 @@ fn tool_icon_btn(
     };
     let _ = salt;
     icons::codicon(p, r.center(), glyph, 14.0, col);
+    resp
+}
+
+fn restore_split_btn(ui: &mut egui::Ui, theme: &Theme, rad: f32) -> Response {
+    let g =
+        ui.painter()
+            .layout_no_wrap("Split View".into(), FontId::proportional(11.5), theme.text);
+    let w = 8.0 + 14.0 + 5.0 + g.size().x + 9.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ht = hover_t(ui, &resp);
+    let r = pressed_rect(rect, &resp);
+    let p = ui.painter();
+    p.rect_filled(
+        r,
+        rad.min(7.0),
+        mix(surface_card(theme), theme.raised(), 0.55 * ht),
+    );
+    icons::rect_outline(
+        p,
+        r,
+        mix(edge_color(theme), theme.accent, 0.5 * ht),
+        1.0,
+        rad.min(7.0),
+    );
+    icons::codicon(
+        p,
+        egui::pos2(r.left() + 14.0, r.center().y),
+        ci::SCREEN_NORMAL,
+        13.0,
+        mix(theme.dim, theme.accent, ht),
+    );
+    p.galley(
+        egui::pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0),
+        g,
+        theme.text,
+    );
     resp
 }
 
@@ -698,14 +858,20 @@ fn logs_drawer(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
 
 // ---------- Conversation Feed ----------
 
-fn conversation_feed(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
+fn conversation_feed(
+    app: &mut OxideApp,
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    rad: f32,
+    maximized: bool,
+) {
     if app.agent.messages.is_empty() {
-        empty_welcome(app, ui, theme, rad);
+        empty_welcome(app, ui, theme, rad, maximized);
         return;
     }
 
     let mut scroll = egui::ScrollArea::vertical()
-        .id_salt("agent-chat-scroll")
+        .id_salt(("agent-chat-scroll", maximized))
         .auto_shrink([false, false]);
     if app.agent.scroll_to_bottom {
         scroll = scroll.stick_to_bottom(true);
@@ -726,40 +892,43 @@ fn conversation_feed(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: 
 
     let msg_count = app.agent.messages.len();
     scroll.show(ui, |ui| {
-        egui::Frame::NONE
-            .inner_margin(Margin::symmetric(10, 10))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
-                for m_idx in 0..msg_count {
-                    let msg = app.agent.messages[m_idx].clone();
-                    match msg.role {
-                        MessageRole::User => {
-                            render_user_message(ui, theme, rad, &msg);
-                        }
-                        MessageRole::Assistant => {
-                            render_assistant_message(
-                                app,
-                                ui,
-                                theme,
-                                rad,
-                                &msg,
-                                &mut toggle_thinking,
-                                &mut toggle_tool,
-                                &mut toggle_change_expand,
-                                &mut accept_change,
-                                &mut reject_change,
-                                &mut reapply_change,
-                                &mut open_diff_change,
-                                &mut open_file_path,
-                                &mut answer_perm,
-                                &mut insert_snippet,
-                                &mut copy_snippet,
-                            );
+        centered_column(ui, maximized, |ui| {
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(10, if maximized { 18 } else { 10 }))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = if maximized { 14.0 } else { 10.0 };
+                    for m_idx in 0..msg_count {
+                        let msg = app.agent.messages[m_idx].clone();
+                        match msg.role {
+                            MessageRole::User => {
+                                render_user_message(ui, theme, rad, &msg);
+                            }
+                            MessageRole::Assistant => {
+                                render_assistant_message(
+                                    app,
+                                    ui,
+                                    theme,
+                                    rad,
+                                    maximized,
+                                    &msg,
+                                    &mut toggle_thinking,
+                                    &mut toggle_tool,
+                                    &mut toggle_change_expand,
+                                    &mut accept_change,
+                                    &mut reject_change,
+                                    &mut reapply_change,
+                                    &mut open_diff_change,
+                                    &mut open_file_path,
+                                    &mut answer_perm,
+                                    &mut insert_snippet,
+                                    &mut copy_snippet,
+                                );
+                            }
                         }
                     }
-                }
-                ui.add_space(6.0);
-            });
+                    ui.add_space(8.0);
+                });
+        });
     });
 
     app.agent.scroll_to_bottom = false;
@@ -805,10 +974,12 @@ fn conversation_feed(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: 
         }
     }
     if let Some(cid) = open_diff_change {
+        app.agent_maximized = false;
         open_change_in_diff_view(app, cid);
     }
     if let Some(path) = open_file_path {
         if path.exists() {
+            app.agent_maximized = false;
             app.open_file(&path);
         }
     }
@@ -824,7 +995,7 @@ fn conversation_feed(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: 
     }
 }
 
-fn empty_welcome(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
+fn empty_welcome(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32, maximized: bool) {
     let selected = app.agent.selected_agent();
     let detected = app.agent.selected_detected().cloned();
     let avail = detected.as_ref().is_some_and(|d| d.available());
@@ -834,12 +1005,13 @@ fn empty_welcome(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32)
     let mut pick_agent: Option<AgentKind> = None;
 
     egui::ScrollArea::vertical()
-        .id_salt("agent-welcome-scroll")
+        .id_salt(("agent-welcome-scroll", maximized))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            egui::Frame::NONE
-                .inner_margin(Margin::symmetric(14, 18))
-                .show(ui, |ui| {
+            centered_column(ui, maximized, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(14, if maximized { 56 } else { 18 }))
+                    .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 12.0;
 
                     // Calm icon mark + title.
@@ -1071,6 +1243,7 @@ fn empty_welcome(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32)
                         }
                     });
                 });
+            });
         });
 
     if let Some(kind) = pick_agent {
@@ -1140,6 +1313,7 @@ fn render_assistant_message(
     ui: &mut egui::Ui,
     theme: &Theme,
     rad: f32,
+    maximized: bool,
     msg: &crate::acp::ChatMessage,
     toggle_thinking: &mut Option<(u64, usize)>,
     toggle_tool: &mut Option<(u64, usize)>,
@@ -1266,6 +1440,7 @@ fn render_assistant_message(
                             ui,
                             theme,
                             rad,
+                            maximized,
                             change,
                             toggle_change_expand,
                             accept_change,
@@ -1636,6 +1811,7 @@ fn render_code_change_card(
     ui: &mut egui::Ui,
     theme: &Theme,
     rad: f32,
+    maximized: bool,
     change: &FileChange,
     toggle_expand: &mut Option<u64>,
     accept_out: &mut Option<u64>,
@@ -1822,7 +1998,7 @@ fn render_code_change_card(
                     ],
                     Stroke::new(1.0_f32, with_alpha(theme.text, 0.06)),
                 );
-                render_inline_diff_preview(ui, theme, change, open_diff_out);
+                render_inline_diff_preview(ui, theme, change, maximized, open_diff_out);
             }
 
             // Action footer row: Accept / Reject (or status + undo).
@@ -1925,23 +2101,25 @@ fn render_inline_diff_preview(
     ui: &mut egui::Ui,
     theme: &Theme,
     change: &FileChange,
+    maximized: bool,
     open_diff_out: &mut Option<u64>,
 ) {
-    // Select changed lines plus 1 context line around each hunk for compact scanability.
+    // Select changed lines plus surrounding context.
+    let ctx_lines = if maximized { 2 } else { 1 };
     let rows = &change.diff_rows;
     let n = rows.len();
     let mut keep = vec![false; n];
     for (i, row) in rows.iter().enumerate() {
         if row.tag != DiffTag::Equal {
-            let lo = i.saturating_sub(1);
-            let hi = (i + 2).min(n);
+            let lo = i.saturating_sub(ctx_lines);
+            let hi = (i + ctx_lines + 1).min(n);
             for slot in &mut keep[lo..hi] {
                 *slot = true;
             }
         }
     }
 
-    const MAX_PREVIEW_LINES: usize = 8;
+    let max_preview_lines: usize = if maximized { 18 } else { 8 };
     let mut shown = 0usize;
     let mut hidden_after = 0usize;
     let mut skipped_run = 0usize;
@@ -1966,7 +2144,7 @@ fn render_inline_diff_preview(
                     skipped_run += 1;
                     continue;
                 }
-                if shown >= MAX_PREVIEW_LINES {
+                if shown >= max_preview_lines {
                     hidden_after += 1;
                     continue;
                 }
@@ -2488,6 +2666,7 @@ fn pending_review_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad:
         app.status(format!("Reverted {n} agent file change(s)"));
     }
     if let Some(cid) = open_diff_id {
+        app.agent_maximized = false;
         open_change_in_diff_view(app, cid);
     }
 }
@@ -2571,7 +2750,7 @@ fn attach_file_drawer(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad:
 
 // ---------- Composer Box ----------
 
-fn composer_box(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
+fn composer_box(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32, maximized: bool) {
     let selected = app.agent.selected_agent();
     let busy = app.agent.is_busy();
     let input_id = ui.id().with("agent-composer-input");
@@ -2683,8 +2862,8 @@ fn composer_box(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) 
 
                     // Multiline prompt text input.
                     egui::ScrollArea::vertical()
-                        .id_salt("agent-input-scroll")
-                        .max_height(64.0)
+                        .id_salt(("agent-input-scroll", maximized))
+                        .max_height(if maximized { 92.0 } else { 64.0 })
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.add(
@@ -2698,9 +2877,9 @@ fn composer_box(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) 
                                         ))
                                         .color(with_alpha(theme.dim, 0.9)),
                                     )
-                                    .font(FontId::proportional(12.5))
+                                    .font(FontId::proportional(if maximized { 13.0 } else { 12.5 }))
                                     .desired_width(f32::INFINITY)
-                                    .desired_rows(2),
+                                    .desired_rows(if maximized { 3 } else { 2 }),
                             );
                         });
 
