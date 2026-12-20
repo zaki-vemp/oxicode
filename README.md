@@ -1,32 +1,157 @@
+<div align="center">
+
+<img src="packaging/icons/oxide-code-128.png" alt="OxideCode icon" width="88" height="88" />
+
 # OxideCode
 
-A native Rust desktop code editor with a VS Code inspired workbench, built with
-[egui/eframe](https://github.com/emilk/egui). No Electron or embedded webview.
-This is an independent editor under development, not a feature-complete or
-pixel-identical VS Code replacement.
+**A pure-Rust native desktop code editor with a built-in multi-agent ACP harness, LSP IntelliSense, Git workbench, and three switchable layouts.**
+
+No Electron. No embedded webview. Built with [egui/eframe](https://github.com/emilk/egui) for **macOS, Windows, and Linux**.
+
+<p>
+  <a href="https://github.com/zaki-vemp/oxicode/releases/latest"><strong>⬇ Download Latest Release</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#videos"><strong>▶ Watch Videos</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#screenshots"><strong>🖼 Screenshots</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#features"><strong>✨ Features</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/zaki-vemp/oxicode/actions/workflows/release.yml"><strong>Nightly CI Builds</strong></a>
+</p>
+
+<p>
+  <a href="https://github.com/zaki-vemp/oxicode/releases/latest"><img src="https://img.shields.io/github/v/release/zaki-vemp/oxicode?label=download&color=eb5e34&style=flat-square" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License" /></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2ea44f?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20egui-orange?style=flat-square" alt="Built with Rust and egui" />
+</p>
+
+<br />
+
+<img src="docs/screenshots/horizon/horizon-agent-panel.png" alt="OxideCode Horizon layout with ACP Agent harness in Oxide Carbon" width="100%" />
+
+</div>
+
+---
+
+OxideCode is an independent editor under active development, inspired by the VS Code workbench — not a feature-complete or pixel-identical VS Code replacement.
 
 ## Download
 
-Installers are built by GitHub Actions for every tagged release (see
-[Releases](https://github.com/zaki-vemp/oxicode/releases)); the latest
-untagged builds are attached to runs of the `release` workflow under
-[Actions](https://github.com/zaki-vemp/oxicode/actions/workflows/release.yml).
+**[⬇ Download the latest OxideCode installers](https://github.com/zaki-vemp/oxicode/releases/latest)** — browse [all releases](https://github.com/zaki-vemp/oxicode/releases), or grab the latest untagged builds attached to runs of the `release` workflow under [GitHub Actions](https://github.com/zaki-vemp/oxicode/actions/workflows/release.yml).
 
-| Platform | Files |
+| Platform | Package | Install / Run |
+| --- | --- | --- |
+| **macOS 11+** (Apple silicon & Intel) | `OxideCode-<version>-macos-universal.dmg` / `.zip` | Drag to Applications; first launch: right-click → **Open** |
+| **Windows 10/11** (x64) | `OxideCode-<version>-windows-x64-setup.exe` / `.zip` | Per-user or all-users installer (optional PATH & context menu) or portable `.zip` |
+| **Debian, Ubuntu, Mint, Pop!\_OS** | `oxide-code_<version>_amd64.deb` / `_arm64.deb` | `sudo apt install ./oxide-code_*.deb` |
+| **Fedora, openSUSE, RHEL** | `oxide-code-<version>.x86_64.rpm` / `.aarch64.rpm` | `sudo dnf install ./oxide-code-*.rpm` |
+| **Any Linux** | `OxideCode-<version>-x86_64.AppImage` / `-aarch64.AppImage` / `.tar.gz` | `chmod +x` and run, or extract the portable `.tar.gz` |
+
+Every GitHub Release includes a `SHA256SUMS` checksum file. The macOS build is ad-hoc signed, not notarized: on first launch right-click **OxideCode** in Applications and choose **Open**. To cut a new release, push a tag such as `v0.1.5`.
+
+## Videos
+
+Two walkthrough recordings captured directly from the running native app at `1360×840`, `30 fps`. Click either preview to open the full MP4 file. *(GitHub strips inline relative `<video>` tags in Markdown READMEs.)*
+
+| **Video 1 · Horizon Architecture & Workbench Tour** (`0:28`) | **Video 2 · ACP Agent Harness, Layouts & Themes** (`0:33`) |
 | --- | --- |
-| Debian, Ubuntu, Mint, Pop!_OS | `oxide-code_<version>_amd64.deb` / `_arm64.deb` — `sudo apt install ./oxide-code_*.deb` |
-| Fedora, openSUSE, RHEL | `oxide-code-<version>.x86_64.rpm` / `.aarch64.rpm` — `sudo dnf install ./oxide-code-*.rpm` |
-| Any Linux | `OxideCode-<version>-x86_64.AppImage` / `-aarch64.AppImage` — `chmod +x` and run; or the portable `.tar.gz` |
-| Windows 10/11 | `OxideCode-<version>-windows-x64-setup.exe` (per-user or all-users install, optional PATH and "Open with OxideCode" menu), or the portable `.zip` |
-| macOS 11+ (Apple silicon and Intel) | `OxideCode-<version>-macos-universal.dmg` or `.zip` |
+| [<img src="docs/demo/oxide-horizon-poster.jpg" alt="Watch Video 1: Horizon Architecture and Workbench Tour" width="100%" />](docs/demo/oxide-horizon-demo.mp4) | [<img src="docs/demo/oxide-agent-workflow-poster.jpg" alt="Watch Video 2: ACP Agent Harness, Layouts and Themes" width="100%" />](docs/demo/oxide-agent-workflow-demo.mp4) |
+| Explores the 3-plane Horizon canvas: Launchpad, editor tabs & minimap hunk radar, live side-by-side Git diff, cursor-tracking Symbols map, Checks, Settings, and theme switching. | Walks through the built-in ACP Agent panel: 5 coding agents, model/thinking-effort/mode pickers, custom context modal, full-screen Agent view, Studio & Classic layouts, and Solarized themes. |
+| [Open MP4 (`1.5 MB`)](docs/demo/oxide-horizon-demo.mp4) · [Interactive showcase](docs/showcase/index.html) | [Open MP4 (`3.0 MB`)](docs/demo/oxide-agent-workflow-demo.mp4) |
 
-The macOS build is ad-hoc signed, not notarized: on first launch right-click
-OxideCode in Applications and choose **Open**. Every release has a
-`SHA256SUMS` file. To cut a release, push a tag such as `v0.1.0`.
+## Screenshots
+
+Every screenshot is captured straight from OxideCode's native framebuffer — no mockups. See [docs/screenshots.md](docs/screenshots.md) for the complete full-resolution gallery.
+
+### Built-in ACP Agent Harness
+
+| Agent Switcher (5 Coding Agents) | Model & Thinking Effort Picker |
+| --- | --- |
+| <img src="docs/screenshots/horizon/horizon-agent-switcher.png" alt="ACP Agent switcher popup showing Claude, Antigravity, Codex, OpenCode, and Devin CLI" width="100%" /> | <img src="docs/screenshots/horizon/horizon-agent-model.png" alt="Model and thinking effort picker inside Oxide Blueprint theme" width="100%" /> |
+| **Custom Context Attachment Modal** | **Full-Screen Maximized Agent Mode** |
+| <img src="docs/screenshots/horizon/horizon-agent-context.png" alt="Structured custom context attachment modal" width="100%" /> | <img src="docs/screenshots/horizon/horizon-agent-maximized.png" alt="Maximized full-screen ACP Agent view with inline diff review" width="100%" /> |
+
+### Three Switchable Layouts & 20 Built-In Themes
+
+| Horizon · Oxide Carbon Editor & Terminal | Horizon · Side-by-Side Git Diff & Timeline |
+| --- | --- |
+| <img src="docs/screenshots/horizon/horizon-carbon-code.png" alt="Horizon layout with Oxide Carbon theme, terminal, Git changes, and commit timeline" width="100%" /> | <img src="docs/screenshots/horizon/horizon-carbon-diff.png" alt="Side-by-side syntax-highlighted Git diff in Horizon" width="100%" /> |
+| **Horizon · Launchpad** | **Horizon · Live Symbols Code Map** |
+| <img src="docs/screenshots/horizon/horizon-launchpad.png" alt="OxideCode Launchpad with quick actions and working tree summary" width="100%" /> | <img src="docs/screenshots/horizon/horizon-carbon-symbols.png" alt="Cursor-tracking Symbols inspector in Horizon" width="100%" /> |
+| **Horizon · Oxide Blueprint Command Palette** | **Horizon · Oxide Alabaster Settings** |
+| <img src="docs/screenshots/horizon/horizon-blueprint-palette.png" alt="Command palette in Oxide Blueprint theme" width="100%" /> | <img src="docs/screenshots/horizon/horizon-alabaster-settings.png" alt="Layout switcher and theme cards in Oxide Alabaster" width="100%" /> |
+| **Studio · Oxide Tide + Agent Panel** | **Studio · Solarized Dark** |
+| <img src="docs/screenshots/studio-tide-agent.png" alt="Studio floating-island layout with Oxide Tide and Agent panel" width="100%" /> | <img src="docs/screenshots/studio-solarized-dark.png" alt="Studio layout with Solarized Dark theme" width="100%" /> |
+| **Horizon · Solarized Light + Symbols** | **Classic · VS Code Dark Modern + Agent** |
+| <img src="docs/screenshots/horizon/horizon-solarized-light.png" alt="Horizon layout with Solarized Light theme" width="100%" /> | <img src="docs/screenshots/classic-agent-dark.png" alt="Classic VS Code Dark Modern layout with ACP Agent panel" width="100%" /> |
+
+### Native File Previews & Extensions
+
+| Excel / ODS Worksheet Table | JSON Tree & Strict Formatter |
+| --- | --- |
+| <img src="docs/screenshots/spreadsheet.png" alt="Excel worksheet table preview" width="100%" /> | <img src="docs/screenshots/json-tree.png" alt="JSON tree preview with beautify and minify controls" width="100%" /> |
+| **Inline PDF Page Preview** | **Imported VS Code Themes & Snippets** |
+| <img src="docs/screenshots/pdf.png" alt="Inline PDF page preview" width="100%" /> | <img src="docs/screenshots/extensions.png" alt="Extensions panel with loaded themes and snippets" width="100%" /> |
+
+More previews — Image/SVG, DOCX text extraction, video poster, Classic workspace, and Light Modern — are in [docs/screenshots.md](docs/screenshots.md).
+
+## Features
+
+### Built-in Multi-Agent ACP Harness
+- Dedicated right-side **Agent** panel across all three layouts (tab inside Horizon's Right Live Inspector; dedicated panel/island in Studio and Classic), plus **full-screen maximize mode** for focused conversation and diff review.
+- Connects to **5 coding agents** — **Claude**, **Antigravity (`agy`)**, **Codex**, **OpenCode**, and **Devin CLI** — over native ACP JSON-RPC 2.0 (`stdio`) or direct streaming CLI bridges.
+- **Unified composer** with upward-opening pickers for **Agent**, **Execution Mode** (`Accept edits`, `Auto`, `Plan`, `Ask first`, `Bypass permissions`), **Model**, and **Thinking Effort** (live ACP `configOptions` or curated CLI presets), plus smart paste interception.
+- **Structured context attachments**: attach workspace files, editor selections, pasted text snippets, and custom titled notes (such as compiler errors or logs).
+- **Live streaming review**: collapsible thinking blocks, tool call status cards, plans, permission prompts, pre-turn workspace snapshots, and inline file-change diff cards with per-file and bulk **Accept / Reject**.
+- Built-in dialogs for custom context editing, per-agent settings/overrides, and the raw protocol log.
+
+### Three Switchable Window Layouts
+- **Horizon** *(default)*: three-plane spatial architecture with a Left Navigator (pinned open files + workspace tree), Center Code Canvas (pill tabs, contextual Git delta ribbon, scroll-accurate minimap hunk radar), simultaneous Right Live Inspector (`Git`, `Symbols`, `Checks`, `Agent`), Top Omnibar Bridge, and centered Floating Bottom Command Dock.
+- **Studio**: floating island layout with a left pill rail and segmented panel controls.
+- **Classic**: edge-to-edge VS Code inspired workbench.
+- Switch anytime via the bottom-right dock pill, **View → Layout**, Settings, or `OXIDE_LAYOUT=horizon|studio|classic`.
+
+### Source Control, GitLens Details & Diff View
+- Real Git status, stage/unstage, commit (including commit all, amend, commit & push/sync, undo last commit), discard confirmation, branch create/switch/rename/delete, merge/rebase, stash create/apply/pop/drop, tags, remotes, fetch/pull/push/sync, publish, PR helpers, and open-on-web actions via the Git CLI.
+- **Curved-lane commit history graph** with expandable commit file changes and read-only diffs right in the Timeline and SCM Graph.
+- **Side-by-side and inline diff viewer** with word-level change highlights, syntax coloring on both sides, unchanged-region folding, overview ruler, and per-hunk actions — shared across Git diffs and local "diff vs saved".
+- **Async GitLens-style inline blame** and a **Commit / PR details modal** with branch indicator, gutter decorations, and 2-second async status refresh.
+
+### Surgical Timespan Un-Patch & Local Edit History
+- Persistent content-addressed **local edit timeline** (save & idle snapshots, up to 2,000 entries) so you can roll back edits even without Git commits.
+- **3-way surgical reverse-patch engine** over local edit history or Git commit ranges: classifies each hunk as `Clean`, `PartialOverlap`, `Overwritten`, or `AlreadyReverted` so you can strip earlier code without clobbering newer edits made afterwards.
+- Atomic apply with automatic **pre-patch rollback points** and 1-click undo. Open via the menu or Command Palette (**Surgical Timespan Un-Patch…**).
+
+### Editing, Navigation, Search & Terminal
+- Activity bar / dock, explorer with inline new file/folder/rename, tabs, breadcrumbs, editor title-bar actions, More Actions menu, outline/symbols, status bar, command palette, quick-open, and resizable side/bottom panels.
+- Native text editing, undo/redo, per-file cursor state, regex find/replace, and syntax highlighting for **39 languages** (40 modes including plain text).
+- **LSP IntelliSense** (completion, hover docs, parameter hints, go to definition, diagnostics with squiggles, formatting) with keyword/word/snippet fallback when no server is installed.
+- Workspace search with literal/regex/case/whole-word matching, include/exclude globs, gitignore support, cancellation, and validated buffer replacements.
+- **Integrated PTY terminal sessions and split panes**, backed by the OS shell.
+- Cargo check, clippy, build, test, run, rustfmt, compiler diagnostics, and Rust project scaffolding. *(Rust and Git tooling must be installed separately.)*
+- Save/discard/cancel prompts when closing dirty tabs, switching workspaces, or quitting; closed buffers release their cached contents.
+
+### 20 Built-In Themes & Local Extensions
+- **9 Oxide palettes**: Oxide Carbon, Alabaster, Blueprint, Ember, Tide, Grove, Noir, Paper, and Frost.
+- **6 official VS Code themes** from upstream: Dark Modern, Light Modern, Dark+, Light+, Dark High Contrast, and Light High Contrast (see [theme provenance](src/assets/vscode-themes/SOURCE.md)).
+- **5 classic palettes**: Tokyo Night, Catppuccin Mocha, Monokai, Solarized Dark, and Solarized Light.
+- Local `.vsix` / unpacked extension loading for JSON/JSONC color themes (with `include` inheritance) and basic snippets — read directly from the original package with zero JavaScript execution.
+
+### Native File Previews
+- Image/SVG previews with fit/zoom, CSV/TSV and Excel/ODS worksheet tables with row filters, inline PDF pages, selectable DOCX text, video posters with system-player handoff, and JSON/JSONC source/tree views with strict beautify/minify validation.
+
+### Current Limitations
+- The split preview is read-only.
+- Real breakpoint debugging, LSP rename, find references, code actions, and multiple cursors are not implemented yet.
+- The editor uses a whole-document egui text widget, so very large files still need a virtualized editing engine.
+- Most VS Code extensions requiring a JavaScript extension host do not run yet (see [Extension compatibility](#extension-compatibility)).
+- No measured claim is made that this build uses less memory or CPU than VS Code on comparable workloads.
 
 ## Build a runnable package
 
-Install a current stable Rust toolchain and Python 3.11 or newer, then run:
+Install a current stable Rust toolchain (1.88+) and Python 3.11 or newer, then run:
 
 ```sh
 ./build.sh
@@ -122,39 +247,6 @@ npm-based servers into `~/.local/share/oxide-code/lsp` (no sudo); add `--rust`,
 variable such as `OXIDE_LSP_GOPLS="/opt/gopls"`; set `OXIDE_NO_LSP=1` to
 disable servers entirely.
 
-## Available features
-
-- **Three switchable window layouts** (`Horizon`, `Studio`, and `Classic`):
-  - **Horizon**: three-plane architecture with a Left Navigator (pinned open files + workspace tree), Center Code Canvas (pill tabs, contextual Git delta ribbon, scroll-accurate minimap hunk radar), simultaneous Right Live Inspector (`Git` with curved-lane commit timeline, cursor-tracking `Symbols` map, and `Checks`), Top Omnibar Bridge, and a centered Floating Bottom Command Dock. Switch anytime via the bottom-right dock pill, `View → Layout`, Settings, or `OXIDE_LAYOUT=horizon|studio|classic`. See the [30 fps demo recording](docs/demo/oxide-horizon-demo.mp4) and [interactive showcase](docs/showcase/index.html).
-  - **Studio**: floating island layout with a left pill rail and segmented panel controls.
-  - **Classic**: edge-to-edge VS Code inspired layout.
-- Activity bar / dock, explorer, tabs, breadcrumbs, outline, status bar, menus, command
-  palette, quick-open, and resizable side/bottom panels.
-- Native text editing, undo/redo, per-file cursor state, regex find/replace,
-  syntax highlighting for nearly 40 languages, and LSP IntelliSense (see above).
-  Local diff against the last saved state and Git diffs.
-- Real Git status, stage/unstage, commit, discard confirmation, branch display,
-  gutter decorations, and optional inline blame through the Git CLI.
-- Workspace search with literal/regex/case/whole-word matching, include/exclude
-  globs, gitignore support, cancellation, and validated buffer replacements.
-- PTY terminal sessions and split terminal panes, backed by the OS shell.
-- Cargo check, clippy, build, test, run, rustfmt, compiler diagnostics, and Rust
-  project scaffolding. Rust and Git tooling must be installed separately.
-- Six official VS Code themes sourced from the upstream repository: Dark
-  Modern, Light Modern, Dark+, Light+, and dark/light high contrast. Three
-  additional native palette approximations are included. See
-  [theme provenance](src/assets/vscode-themes/SOURCE.md).
-- Image/SVG previews with fit/zoom, CSV/TSV and Excel/ODS worksheet tables
-  with row filters, inline PDF pages, selectable DOCX text, and video posters.
-  Full video/audio playback and original Office layouts open in the system app.
-- JSON source/tree views, beautify and minify with validation, preserving property
-  order and arbitrary-precision numbers. Invalid JSON is never reformatted.
-- Local VSIX/unpacked extension loading for JSON color themes and basic snippets,
-  including JSONC and `include` inheritance. Extension files are read directly
-  from the original package and persist across app restarts.
-- Save/discard/cancel prompts when closing dirty tabs, switching workspaces,
-  or quitting; closed buffers release their cached contents.
-
 ## Extension compatibility
 
 Open Extensions (`Ctrl+Shift+X`), choose **Load VSIX or Extension Folder…**,
@@ -212,17 +304,10 @@ does not mean their code features work.
 
 **File → Open Recent** lists the last 12 files and folders. Choose **Clear
 Recently Opened** in that submenu to clear the list. Linux builds use the GTK 3
-native file chooser.
+native file chooser. **Surgical Timespan Un-Patch…** is available from the
+menu and Command Palette.
 
-The split preview is currently read-only. Real breakpoint debugging, rename,
-find references, code actions, and multiple cursors are not implemented yet. The editor
-uses a whole-document egui text widget, so very
-large files still need a virtualized editing engine. No measured claim is made
-that this build uses less memory or CPU than VS Code on comparable workloads.
-
-## File previews and screenshots
-
-See [screenshots from the running app](docs/screenshots.md).
+## File previews
 
 | Files | Viewer |
 | --- | --- |
@@ -291,6 +376,10 @@ attributes per element, depth 128, 16 MiB per XML part). Some valid very large
 files therefore require their system application.
 
 Known dependency matches remain explicitly reviewed in
-`security/advisory-reviews.json`, with review due by 2026-12-02; new or expired
+`security/advisory-reviews.json`, with review due by 2027-03-31; new or expired
 matches fail the CI advisory gate. This is not a claim that the application is
 free of vulnerabilities or ready for signed production distribution.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).
