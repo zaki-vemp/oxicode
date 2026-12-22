@@ -426,7 +426,10 @@ fn show_terminal(app: &mut OxideApp, ui: &mut egui::Ui) {
                 let v = egui_term::TerminalView::new(&mut pane, &mut session.backend)
                     .set_theme(vscode_terminal_theme(&theme))
                     .set_font(egui_term::TerminalFont::new(egui_term::FontSettings {
-                        font_type: egui::FontId::monospace(app.font_size),
+                        font_type: egui::FontId::new(
+                            app.font_size,
+                            egui::FontFamily::Name("terminal-mono".into()),
+                        ),
                     }))
                     .set_focus(focused)
                     .set_size(rect.size());

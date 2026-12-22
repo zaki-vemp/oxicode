@@ -1148,6 +1148,215 @@ impl Language {
     pub fn keywords_case_insensitive(self) -> bool {
         matches!(self, Language::Sql | Language::CMake)
     }
+
+    /// Control-flow and import/export keywords colored as `keyword.control`
+    /// in VS Code Dark+ / Dark Modern / Light+ / Light Modern.
+    pub fn control_keywords(self) -> &'static [&'static str] {
+        match self {
+            Language::Rust => &[
+                "as", "await", "break", "continue", "do", "else", "for", "if", "in", "loop",
+                "match", "return", "try", "use", "where", "while", "yield",
+            ],
+            Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro => &[
+                "as", "await", "break", "case", "catch", "continue", "debugger", "default",
+                "delete", "do", "else", "export", "finally", "for", "from", "if", "import", "in",
+                "new", "of", "return", "switch", "throw", "try", "while", "with", "yield",
+            ],
+            Language::Python => &[
+                "as", "assert", "await", "break", "continue", "del", "elif", "else", "except",
+                "finally", "for", "from", "if", "import", "in", "pass", "raise", "return", "try",
+                "while", "with", "yield",
+            ],
+            Language::Go => &[
+                "break",
+                "case",
+                "continue",
+                "default",
+                "defer",
+                "else",
+                "fallthrough",
+                "for",
+                "go",
+                "goto",
+                "if",
+                "import",
+                "package",
+                "range",
+                "return",
+                "select",
+                "switch",
+            ],
+            Language::C
+            | Language::Cpp
+            | Language::CSharp
+            | Language::Java
+            | Language::Kotlin
+            | Language::Swift
+            | Language::Dart
+            | Language::Groovy => &[
+                "break",
+                "case",
+                "catch",
+                "continue",
+                "default",
+                "delete",
+                "do",
+                "else",
+                "export",
+                "finally",
+                "for",
+                "foreach",
+                "goto",
+                "if",
+                "import",
+                "in",
+                "new",
+                "return",
+                "switch",
+                "throw",
+                "throws",
+                "try",
+                "using",
+                "while",
+                "yield",
+                "await",
+                "when",
+                "defer",
+                "guard",
+                "repeat",
+                "fallthrough",
+            ],
+            Language::Php | Language::Blade => &[
+                "as",
+                "break",
+                "case",
+                "catch",
+                "continue",
+                "default",
+                "die",
+                "do",
+                "echo",
+                "else",
+                "elseif",
+                "endforeach",
+                "endif",
+                "endfor",
+                "endswitch",
+                "endwhile",
+                "finally",
+                "for",
+                "foreach",
+                "goto",
+                "if",
+                "include",
+                "include_once",
+                "match",
+                "new",
+                "require",
+                "require_once",
+                "return",
+                "switch",
+                "throw",
+                "try",
+                "use",
+                "while",
+                "yield",
+            ],
+            Language::Ruby => &[
+                "begin", "break", "case", "do", "else", "elsif", "end", "ensure", "for", "if",
+                "in", "next", "redo", "rescue", "retry", "return", "then", "unless", "until",
+                "when", "while", "yield",
+            ],
+            Language::Lua => &[
+                "break", "do", "else", "elseif", "end", "for", "goto", "if", "in", "repeat",
+                "return", "then", "until", "while",
+            ],
+            Language::Shell => &[
+                "case", "do", "done", "elif", "else", "esac", "exit", "fi", "for", "if", "in",
+                "return", "select", "then", "until", "while",
+            ],
+            _ => &[],
+        }
+    }
+
+    /// Primitive built-in type names highlighted as types in VS Code.
+    pub fn primitive_types(self) -> &'static [&'static str] {
+        match self {
+            Language::Rust => &[
+                "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8", "isize", "str",
+                "u128", "u16", "u32", "u64", "u8", "usize",
+            ],
+            Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro => &[
+                "any", "bigint", "boolean", "never", "number", "object", "string", "symbol",
+                "unknown",
+            ],
+            Language::Go => &[
+                "any",
+                "bool",
+                "byte",
+                "complex128",
+                "complex64",
+                "error",
+                "float32",
+                "float64",
+                "int",
+                "int16",
+                "int32",
+                "int64",
+                "int8",
+                "rune",
+                "string",
+                "uint",
+                "uint16",
+                "uint32",
+                "uint64",
+                "uint8",
+                "uintptr",
+            ],
+            Language::C | Language::Cpp | Language::CSharp | Language::Java | Language::Dart => &[
+                "bool", "boolean", "byte", "char", "double", "float", "int", "int16_t", "int32_t",
+                "int64_t", "int8_t", "long", "short", "size_t", "ssize_t", "string", "uint16_t",
+                "uint32_t", "uint64_t", "uint8_t", "void",
+            ],
+            _ => &[],
+        }
+    }
+
+    /// True for imperative/functional source languages where plain lowercase
+    /// identifiers represent variables, parameters, properties, or fields.
+    pub fn has_variables(self) -> bool {
+        matches!(
+            self,
+            Language::Rust
+                | Language::Python
+                | Language::JavaScript
+                | Language::TypeScript
+                | Language::Go
+                | Language::C
+                | Language::Cpp
+                | Language::CSharp
+                | Language::Java
+                | Language::Kotlin
+                | Language::Swift
+                | Language::Ruby
+                | Language::Php
+                | Language::Lua
+                | Language::Dart
+                | Language::Groovy
+                | Language::Vue
+                | Language::Svelte
+                | Language::Astro
+                | Language::Blade
+        )
+    }
 }
 
 #[cfg(test)]

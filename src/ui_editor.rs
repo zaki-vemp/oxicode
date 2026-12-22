@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui;
 
 use crate::app::OxideApp;
+use crate::highlight;
 use crate::icons::{self, ci};
 use crate::theme::Theme;
 use crate::ui_menu;
@@ -1256,18 +1257,24 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
     let (rect, resp) = if app.layout.is_studio() {
         crate::studio::tab_pill(ui, theme, &name, selected, dirty, is_preview)
     } else {
-        let mut job = egui::text::LayoutJob::default();
-        job.append(
-            &name,
-            0.0,
-            egui::TextFormat {
-                font_id: egui::FontId::proportional(13.0),
-                color: theme.text,
-                italics: is_preview,
-                ..Default::default()
-            },
-        );
-        let name_g = ui.painter().layout_job(job);
+        let name_g = ui.painter().layout_job({
+            let mut j = egui::text::LayoutJob::default();
+            j.append(
+                &name,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(13.0),
+                    color: if selected {
+                        theme.tab_active_fg
+                    } else {
+                        theme.tab_inactive_fg
+                    },
+                    italics: is_preview,
+                    ..Default::default()
+                },
+            );
+            j
+        });
         let w = 10.0 + 16.0 + 6.0 + name_g.size().x + 6.0 + 20.0 + 4.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 35.0), egui::Sense::click());
         let painter = ui.painter_at(rect);
@@ -1296,7 +1303,7 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
             painter.rect_filled(
                 egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 1.0)),
                 0.0,
-                theme.accent,
+                theme.tab_border_top,
             );
         }
         let icon_rect = egui::Rect::from_center_size(
@@ -1310,7 +1317,11 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
                 rect.center().y - name_g.size().y / 2.0,
             ),
             name_g,
-            if selected { theme.text } else { theme.dim },
+            if selected {
+                theme.tab_active_fg
+            } else {
+                theme.tab_inactive_fg
+            },
         );
 
         // Close slot: dirty dot, X on hover.
@@ -1406,7 +1417,7 @@ fn show_breadcrumbs(app: &mut OxideApp, ui: &mut egui::Ui) {
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
     let bp = ui.painter_at(bc_rect);
     bp.rect_filled(bc_rect, 0.0, theme.bg);
-    let crumb_fg = theme.dim;
+    let crumb_fg = theme.breadcrumb_fg;
 
     let mut x = bc_rect.left() + 10.0;
     let mid = bc_rect.center().y;
@@ -1534,6 +1545,7 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     }
 
     let font_size = app.font_size;
+    let syntax_opts = highlight::SyntaxOptions::from_settings(&app.font_prefs, &theme, font_size);
     crate::editor_find::show(app, ui);
 
     let rel = app
@@ -1585,13 +1597,14 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     let mut viewport = egui::Rect::NOTHING;
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
         app.highlight_cache
-            .layout(ui, buf.as_str(), lang, &theme, font_size)
+            .layout(ui, buf.as_str(), lang, &theme, font_size, syntax_opts)
     };
     let mut scroll = egui::ScrollArea::vertical().id_salt(("editor-main-scroll", &active));
     if let Some((target, line)) = &app.pending_goto {
         if target == &active {
-            let row_height =
-                ui.fonts(|fonts| fonts.row_height(&egui::FontId::monospace(font_size)));
+            let row_height = syntax_opts.line_height.unwrap_or_else(|| {
+                ui.fonts(|fonts| fonts.row_height(&egui::FontId::monospace(font_size)))
+            });
             scroll = scroll
                 .vertical_scroll_offset((line.saturating_sub(4) as f32 * row_height).max(0.0));
         }
@@ -1701,7 +1714,26 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     }
 
     let cursor_line = app.cursor.0;
+    let cursor_char_idx = output.state.cursor.char_range().map(|r| r.primary.index);
     let view = output.text_clip_rect.intersect(viewport);
+    if app.font_prefs.indent_guides {
+        paint_indent_guides(
+            ui,
+            &output,
+            view,
+            &app.editor_text,
+            app.tab_size.max(1),
+            cursor_line,
+            &theme,
+            font_size,
+            app.font_prefs.letter_spacing,
+        );
+    }
+    if app.font_prefs.match_brackets {
+        if let Some(cidx) = cursor_char_idx {
+            paint_matching_bracket(ui, &output, view, &app.editor_text, cidx, &theme);
+        }
+    }
     paint_gutter(
         app,
         ui,
@@ -1742,9 +1774,10 @@ fn show_split_pane(app: &mut OxideApp, ui: &mut egui::Ui) {
     };
     let lang = app.active_language();
     let font_size = app.font_size;
+    let opts = highlight::SyntaxOptions::from_settings(&app.font_prefs, &theme, font_size);
     let galley = if app.editor_for.as_ref() == Some(&active) {
         app.highlight_cache
-            .layout(ui, &app.editor_text, lang, &theme, font_size)
+            .layout(ui, &app.editor_text, lang, &theme, font_size, opts)
     } else {
         let text = app
             .workspace
@@ -1753,7 +1786,7 @@ fn show_split_pane(app: &mut OxideApp, ui: &mut egui::Ui) {
             .map(|b| b.text())
             .unwrap_or_default();
         app.highlight_cache
-            .layout(ui, &text, lang, &theme, font_size)
+            .layout(ui, &text, lang, &theme, font_size, opts)
     };
     egui::ScrollArea::vertical()
         .id_salt("split-scroll")
@@ -1848,7 +1881,18 @@ fn paint_gutter(
             continue;
         }
         let is_cursor = line_no == cursor_line;
-        if is_cursor {
+        let hl_mode = app.font_prefs.line_highlight;
+        let draw_line_hl = is_cursor
+            && matches!(
+                hl_mode,
+                crate::fonts::LineHighlight::All | crate::fonts::LineHighlight::Line
+            );
+        let draw_gutter_hl = is_cursor
+            && matches!(
+                hl_mode,
+                crate::fonts::LineHighlight::All | crate::fonts::LineHighlight::Gutter
+            );
+        if draw_line_hl {
             let hl = egui::Rect::from_min_max(
                 egui::pos2(gutter_rect.right(), row_top),
                 egui::pos2(clip.right() - minimap_w, row_top + row_h),
@@ -1871,7 +1915,10 @@ fn paint_gutter(
                     theme.accent,
                 );
             } else {
-                // VS Code renders the current line as a 2px outline, not a fill.
+                if theme.line_hi_bg.a() > 0 {
+                    painter.rect_filled(hl, 0.0, theme.line_hi_bg);
+                }
+                // VS Code renders the current line as a subtle 2px outline.
                 painter.rect_stroke(
                     hl,
                     0.0,
@@ -2021,7 +2068,7 @@ fn paint_gutter(
                 c,
             );
         }
-        let num_color = if is_cursor {
+        let num_color = if draw_gutter_hl {
             theme.gutter_active
         } else {
             theme.gutter
@@ -2159,6 +2206,245 @@ fn paint_gutter(
                 }
             }
         }
+    }
+}
+
+fn leading_columns(line: &str, tab_size: usize) -> usize {
+    let mut col = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => col += 1,
+            '\t' => col = (col / tab_size + 1) * tab_size,
+            _ => break,
+        }
+    }
+    col
+}
+
+/// Paint VS Code-style vertical indentation guides (and highlight the active
+/// enclosing block's guide).
+#[allow(clippy::too_many_arguments)]
+fn paint_indent_guides(
+    ui: &egui::Ui,
+    output: &egui::widgets::text_edit::TextEditOutput,
+    clip: egui::Rect,
+    text: &str,
+    tab_size: usize,
+    cursor_line: usize,
+    theme: &Theme,
+    font_size: f32,
+    letter_spacing: f32,
+) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.is_empty() {
+        return;
+    }
+    let font = egui::FontId::monospace(font_size);
+    let col_w = ui.fonts(|f| (f.glyph_width(&font, ' ') + letter_spacing).max(1.0));
+
+    // Compute active block span around cursor line.
+    let c_idx = cursor_line.saturating_sub(1).min(lines.len() - 1);
+    let cur_line_str = lines[c_idx];
+    let cur_trimmed = cur_line_str.trim();
+    let cur_indent = if cur_trimmed.is_empty() {
+        let up = lines[..c_idx]
+            .iter()
+            .rev()
+            .take(64)
+            .find(|l| !l.trim().is_empty())
+            .map(|l| leading_columns(l, tab_size))
+            .unwrap_or(0);
+        let down = lines[c_idx + 1..]
+            .iter()
+            .take(64)
+            .find(|l| !l.trim().is_empty())
+            .map(|l| leading_columns(l, tab_size))
+            .unwrap_or(0);
+        up.max(down)
+    } else {
+        leading_columns(cur_line_str, tab_size)
+    };
+    let active_guide_col = if cur_indent >= tab_size {
+        Some(((cur_indent - 1) / tab_size) * tab_size)
+    } else {
+        None
+    };
+    let (active_start, active_end) = if let Some(ag) = active_guide_col {
+        let mut s = c_idx;
+        let mut steps = 0;
+        while s > 0 && steps < 400 {
+            let prev = lines[s - 1];
+            if !prev.trim().is_empty() && leading_columns(prev, tab_size) <= ag {
+                break;
+            }
+            s -= 1;
+            steps += 1;
+        }
+        let mut e = c_idx;
+        steps = 0;
+        while e + 1 < lines.len() && steps < 400 {
+            let next = lines[e + 1];
+            if !next.trim().is_empty() && leading_columns(next, tab_size) <= ag {
+                break;
+            }
+            e += 1;
+            steps += 1;
+        }
+        (s + 1, e + 1)
+    } else {
+        (0, 0)
+    };
+
+    let painter = ui.painter_at(clip);
+    let galley = &output.galley;
+    let origin = output.galley_pos;
+    let mut line_no = 0usize;
+    for (i, prow) in galley.rows.iter().enumerate() {
+        let is_line_start = i == 0 || galley.rows[i - 1].row.ends_with_newline;
+        if !is_line_start {
+            continue;
+        }
+        line_no += 1;
+        let row_top = origin.y + prow.pos.y;
+        let row_h = prow.row.size.y;
+        if row_top > clip.bottom() {
+            break;
+        }
+        if row_top + row_h < clip.top() {
+            continue;
+        }
+        let Some(raw) = lines.get(line_no - 1) else {
+            break;
+        };
+        let indent = if raw.trim().is_empty() {
+            let up = lines[..line_no - 1]
+                .iter()
+                .rev()
+                .take(48)
+                .find(|l| !l.trim().is_empty())
+                .map(|l| leading_columns(l, tab_size))
+                .unwrap_or(0);
+            let down = lines[line_no..]
+                .iter()
+                .take(48)
+                .find(|l| !l.trim().is_empty())
+                .map(|l| leading_columns(l, tab_size))
+                .unwrap_or(0);
+            up.min(down)
+        } else {
+            leading_columns(raw, tab_size)
+        };
+        let mut col = tab_size;
+        while col < indent {
+            let x = (origin.x + col as f32 * col_w).floor() + 0.5;
+            if x >= clip.left() && x <= clip.right() {
+                let is_active = active_guide_col == Some(col)
+                    && line_no >= active_start
+                    && line_no <= active_end;
+                let color = if is_active {
+                    theme.indent_guide_active
+                } else {
+                    theme.indent_guide
+                };
+                painter.line_segment(
+                    [egui::pos2(x, row_top), egui::pos2(x, row_top + row_h)],
+                    egui::Stroke::new(1.0_f32, color),
+                );
+            }
+            col += tab_size;
+        }
+    }
+}
+
+/// Highlight the matching `( )`, `[ ]`, or `{ }` pair adjacent to the caret.
+fn paint_matching_bracket(
+    ui: &egui::Ui,
+    output: &egui::widgets::text_edit::TextEditOutput,
+    clip: egui::Rect,
+    text: &str,
+    cursor_char_idx: usize,
+    theme: &Theme,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let pair = |c: char| -> Option<(char, bool)> {
+        match c {
+            '(' => Some((')', true)),
+            '[' => Some((']', true)),
+            '{' => Some(('}', true)),
+            ')' => Some(('(', false)),
+            ']' => Some(('[', false)),
+            '}' => Some(('{', false)),
+            _ => None,
+        }
+    };
+    let anchor = [cursor_char_idx, cursor_char_idx.saturating_sub(1)]
+        .into_iter()
+        .find(|&idx| chars.get(idx).and_then(|&c| pair(c)).is_some());
+    let Some(a_idx) = anchor else {
+        return;
+    };
+    let a_ch = chars[a_idx];
+    let Some((target_ch, forward)) = pair(a_ch) else {
+        return;
+    };
+    let mut depth = 0usize;
+    let mut match_idx = None;
+    if forward {
+        for (offset, &ch) in chars[a_idx..].iter().take(20_000).enumerate() {
+            if ch == a_ch {
+                depth += 1;
+            } else if ch == target_ch {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    match_idx = Some(a_idx + offset);
+                    break;
+                }
+            }
+        }
+    } else {
+        for (offset, &ch) in chars[..=a_idx].iter().rev().take(20_000).enumerate() {
+            if ch == a_ch {
+                depth += 1;
+            } else if ch == target_ch {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    match_idx = Some(a_idx - offset);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(b_idx) = match_idx else {
+        return;
+    };
+    let painter = ui.painter_at(clip);
+    let origin = output.galley_pos.to_vec2();
+    for idx in [a_idx, b_idx] {
+        let a = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(idx))
+            .translate(origin);
+        let b = output
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(idx + 1))
+            .translate(origin);
+        if (a.top() - b.top()).abs() > 2.0 {
+            continue;
+        }
+        let rect = egui::Rect::from_min_max(a.left_top(), egui::pos2(b.left(), a.bottom()));
+        if rect.width() < 2.0 || !rect.intersects(clip) {
+            continue;
+        }
+        painter.rect_filled(rect, 0.0, theme.bracket_match_bg);
+        painter.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0_f32, theme.bracket_match_border),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -2477,8 +2763,16 @@ fn show_git_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
         has_commit_url: commit_url.is_some(),
     };
     let font_size = app.font_size;
-    if let Some(action) = diff_view::show(ui, &model, &theme, font_size, &mut app.diff_prefs, &spec)
-    {
+    let syntax_opts = highlight::SyntaxOptions::from_settings(&app.font_prefs, &theme, font_size);
+    if let Some(action) = diff_view::show_with_options(
+        ui,
+        &model,
+        &theme,
+        font_size,
+        syntax_opts,
+        &mut app.diff_prefs,
+        &spec,
+    ) {
         match action {
             diff_view::Action::OpenCommitWeb => {
                 if let Some(url) = commit_url {
@@ -2631,8 +2925,16 @@ fn show_diff(app: &mut OxideApp, ui: &mut egui::Ui) {
         has_commit_url: false,
     };
     let font_size = app.font_size;
-    let Some(action) = diff_view::show(ui, &model, &theme, font_size, &mut app.diff_prefs, &spec)
-    else {
+    let syntax_opts = highlight::SyntaxOptions::from_settings(&app.font_prefs, &theme, font_size);
+    let Some(action) = diff_view::show_with_options(
+        ui,
+        &model,
+        &theme,
+        font_size,
+        syntax_opts,
+        &mut app.diff_prefs,
+        &spec,
+    ) else {
         return;
     };
     let Some(buf) = app.workspace.as_mut().and_then(|w| w.get_mut(&active)) else {

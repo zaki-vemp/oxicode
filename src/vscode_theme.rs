@@ -130,6 +130,10 @@ pub fn load(
         theme.titlebar = theme.sidebar;
         theme.tab_bg = theme.sidebar;
         theme.tab_active = theme.bg;
+        theme.tab_active_fg = theme.text;
+        theme.tab_inactive_fg = Color32::from_gray(97);
+        theme.tab_border_top = Color32::from_rgb(0, 95, 184);
+        theme.breadcrumb_fg = Color32::from_gray(97);
         theme.status = theme.sidebar;
         theme.status_fg = theme.text;
         theme.dim = Color32::from_gray(97);
@@ -142,20 +146,50 @@ pub fn load(
         theme.list_active = Color32::from_gray(228);
         theme.list_focus = Color32::from_rgb(200, 225, 250);
         theme.selection = Color32::from_rgb(173, 214, 255);
+        theme.selection_hi = Color32::from_rgba_unmultiplied(173, 214, 255, 128);
+        theme.cursor = Color32::BLACK;
         theme.line_hi = Color32::from_gray(238);
+        theme.line_hi_bg = Color32::from_rgba_unmultiplied(0, 0, 0, 6);
+        theme.indent_guide = Color32::from_rgb(211, 211, 211);
+        theme.indent_guide_active = Color32::from_rgb(147, 147, 147);
+        theme.bracket_match_bg = Color32::from_rgba_unmultiplied(0, 100, 0, 26);
+        theme.bracket_match_border = Color32::from_rgb(185, 185, 185);
         theme.gutter_active = theme.text;
         theme.find_match = Color32::from_rgb(234, 192, 120);
         theme.comment = Color32::from_rgb(0, 128, 0);
         theme.keyword = Color32::from_rgb(0, 0, 255);
+        theme.control = Color32::from_rgb(0, 0, 255);
+        theme.func = theme.text;
+        theme.macro_color = theme.text;
+        theme.variable = theme.text;
+        theme.constant = Color32::from_rgb(9, 134, 88);
         theme.string = Color32::from_rgb(163, 21, 21);
+        theme.escape = Color32::from_rgb(238, 0, 0);
         theme.number = Color32::from_rgb(9, 134, 88);
         theme.typ = Color32::from_rgb(38, 127, 153);
+        theme.operator = Color32::BLACK;
+        theme.brackets = [
+            Color32::from_rgb(0x04, 0x31, 0xfa),
+            Color32::from_rgb(0x31, 0x93, 0x31),
+            Color32::from_rgb(0x7b, 0x38, 0x14),
+        ];
+        theme.diag_error = Color32::from_rgb(0xe5, 0x14, 0x00);
+        theme.diag_warning = Color32::from_rgb(0xbf, 0x88, 0x03);
+        theme.diag_info = Color32::from_rgb(0x1a, 0x85, 0xff);
         theme.activity_fg = theme.text;
         theme.activity_dim = theme.dim;
         theme.terminal_bg = theme.panel;
         theme.terminal_fg = theme.text;
         theme.git_untracked_fg = Color32::from_rgb(40, 122, 40);
         theme.git_modified_fg = Color32::from_rgb(137, 85, 3);
+    } else {
+        // Dark fallback matching dark_vs before tokenColors override.
+        theme.control = theme.keyword;
+        theme.func = theme.text;
+        theme.macro_color = theme.text;
+        theme.variable = theme.text;
+        theme.constant = theme.number;
+        theme.operator = Color32::from_rgb(0xd4, 0xd4, 0xd4);
     }
     load_into(&mut theme, path, read, &mut Vec::new())?;
     Ok(theme)
@@ -203,58 +237,113 @@ fn apply(t: &mut Theme, v: &Value) {
             panel => "panel.background", sidebar => "sideBar.background",
             activity => "activityBar.background", titlebar => "titleBar.activeBackground",
             tab_bg => "editorGroupHeader.tabsBackground", tab_active => "tab.activeBackground",
+            tab_active_fg => "tab.activeForeground", tab_inactive_fg => "tab.inactiveForeground",
+            tab_border_top => "tab.activeBorderTop", breadcrumb_fg => "breadcrumb.foreground",
             status => "statusBar.background", status_fg => "statusBar.foreground",
             border => "panel.border", dim => "descriptionForeground",
             gutter => "editorLineNumber.foreground", gutter_active => "editorLineNumber.activeForeground",
             accent => "button.background", focus_border => "focusBorder",
-            line_hi => "editor.lineHighlightBorder", input_bg => "input.background",
-            input_border => "input.border", list_hover => "list.hoverBackground",
-            list_active => "list.inactiveSelectionBackground", list_focus => "list.activeSelectionBackground",
+            cursor => "editorCursor.foreground",
+            line_hi => "editor.lineHighlightBorder", line_hi_bg => "editor.lineHighlightBackground",
+            indent_guide => "editorIndentGuide.background1",
+            indent_guide_active => "editorIndentGuide.activeBackground1",
+            bracket_match_bg => "editorBracketMatch.background",
+            bracket_match_border => "editorBracketMatch.border",
+            input_bg => "input.background", input_border => "input.border",
+            list_hover => "list.hoverBackground", list_active => "list.inactiveSelectionBackground",
+            list_focus => "list.activeSelectionBackground",
             widget_bg => "editorWidget.background", widget_border => "widget.border",
             badge_bg => "badge.background", selection => "editor.selectionBackground",
+            selection_hi => "editor.selectionHighlightBackground",
             error => "errorForeground", warning => "editorWarning.foreground",
+            diag_error => "editorError.foreground",
+            diag_warning => "editorWarning.foreground",
+            diag_info => "editorInfo.foreground",
             git_added => "editorGutter.addedBackground", git_modified => "editorGutter.modifiedBackground",
             git_deleted => "editorGutter.deletedBackground", git_untracked_fg => "gitDecoration.untrackedResourceForeground",
             git_modified_fg => "gitDecoration.modifiedResourceForeground", git_deleted_fg => "gitDecoration.deletedResourceForeground",
             git_ignored_fg => "gitDecoration.ignoredResourceForeground", find_match => "editor.findMatchBackground",
             added => "diffEditor.insertedLineBackground", removed => "diffEditor.removedLineBackground",
         }
+        for (i, key) in [
+            "editorBracketHighlight.foreground1",
+            "editorBracketHighlight.foreground2",
+            "editorBracketHighlight.foreground3",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(c) = colors.get(key).and_then(Value::as_str).and_then(color) {
+                t.brackets[i] = c;
+            }
+        }
     }
-    // ponytail: map broad TextMate scopes onto the native scanner's token
-    // classes. Full per-language scope matching needs a TextMate grammar engine.
     if let Some(tokens) = v["tokenColors"].as_array() {
         for token in tokens {
+            let fg = token["settings"]["foreground"].as_str().and_then(color);
+            let style = token["settings"]["fontStyle"].as_str();
             let scopes: Vec<&str> = match &token["scope"] {
                 Value::String(s) => s.split(',').map(str::trim).collect(),
                 Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
                 _ => Vec::new(),
             };
             for scope in scopes {
-                let field = match scope {
-                    "keyword" | "storage" | "storage.type" | "storage.modifier" => {
-                        Some(&mut t.keyword)
+                if scope == "comment" {
+                    if let Some(style) = style {
+                        t.comment_italics = style.split_whitespace().any(|s| s == "italic");
                     }
-                    "entity.name.type" | "support.type" | "support.class" | "entity.name.class" => {
-                        Some(&mut t.typ)
-                    }
-                    "string" => Some(&mut t.string),
-                    "comment" => {
-                        if let Some(style) = token["settings"]["fontStyle"].as_str() {
-                            t.comment_italics = style.split_whitespace().any(|s| s == "italic");
-                        }
-                        Some(&mut t.comment)
-                    }
-                    "constant.numeric" => Some(&mut t.number),
-                    "entity.name.function" | "support.function" => Some(&mut t.macro_color),
-                    _ => None,
+                }
+                let Some(c) = fg else {
+                    continue;
                 };
-                if let (Some(field), Some(c)) = (
-                    field,
-                    token["settings"]["foreground"].as_str().and_then(color),
-                ) {
-                    *field = c;
+                match scope {
+                    "keyword" | "storage" | "storage.type" | "storage.modifier"
+                    | "constant.language" | "variable.language" => t.keyword = c,
+                    "keyword.control" => t.control = c,
+                    "entity.name.function" | "support.function" => {
+                        t.func = c;
+                        t.macro_color = c;
+                    }
+                    "variable"
+                    | "meta.definition.variable.name"
+                    | "support.variable"
+                    | "entity.name.variable"
+                    | "meta.object-literal.key" => t.variable = c,
+                    "variable.other.constant" | "variable.other.enummember" => t.constant = c,
+                    "entity.name.type" | "support.type" | "support.class" | "entity.name.class" => {
+                        t.typ = c
+                    }
+                    "string" => t.string = c,
+                    "comment" => t.comment = c,
+                    "constant.numeric" => t.number = c,
+                    "constant.character.escape" => t.escape = c,
+                    "keyword.operator" => t.operator = c,
+                    _ => {}
                 }
             }
+        }
+    }
+    if let Some(sem) = v["semanticTokenColors"].as_object() {
+        if let Some(c) = sem
+            .get("stringLiteral")
+            .and_then(Value::as_str)
+            .and_then(color)
+        {
+            t.string = c;
+        }
+        if let Some(c) = sem
+            .get("numberLiteral")
+            .and_then(Value::as_str)
+            .and_then(color)
+        {
+            t.number = c;
+        }
+        if let Some(c) = sem
+            .get("customLiteral")
+            .and_then(Value::as_str)
+            .and_then(color)
+        {
+            t.func = c;
         }
     }
 }
@@ -307,8 +396,10 @@ mod tests {
         for (file, light) in [
             ("dark_modern.json", false),
             ("dark_plus.json", false),
+            ("dark_vs.json", false),
             ("light_modern.json", true),
             ("light_plus.json", true),
+            ("light_vs.json", true),
             ("hc_black.json", false),
             ("hc_light.json", true),
         ] {
@@ -319,7 +410,24 @@ mod tests {
         let dark = builtin("dark_modern.json", false);
         assert_eq!(dark.bg, color("#1f1f1f").unwrap());
         assert_eq!(dark.keyword, color("#569cd6").unwrap());
-        assert_eq!(builtin("light_modern.json", true).bg, Color32::WHITE);
+        assert_eq!(dark.control, color("#c586c0").unwrap());
+        assert_eq!(dark.func, color("#dcdcaa").unwrap());
+        assert_eq!(dark.variable, color("#9cdcfe").unwrap());
+        assert_eq!(dark.constant, color("#4fc1ff").unwrap());
+        assert_eq!(dark.typ, color("#4ec9b0").unwrap());
+        assert_eq!(dark.string, color("#ce9178").unwrap());
+        assert_eq!(dark.comment, color("#6a9955").unwrap());
+        assert_eq!(dark.number, color("#b5cea8").unwrap());
+        assert_eq!(dark.brackets[0], color("#ffd700").unwrap());
+        assert_eq!(dark.brackets[1], color("#da70d6").unwrap());
+        assert_eq!(dark.brackets[2], color("#179fff").unwrap());
+
+        let light = builtin("light_modern.json", true);
+        assert_eq!(light.bg, Color32::WHITE);
+        assert_eq!(light.control, color("#af00db").unwrap());
+        assert_eq!(light.func, color("#795e26").unwrap());
+        assert_eq!(light.variable, color("#001080").unwrap());
+        assert_eq!(light.constant, color("#0070c1").unwrap());
     }
     #[test]
     fn includes_override_and_cycles_fail() {

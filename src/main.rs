@@ -15,6 +15,7 @@ mod diff_view;
 mod editor_find;
 mod ext;
 mod extensions;
+mod fonts;
 mod git;
 mod git_menu;
 mod highlight;

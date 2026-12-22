@@ -72,6 +72,8 @@ pub enum ExplorerEditKind {
 struct SavedConfig {
     theme: Option<String>,
     font_size: Option<f32>,
+    #[serde(default)]
+    fonts: Option<crate::fonts::FontSettings>,
     tab_size: Option<usize>,
     format_on_save: Option<bool>,
     last_folder: Option<PathBuf>,
@@ -107,6 +109,14 @@ enum UnsavedAction {
 }
 
 type OutlineSymbols = Arc<[(String, usize)]>;
+
+type AppliedStyleKey = (
+    ThemeKind,
+    u32,
+    Option<String>,
+    crate::studio::UiLayout,
+    crate::fonts::FontSyntaxKey,
+);
 
 pub struct OxideApp {
     pub workspace: Option<Workspace>,
@@ -201,8 +211,10 @@ pub struct OxideApp {
     entered: bool,
     window_focused: bool,
     pub theme: Theme,
-    applied_style: Option<(ThemeKind, u32, Option<String>, crate::studio::UiLayout)>,
+    applied_style: Option<AppliedStyleKey>,
+    applied_fonts: Option<crate::fonts::FontInstallKey>,
     pub font_size: f32,
+    pub font_prefs: crate::fonts::FontSettings,
     pub tab_size: usize,
     pub format_on_save: bool,
     pub check_on_save: bool,
@@ -493,7 +505,9 @@ impl OxideApp {
             window_focused: true,
             theme: ThemeKind::DarkModern.colors(),
             applied_style: None,
+            applied_fonts: None,
             font_size: 14.0,
+            font_prefs: crate::fonts::FontSettings::default(),
             tab_size: 4,
             format_on_save: true,
             check_on_save: true,
@@ -575,6 +589,11 @@ impl OxideApp {
             if let Some((_, kind)) = ThemeKind::all().iter().find(|(n, _)| *n == name) {
                 app.theme_kind = *kind;
                 app.extension_theme = None;
+            }
+        }
+        if let Ok(font_name) = std::env::var("OXIDE_FONT") {
+            if !font_name.trim().is_empty() {
+                app.font_prefs.editor_font = font_name.trim().to_string();
             }
         }
         if std::env::var_os("OXIDE_IMPORT_VSCODE").is_some() {
@@ -790,6 +809,8 @@ impl OxideApp {
             }
         }
 
+        crate::fonts::install(&cc.egui_ctx, &app.font_prefs);
+        app.applied_fonts = Some(app.font_prefs.install_key());
         theme::apply(
             &cc.egui_ctx,
             &app.theme,
@@ -801,6 +822,7 @@ impl OxideApp {
             app.font_size.to_bits(),
             app.extension_theme.clone(),
             app.layout,
+            app.font_prefs.syntax_key(),
         ));
         app.started = Instant::now();
         app
@@ -1881,6 +1903,10 @@ impl OxideApp {
         if let Some(f) = cfg.font_size {
             self.font_size = f.clamp(9.0, 24.0);
         }
+        if let Some(mut fonts) = cfg.fonts {
+            fonts.clamp();
+            self.font_prefs = fonts;
+        }
         if let Some(t) = cfg.tab_size {
             self.tab_size = t.clamp(2, 8);
         }
@@ -1940,6 +1966,7 @@ impl OxideApp {
         let cfg = SavedConfig {
             theme: Some(self.theme_kind.name().to_string()),
             font_size: Some(self.font_size),
+            fonts: Some(self.font_prefs.clone()),
             tab_size: Some(self.tab_size),
             format_on_save: Some(self.format_on_save),
             last_folder: self.workspace.as_ref().map(|ws| ws.root.clone()),
@@ -1962,13 +1989,21 @@ impl OxideApp {
     }
 
     fn ensure_style(&mut self, ctx: &egui::Context) {
+        let font_key = self.font_prefs.install_key();
+        let fonts_changed = self.applied_fonts.as_ref() != Some(&font_key);
+        if fonts_changed {
+            crate::fonts::install(ctx, &self.font_prefs);
+            self.applied_fonts = Some(font_key);
+            self.highlight_cache = crate::highlight::HighlightCache::default();
+        }
         let key = (
             self.theme_kind,
             self.font_size.to_bits(),
             self.extension_theme.clone(),
             self.layout,
+            self.font_prefs.syntax_key(),
         );
-        if self.applied_style.as_ref() != Some(&key) {
+        if fonts_changed || self.applied_style.as_ref() != Some(&key) {
             self.theme = self.selected_theme_colors();
             theme::apply(ctx, &self.theme, self.font_size, self.layout.is_elevated());
             let blink = self.cursor_blink_enabled;
@@ -2063,7 +2098,17 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
         "",
     ),
     ("Theme", "Preferences: Color Theme -> VS Code Dark+", ""),
+    (
+        "Theme",
+        "Preferences: Color Theme -> VS Code Dark (Visual Studio)",
+        "",
+    ),
     ("Theme", "Preferences: Color Theme -> VS Code Light+", ""),
+    (
+        "Theme",
+        "Preferences: Color Theme -> VS Code Light (Visual Studio)",
+        "",
+    ),
     (
         "Theme",
         "Preferences: Color Theme -> VS Code Dark High Contrast",
@@ -2074,6 +2119,20 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
         "Preferences: Color Theme -> VS Code Light High Contrast",
         "",
     ),
+    ("Theme", "Preferences: Color Theme -> One Dark Pro", ""),
+    ("Theme", "Preferences: Color Theme -> Dracula", ""),
+    (
+        "Theme",
+        "Preferences: Color Theme -> GitHub Dark Default",
+        "",
+    ),
+    (
+        "Theme",
+        "Preferences: Color Theme -> GitHub Light Default",
+        "",
+    ),
+    ("Theme", "Preferences: Color Theme -> Gruvbox Dark", ""),
+    ("Theme", "Preferences: Color Theme -> Nord", ""),
     ("Theme", "Preferences: Color Theme -> Tokyo Night", ""),
     ("Theme", "Preferences: Color Theme -> Catppuccin Mocha", ""),
     ("Theme", "Preferences: Color Theme -> Monokai", ""),
@@ -2088,6 +2147,9 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("Theme", "Preferences: Color Theme -> Oxide Noir", ""),
     ("Theme", "Preferences: Color Theme -> Oxide Paper", ""),
     ("Theme", "Preferences: Color Theme -> Oxide Frost", ""),
+    ("View", "View: Toggle Bracket Pair Colorization", ""),
+    ("View", "View: Toggle Indent Guides", ""),
+    ("View", "Editor: Reset Font Settings", ""),
     ("View", "View: Horizon Layout", ""),
     ("View", "View: Studio Layout", ""),
     ("View", "View: Classic Layout", ""),
@@ -2248,6 +2310,19 @@ impl OxideApp {
             "Cargo: Clippy" => self.run_cargo("clippy"),
             "Split Editor (Side-by-Side)" => self.split_open = !self.split_open,
             "Toggle Minimap" => self.minimap_enabled = !self.minimap_enabled,
+            "View: Toggle Bracket Pair Colorization" => {
+                self.font_prefs.bracket_colorization = !self.font_prefs.bracket_colorization;
+                self.save_config();
+            }
+            "View: Toggle Indent Guides" => {
+                self.font_prefs.indent_guides = !self.font_prefs.indent_guides;
+                self.save_config();
+            }
+            "Editor: Reset Font Settings" => {
+                self.font_prefs = crate::fonts::FontSettings::default();
+                self.font_size = 14.0;
+                self.save_config();
+            }
             "Toggle Diff vs Saved" => self.diff_mode = !self.diff_mode,
             "Git: Toggle Inline Blame" => self.gitlens_blame = !self.gitlens_blame,
             "Patch: Surgical Timespan Un-Patch…" => {

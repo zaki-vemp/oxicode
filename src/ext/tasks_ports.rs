@@ -367,6 +367,7 @@ fn run_capture(bin: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_ss_output(text: &str) -> Vec<ListeningPort> {
     let mut ports = Vec::new();
     for line in text.lines().skip(1) {
@@ -405,6 +406,7 @@ pub fn parse_ss_output(text: &str) -> Vec<ListeningPort> {
     ports
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn parse_lsof_output(text: &str) -> Vec<ListeningPort> {
     let mut ports = Vec::new();
     for line in text.lines().skip(1) {

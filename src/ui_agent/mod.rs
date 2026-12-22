@@ -28,7 +28,7 @@ use crate::acp::{
 use crate::app::OxideApp;
 use crate::diff::DiffTag;
 use crate::git::GitDiff;
-use crate::highlight::{tokenize_line, Tok};
+use crate::highlight::tokenize_line;
 use crate::icons::{self, ci};
 use crate::languages::Language;
 use crate::theme::{mix, Theme};
@@ -2125,15 +2125,7 @@ fn render_code_fence(
                                             egui::TextFormat::simple(font.clone(), theme.text),
                                         );
                                     }
-                                    let col = match tok {
-                                        Tok::Keyword => theme.keyword,
-                                        Tok::Type => theme.typ,
-                                        Tok::Str => theme.string,
-                                        Tok::Comment => theme.comment,
-                                        Tok::Number => theme.number,
-                                        Tok::Macro | Tok::Annotation => theme.macro_color,
-                                        Tok::Punct | Tok::Ident | Tok::Whitespace => theme.text,
-                                    };
+                                    let col = crate::highlight::token_color(tok, theme);
                                     job.append(
                                         &line[range.clone()],
                                         0.0,

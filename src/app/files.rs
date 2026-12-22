@@ -8,6 +8,7 @@ pub(crate) enum Picker {
     SaveAs,
     Vsix,
     ExtensionFolder,
+    FontFile,
 }
 
 pub(super) type PickerTask = std::pin::Pin<Box<dyn std::future::Future<Output = Picked>>>;
@@ -17,6 +18,7 @@ pub(super) enum Picked {
     Files(Vec<rfd::FileHandle>),
     SaveAs(PathBuf, rfd::FileHandle),
     Extension(rfd::FileHandle),
+    FontFile(rfd::FileHandle),
     Cancel,
 }
 
@@ -99,6 +101,17 @@ impl OxideApp {
                             .pick_folder()
                             .await
                     }
+                    Picker::FontFile => {
+                        return match dialog
+                            .set_title("Choose Editor Font")
+                            .add_filter("Font Files", &["ttf", "otf", "ttc"])
+                            .pick_file()
+                            .await
+                        {
+                            Some(file) => Picked::FontFile(file),
+                            None => Picked::Cancel,
+                        };
+                    }
                 };
                 match file {
                     Some(file) if matches!(action, Picker::Folder) => Picked::Folder(file),
@@ -131,6 +144,13 @@ impl OxideApp {
             Picked::Extension(file) => {
                 self.extension_path = file.path().display().to_string();
                 self.extension_error = None;
+            }
+            Picked::FontFile(file) => {
+                self.font_prefs.editor_font = crate::fonts::CUSTOM_FONT_LABEL.to_string();
+                self.font_prefs.editor_font_custom_path = Some(file.path().to_path_buf());
+                self.font_prefs.editor_weight = "Regular".to_string();
+                self.save_config();
+                self.status(format!("Loaded font {}", file.file_name()));
             }
             Picked::SaveAs(..) | Picked::Cancel => {}
         }

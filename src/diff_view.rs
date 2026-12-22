@@ -6,7 +6,7 @@
 //! overview ruler and per-hunk actions in the centre lane.
 
 use crate::diff::{self, DiffTag};
-use crate::highlight::{tokenize_line, Tok};
+use crate::highlight::{self, tokenize_line, SyntaxOptions, Tok};
 use crate::icons::{self, ci};
 use crate::languages::Language;
 use crate::theme::{mix, Theme};
@@ -48,6 +48,7 @@ pub struct Model {
     new_view: Vec<String>,
     old_tok: Vec<Tokens>,
     new_tok: Vec<Tokens>,
+    lang: Language,
     side: Vec<Row>,
     inline: Vec<Row>,
     pub hunks: Vec<Hunk>,
@@ -166,6 +167,7 @@ impl Model {
             widest,
             old_tok: tokens(&old_view),
             new_tok: tokens(&new_view),
+            lang,
             old,
             new,
             old_view,
@@ -492,6 +494,27 @@ pub fn show(
     prefs: &mut Prefs,
     spec: &Spec<'_>,
 ) -> Option<Action> {
+    show_with_options(
+        ui,
+        model,
+        theme,
+        font_size,
+        SyntaxOptions::simple(theme),
+        prefs,
+        spec,
+    )
+}
+
+/// Draw the diff editor with explicit syntax & typography options.
+pub fn show_with_options(
+    ui: &mut Ui,
+    model: &Model,
+    theme: &Theme,
+    font_size: f32,
+    opts: SyntaxOptions,
+    prefs: &mut Prefs,
+    spec: &Spec<'_>,
+) -> Option<Action> {
     let mut state: State = ui.data(|d| d.get_temp(spec.id)).unwrap_or_default();
     let mut action = None;
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -569,7 +592,13 @@ pub fn show(
 
     let pal = Palette::new(theme);
     let font = FontId::monospace(font_size);
-    let (row_h, char_w) = ui.fonts(|f| (f.row_height(&font) + 5.0, f.glyph_width(&font, '0')));
+    let (row_h, char_w) = ui.fonts(|f| {
+        let base_h = opts.line_height.unwrap_or_else(|| f.row_height(&font));
+        (
+            (base_h + 2.0).max(f.row_height(&font) + 4.0),
+            f.glyph_width(&font, '0') + opts.letter_spacing,
+        )
+    });
     let digits = model
         .old
         .len()
@@ -632,6 +661,7 @@ pub fn show(
                     let row = &rows[*r];
                     let geo = Geo {
                         font: &font,
+                        opts,
                         num_w,
                         row_h,
                         hscroll,
@@ -729,6 +759,7 @@ pub fn show(
 
 struct Geo<'a> {
     font: &'a FontId,
+    opts: SyntaxOptions,
     num_w: f32,
     row_h: f32,
     hscroll: f32,
@@ -1156,32 +1187,21 @@ fn code(
     mark_color: Color32,
     theme: &Theme,
     font: &FontId,
+    lang: Language,
+    opts: SyntaxOptions,
 ) {
     let mut job = egui::text::LayoutJob::default();
-    for (tok, range) in tokens {
-        let color = match tok {
-            Tok::Keyword => theme.keyword,
-            Tok::Type => theme.typ,
-            Tok::Str => theme.string,
-            Tok::Comment => theme.comment,
-            Tok::Number => theme.number,
-            Tok::Macro => theme.macro_color,
-            Tok::Annotation => theme.accent,
-            Tok::Punct | Tok::Ident | Tok::Whitespace => theme.text,
-        };
-        if let Some(s) = text.get(range.clone()) {
-            job.append(
-                s,
-                0.0,
-                egui::text::TextFormat {
-                    font_id: font.clone(),
-                    color,
-                    italics: *tok == Tok::Comment && theme.comment_italics,
-                    ..Default::default()
-                },
-            );
-        }
-    }
+    let base = egui::text::TextFormat {
+        font_id: font.clone(),
+        color: theme.text,
+        extra_letter_spacing: opts.letter_spacing,
+        line_height: opts.line_height,
+        ..Default::default()
+    };
+    let mut depth = 0usize;
+    highlight::append_line_tokens(
+        &mut job, text, tokens, lang, theme, &base, opts, &mut depth, None,
+    );
     job.wrap.max_width = f32::INFINITY;
     let galley = p.layout_job(job);
     let top = rect.center().y - galley.size().y / 2.0;
@@ -1296,6 +1316,8 @@ fn side_row(
                     word_bg,
                     theme,
                     geo.font,
+                    model.lang,
+                    geo.opts,
                 );
             }
         }
@@ -1371,6 +1393,8 @@ fn inline_row(
         word,
         theme,
         geo.font,
+        model.lang,
+        geo.opts,
     );
     p.vline(
         lane.right(),

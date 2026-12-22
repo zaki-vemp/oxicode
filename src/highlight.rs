@@ -1,7 +1,9 @@
-//! Syntax highlighting: a small hand-written tokenizer plus an egui
-//! [`LayoutJob`] builder. No tree-sitter, no WASM, no JavaScript — one
-//! scanner per line family that is fast enough for interactive typing.
+//! Syntax highlighting: a fast pure-Rust tokenizer plus an egui
+//! [`LayoutJob`] builder with VS Code-accurate token classes, rainbow bracket
+//! pair colorization, string escape highlighting, JSON keys, and JS/TS
+//! semantic-style `const`/arrow-function coloring.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,6 +17,52 @@ use crate::theme::Theme;
 /// Above this threshold, the editor falls back to a single-section plain layout
 /// so multi-megabyte logs or minified bundles never stall or exhaust memory.
 const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
+
+/// Visual typography and highlighting options for layout builders.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct SyntaxOptions {
+    pub line_height: Option<f32>,
+    pub letter_spacing: f32,
+    pub bracket_colorization: bool,
+    pub comment_italics: bool,
+    pub has_real_italic: bool,
+}
+
+impl SyntaxOptions {
+    pub fn from_settings(
+        settings: &crate::fonts::FontSettings,
+        theme: &Theme,
+        font_size: f32,
+    ) -> Self {
+        Self {
+            line_height: Some((font_size * settings.line_height).round().max(font_size)),
+            letter_spacing: settings.letter_spacing,
+            bracket_colorization: settings.bracket_colorization,
+            comment_italics: settings.comment_italics.resolve(theme.comment_italics),
+            has_real_italic: crate::fonts::has_real_editor_italic(settings),
+        }
+    }
+
+    pub fn simple(theme: &Theme) -> Self {
+        Self {
+            line_height: None,
+            letter_spacing: 0.0,
+            bracket_colorization: true,
+            comment_italics: theme.comment_italics,
+            has_real_italic: false,
+        }
+    }
+
+    fn key(&self) -> (Option<u32>, u32, bool, bool, bool) {
+        (
+            self.line_height.map(f32::to_bits),
+            self.letter_spacing.to_bits(),
+            self.bracket_colorization,
+            self.comment_italics,
+            self.has_real_italic,
+        )
+    }
+}
 
 /// Cap the `Galley::{num_vertices, num_indices}` reserve hint on newly laid-out
 /// editor galleys so `epaint::Tessellator::tessellate_text` does not reserve
@@ -34,6 +82,7 @@ struct CachedGalley {
     theme: Theme,
     font_size_bits: u32,
     dpi_bits: u32,
+    opts_key: (Option<u32>, u32, bool, bool, bool),
     text_len: usize,
     text_hash: u64,
     galley: Arc<egui::Galley>,
@@ -60,9 +109,11 @@ impl HighlightCache {
         language: Language,
         theme: &Theme,
         font_size: f32,
+        opts: SyntaxOptions,
     ) -> Arc<egui::Galley> {
         let font_size_bits = font_size.to_bits();
         let dpi_bits = ui.ctx().pixels_per_point().to_bits();
+        let opts_key = opts.key();
         let text_len = text.len();
         let text_hash = fast_text_hash(text);
 
@@ -70,13 +121,14 @@ impl HighlightCache {
             cached.language == language
                 && cached.font_size_bits == font_size_bits
                 && cached.dpi_bits == dpi_bits
+                && cached.opts_key == opts_key
                 && cached.text_len == text_len
                 && cached.text_hash == text_hash
                 && cached.theme == *theme
                 && cached.galley.job.text == text
         });
         if !hit {
-            let mut job = layout_job(text, language, theme, font_size);
+            let mut job = layout_job_with_options(text, language, theme, font_size, opts);
             job.text.shrink_to_fit();
             job.sections.shrink_to_fit();
             let mut galley = ui.fonts(|fonts| {
@@ -103,6 +155,7 @@ impl HighlightCache {
                 theme: theme.clone(),
                 font_size_bits,
                 dpi_bits,
+                opts_key,
                 text_len,
                 text_hash,
                 galley: Arc::new(galley),
@@ -116,15 +169,39 @@ impl HighlightCache {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tok {
     Keyword,
+    Control,
     Type,
+    Func,
+    Variable,
+    Constant,
     Str,
     Comment,
     Number,
     Macro,
     Annotation,
+    Operator,
     Punct,
     Ident,
     Whitespace,
+}
+
+/// Shared VS Code token -> color mapping used across editor, split view,
+/// diff view, and agent code blocks.
+pub fn token_color(tok: Tok, theme: &Theme) -> egui::Color32 {
+    match tok {
+        Tok::Keyword => theme.keyword,
+        Tok::Control => theme.control,
+        Tok::Type => theme.typ,
+        Tok::Func | Tok::Macro => theme.func,
+        Tok::Variable => theme.variable,
+        Tok::Constant => theme.constant,
+        Tok::Str => theme.string,
+        Tok::Comment => theme.comment,
+        Tok::Number => theme.number,
+        Tok::Annotation => theme.keyword,
+        Tok::Operator => theme.operator,
+        Tok::Punct | Tok::Ident | Tok::Whitespace => theme.text,
+    }
 }
 
 /// Scan one line, returning (token, byte-range) pairs that tile the line.
@@ -148,6 +225,7 @@ fn tokenize_line_into(
     out.clear();
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    let mut prev_word: Option<&str> = None;
 
     // Continuation of a block comment started on an earlier line.
     if let Some(close) = in_block.as_deref() {
@@ -162,7 +240,6 @@ fn tokenize_line_into(
         }
     }
 
-    // Line comment starter at this position?
     let is_line_comment = |s: &str| lang.line_comments().iter().any(|p| s.starts_with(p));
 
     if i == 0 {
@@ -211,17 +288,48 @@ fn tokenize_line_into(
         let c = rest.chars().next().unwrap();
         let clen = c.len_utf8();
 
+        // Arrow function `=>` is blue (`storage.type.function.arrow`) in VS Code.
+        if c == '='
+            && bytes.get(i + 1) == Some(&b'>')
+            && matches!(
+                lang,
+                Language::JavaScript
+                    | Language::TypeScript
+                    | Language::Vue
+                    | Language::Svelte
+                    | Language::Astro
+                    | Language::CSharp
+                    | Language::Dart
+                    | Language::Php
+                    | Language::Blade
+            )
+        {
+            out.push((Tok::Keyword, i..i + 2));
+            i += 2;
+            prev_word = None;
+            continue;
+        }
+
+        // Rust attribute prefix `#` before `[` or `!` is punctuation, not an identifier.
+        if c == '#' && lang == Language::Rust && matches!(bytes.get(i + 1), Some(b'[' | b'!')) {
+            out.push((Tok::Operator, i..i + 1));
+            i += 1;
+            prev_word = None;
+            continue;
+        }
+
         // Rust lifetimes and loop labels (`'a`, `'outer:`) are not chars.
         if c == '\'' && lang == Language::Rust {
             if let Some(end) = rust_lifetime(rest) {
                 out.push((Tok::Keyword, i..i + end));
                 i += end;
+                prev_word = None;
                 continue;
             }
         }
 
         // Strings.
-        let prev_word = line[..i]
+        let prev_word_char = line[..i]
             .chars()
             .next_back()
             .is_some_and(|p| p.is_alphanumeric());
@@ -229,7 +337,7 @@ fn tokenize_line_into(
             Language::Plain => false,
             Language::Markdown => c == '`',
             // An apostrophe inside prose (`don't`) is not a string.
-            _ if c == '\'' && prev_word && prose_apostrophes(lang) => false,
+            _ if c == '\'' && prev_word_char && prose_apostrophes(lang) => false,
             _ => matches!(c, '"' | '\'' | '`'),
         };
         if is_quote {
@@ -238,7 +346,7 @@ fn tokenize_line_into(
             let mut chars = line[i..].char_indices().skip(1);
             while let Some((off, ch)) = chars.next() {
                 if ch == '\\' {
-                    chars.next(); // skip escaped char without scanning the rest of the line
+                    chars.next();
                     continue;
                 }
                 if ch == c {
@@ -252,6 +360,7 @@ fn tokenize_line_into(
             }
             out.push((Tok::Str, i..j));
             i = j;
+            prev_word = None;
             continue;
         }
 
@@ -268,10 +377,11 @@ fn tokenize_line_into(
             }
             out.push((Tok::Number, i..j));
             i = j;
+            prev_word = None;
             continue;
         }
 
-        // Identifiers / keywords / types / macros / annotations.
+        // Identifiers / keywords / types / functions / variables / constants / macros / annotations.
         if c.is_alphabetic() || c == '_' || c == '#' || c == '@' || c == '$' {
             let dashes =
                 lang.is_markup() || matches!(lang, Language::Css | Language::Scss | Language::Less);
@@ -287,29 +397,78 @@ fn tokenize_line_into(
                     break;
                 }
             }
-            // Markup names never end in punctuation (`a:` in `<a:b>` is fine,
-            // `href.` at a sentence end is not part of the word).
             while dashes && j > i + 1 && matches!(bytes[j - 1], b'-' | b':' | b'.') {
                 j -= 1;
             }
             let word = &line[i..j];
+            let after = &line[j..];
             let mut kind = classify_word(word, lang);
+
             if lang.is_markup() {
                 let before = line[..i].trim_end_matches('/');
                 if before.ends_with('<') {
-                    kind = Tok::Keyword;
-                } else if line[j..].starts_with('=') {
-                    kind = Tok::Type;
+                    // Uppercase component tags (`<MyCard>`) are types; HTML tags are keywords.
+                    if word.chars().next().is_some_and(|ch| ch.is_uppercase()) {
+                        kind = Tok::Type;
+                    } else {
+                        kind = Tok::Keyword;
+                    }
+                } else if after.starts_with('=') {
+                    kind = Tok::Variable;
                 }
-            }
-            // Rust macro call: `name!`
-            if kind == Tok::Ident && lang == Language::Rust && line[j..].starts_with('!') {
+            } else if kind == Tok::Ident && lang == Language::Rust && after.starts_with('!') {
+                // Rust macro call: `name!`
                 out.push((Tok::Macro, i..j + 1));
                 i = j + 1;
+                prev_word = Some(word);
                 continue;
+            } else if matches!(kind, Tok::Ident | Tok::Type) && lang.has_variables() {
+                let next_is_paren = after.starts_with('(');
+                let next_is_scope = after.starts_with("::");
+                let is_decl_fn = matches!(
+                    prev_word,
+                    Some("fn" | "function" | "def" | "func" | "fun" | "sub")
+                );
+                let is_decl_type = matches!(
+                    prev_word,
+                    Some("struct" | "enum" | "trait" | "class" | "interface" | "type")
+                );
+                let is_decl_const = matches!(prev_word, Some("const"))
+                    && matches!(
+                        lang,
+                        Language::JavaScript
+                            | Language::TypeScript
+                            | Language::Vue
+                            | Language::Svelte
+                            | Language::Astro
+                    );
+
+                if is_decl_fn {
+                    kind = Tok::Func;
+                } else if is_decl_type {
+                    kind = Tok::Type;
+                } else if is_decl_const {
+                    kind = if rhs_is_js_function(after) {
+                        Tok::Func
+                    } else if word.chars().next().is_some_and(|ch| ch.is_uppercase())
+                        && !is_screaming_const(word)
+                    {
+                        Tok::Type
+                    } else {
+                        Tok::Constant
+                    };
+                } else if next_is_scope {
+                    kind = Tok::Type;
+                } else if next_is_paren && kind == Tok::Ident {
+                    kind = Tok::Func;
+                } else if kind == Tok::Ident {
+                    kind = Tok::Variable;
+                }
             }
+
             out.push((kind, i..j));
             i = j;
+            prev_word = Some(word);
             continue;
         }
 
@@ -328,9 +487,84 @@ fn tokenize_line_into(
             continue;
         }
 
-        out.push((Tok::Punct, i..i + clen));
+        let tok = if is_bracket(c) {
+            Tok::Punct
+        } else {
+            Tok::Operator
+        };
+        out.push((tok, i..i + clen));
         i += clen;
+        if !matches!(c, '&' | '*' | '<' | '>' | '?' | ':') {
+            prev_word = None;
+        }
     }
+}
+
+fn is_bracket(c: char) -> bool {
+    matches!(c, '(' | ')' | '[' | ']' | '{' | '}')
+}
+
+fn is_screaming_const(word: &str) -> bool {
+    let mut alpha = 0usize;
+    for c in word.chars() {
+        if c.is_lowercase() {
+            return false;
+        }
+        if c.is_uppercase() {
+            alpha += 1;
+        }
+    }
+    alpha >= 2
+}
+
+/// Heuristic: does the tail after `const name` start a function/arrow binding?
+fn rhs_is_js_function(after_name: &str) -> bool {
+    let trimmed = after_name.trim_start();
+    let Some(rhs) = trimmed.strip_prefix('=') else {
+        return false;
+    };
+    let rhs = rhs.trim_start();
+    if rhs.starts_with("function")
+        || rhs.starts_with("async ")
+        || rhs.starts_with("async(")
+        || rhs == "("
+    {
+        return true;
+    }
+    // Check for top-level `=>` or curried call `foo()(` outside nested parens.
+    let bytes = rhs.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if b == b')' && depth == 0 && bytes.get(i + 1) == Some(&b'(') {
+                    return true;
+                }
+            }
+            b'=' if depth == 0 && bytes.get(i + 1) == Some(&b'>') => return true,
+            b';' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Formats where single quotes mostly appear as apostrophes in prose.
@@ -430,20 +664,98 @@ fn classify_word(word: &str, lang: Language) -> Tok {
     if word.starts_with('#') || word.starts_with('@') {
         return Tok::Annotation;
     }
-    let hit = if lang.keywords_case_insensitive() {
+    let hit_control = if lang.keywords_case_insensitive() {
+        let lower = word.to_ascii_lowercase();
+        lang.control_keywords().iter().any(|k| *k == lower)
+    } else {
+        lang.control_keywords().contains(&word)
+    };
+    if hit_control {
+        return Tok::Control;
+    }
+    let hit_kw = if lang.keywords_case_insensitive() {
         let lower = word.to_ascii_lowercase();
         lang.keywords().iter().any(|k| *k == lower)
     } else {
         lang.keywords().contains(&word)
     };
-    if hit {
+    if hit_kw {
         return Tok::Keyword;
     }
-    // Capitalized identifiers read as types; SCREAMING as constants.
+    if lang.primitive_types().contains(&word) {
+        return Tok::Type;
+    }
+    if is_screaming_const(word) {
+        return Tok::Constant;
+    }
+    // Capitalized identifiers read as types (e.g. `String`, `IAbstractProps`).
     if word.chars().next().is_some_and(|c| c.is_uppercase()) {
         return Tok::Type;
     }
     Tok::Ident
+}
+
+/// Lightweight single-pass scan for JS/TS `const` bindings so references match
+/// VS Code's TypeScript semantic colors (`#4FC1FF` constants, `#DCDCAA` arrows).
+/// Skips huge files and minified lines to stay interactive.
+fn collect_js_bindings(text: &str, lang: Language) -> (HashSet<String>, HashSet<String>) {
+    let mut consts = HashSet::new();
+    let mut funcs = HashSet::new();
+    let is_js = matches!(
+        lang,
+        Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro
+    );
+    if !is_js || text.len() > 200_000 {
+        return (consts, funcs);
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (idx, raw) in lines.iter().enumerate() {
+        if raw.len() > 2000 {
+            continue;
+        }
+        let t = raw.trim_start();
+        let rest = t
+            .strip_prefix("export ")
+            .unwrap_or(t)
+            .trim_start()
+            .strip_prefix("default ")
+            .unwrap_or_else(|| t.strip_prefix("export ").unwrap_or(t).trim_start());
+        let Some(after_const) = rest.strip_prefix("const ") else {
+            continue;
+        };
+        if after_const.starts_with('{') || after_const.starts_with('[') {
+            continue;
+        }
+        let name = first_word(after_const.trim_start());
+        if name.is_empty() {
+            continue;
+        }
+        let after_name = &after_const[name.len()..];
+        let mut is_fn = rhs_is_js_function(after_name);
+        if !is_fn && after_name.trim_start().ends_with('(') {
+            // Check a few following lines for a multi-line arrow `=>`.
+            for next in lines.iter().skip(idx + 1).take(10) {
+                let nt = next.trim();
+                if nt.contains("=>") {
+                    is_fn = true;
+                    break;
+                }
+                if nt.ends_with(';') || nt.starts_with("const ") || nt.starts_with("let ") {
+                    break;
+                }
+            }
+        }
+        if is_fn {
+            funcs.insert(name.to_string());
+        } else {
+            consts.insert(name.to_string());
+        }
+    }
+    (consts, funcs)
 }
 
 /// Extract outline symbols (label, 1-based line) for the sidebar Outline
@@ -547,7 +859,6 @@ pub fn symbols(text: &str, lang: Language) -> Vec<(String, usize)> {
     out
 }
 
-/// Declaration modifiers skipped before the declaration keyword.
 const MODIFIERS: &[&str] = &[
     "export",
     "default",
@@ -606,13 +917,11 @@ fn strip_modifiers(mut t: &str) -> &str {
     }
 }
 
-/// `kind name` for lines like `export default class Foo` or `fun bar(`.
 fn decl_symbol(t: &str, kinds: &[&str]) -> Option<String> {
     let t = strip_modifiers(t);
     for kind in kinds {
         if let Some(rest) = t.strip_prefix(kind).and_then(|r| r.strip_prefix(' ')) {
             let rest = rest.trim_start();
-            // Kotlin extension functions and generics: `fun <T> List<T>.name(`.
             let rest = if rest.starts_with('<') {
                 rest.split_once("> ").map(|(_, r)| r).unwrap_or(rest)
             } else {
@@ -635,7 +944,6 @@ fn decl_symbol(t: &str, kinds: &[&str]) -> Option<String> {
     None
 }
 
-/// `const name = (…) =>` and `const name = function`.
 fn js_const_function(t: &str) -> Option<String> {
     let t = t.strip_prefix("export ").unwrap_or(t).trim_start();
     let rest = ["const ", "let ", "var "]
@@ -650,7 +958,6 @@ fn js_const_function(t: &str) -> Option<String> {
     (is_fn && !name.is_empty()).then(|| format!("function {name}"))
 }
 
-/// Methods in C-like languages: `public List<Foo> name(Args) {`.
 fn c_like_method(t: &str) -> Option<String> {
     let t = strip_modifiers(t);
     if !(t.ends_with('{') || t.ends_with(") {") || t.ends_with("=>")) {
@@ -686,7 +993,6 @@ fn c_like_method(t: &str) -> Option<String> {
     (!name.is_empty()).then(|| format!("method {name}"))
 }
 
-/// Go functions, methods (`func (r *T) Name(`) and types.
 fn go_symbol(t: &str) -> Option<String> {
     if let Some(rest) = t.strip_prefix("func ") {
         let rest = if rest.starts_with('(') {
@@ -749,8 +1055,6 @@ fn truncate_label(s: &str) -> String {
 }
 
 /// Append text, extending the previous section when the format matches.
-/// Plain identifiers, punctuation and whitespace share one format, so this
-/// cuts the section count (and per-frame hashing) several times over.
 fn append_merged(job: &mut LayoutJob, text: &str, format: TextFormat) {
     if let Some(last) = job.sections.last_mut() {
         if last.format == format && last.byte_range.end == job.text.len() {
@@ -762,15 +1066,164 @@ fn append_merged(job: &mut LayoutJob, text: &str, format: TextFormat) {
     job.append(text, 0.0, format);
 }
 
-/// Build a colored [`LayoutJob`] for the whole document.
-pub fn layout_job(text: &str, lang: Language, theme: &Theme, font_size: f32) -> LayoutJob {
+/// Render a string token, highlighting backslash escape sequences in `theme.escape`.
+fn append_string(
+    job: &mut LayoutJob,
+    s: &str,
+    base: &TextFormat,
+    str_color: egui::Color32,
+    escape_color: egui::Color32,
+) {
+    let mut str_fmt = base.clone();
+    str_fmt.color = str_color;
+    if !s.contains('\\') || str_color == escape_color {
+        append_merged(job, s, str_fmt);
+        return;
+    }
+    let mut esc_fmt = base.clone();
+    esc_fmt.color = escape_color;
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if i > start {
+                append_merged(job, &s[start..i], str_fmt.clone());
+            }
+            let end = match bytes[i + 1] {
+                b'x' if i + 4 <= bytes.len() => i + 4,
+                b'u' if bytes.get(i + 2) == Some(&b'{') => s[i + 3..]
+                    .find('}')
+                    .map(|off| (i + 4 + off).min(bytes.len()))
+                    .unwrap_or(i + 2),
+                b'u' if i + 6 <= bytes.len() => i + 6,
+                _ => {
+                    let next_len = s[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    (i + 1 + next_len).min(bytes.len())
+                }
+            };
+            append_merged(job, &s[i..end], esc_fmt.clone());
+            i = end;
+            start = i;
+        } else {
+            let len = s[i..].chars().next().map_or(1, char::len_utf8);
+            i += len;
+        }
+    }
+    if start < s.len() {
+        append_merged(job, &s[start..], str_fmt);
+    }
+}
+
+/// Append one tokenized line with rainbow brackets, string escapes, and JSON keys.
+#[allow(clippy::too_many_arguments)]
+pub fn append_line_tokens(
+    job: &mut LayoutJob,
+    line: &str,
+    tokens: &[(Tok, Range<usize>)],
+    lang: Language,
+    theme: &Theme,
+    base: &TextFormat,
+    opts: SyntaxOptions,
+    bracket_depth: &mut usize,
+    js_bindings: Option<&(HashSet<String>, HashSet<String>)>,
+) {
+    let mut comment_fmt = base.clone();
+    comment_fmt.color = theme.comment;
+    comment_fmt.italics = opts.comment_italics && !opts.has_real_italic;
+    if opts.comment_italics && opts.has_real_italic {
+        comment_fmt.font_id = egui::FontId::new(
+            base.font_id.size,
+            egui::FontFamily::Name("editor-italic".into()),
+        );
+    }
+
+    for (idx, (tok, range)) in tokens.iter().enumerate() {
+        let Some(slice) = line.get(range.clone()) else {
+            continue;
+        };
+        if *tok == Tok::Comment {
+            append_merged(job, slice, comment_fmt.clone());
+            continue;
+        }
+        if *tok == Tok::Str {
+            let is_json_key = lang == Language::Json
+                && tokens[idx + 1..]
+                    .iter()
+                    .find(|(t, _)| *t != Tok::Whitespace)
+                    .is_some_and(|(_, r)| line.get(r.clone()) == Some(":"));
+            if is_json_key {
+                let mut f = base.clone();
+                f.color = theme.variable;
+                append_merged(job, slice, f);
+            } else {
+                append_string(job, slice, base, theme.string, theme.escape);
+            }
+            continue;
+        }
+        if *tok == Tok::Punct {
+            let mut ch_opt = slice.chars();
+            if let (Some(ch), None) = (ch_opt.next(), ch_opt.next()) {
+                if is_bracket(ch) {
+                    let mut f = base.clone();
+                    if opts.bracket_colorization {
+                        let color = match ch {
+                            '(' | '[' | '{' => {
+                                let c = theme.brackets[*bracket_depth % 3];
+                                *bracket_depth += 1;
+                                c
+                            }
+                            _ => {
+                                *bracket_depth = bracket_depth.saturating_sub(1);
+                                theme.brackets[*bracket_depth % 3]
+                            }
+                        };
+                        f.color = color;
+                    } else {
+                        f.color = theme.operator;
+                    }
+                    append_merged(job, slice, f);
+                    continue;
+                }
+            }
+        }
+
+        let mut color = match tok {
+            Tok::Annotation if slice.starts_with('@') => theme.func,
+            _ => token_color(*tok, theme),
+        };
+        if let Some((consts, funcs)) = js_bindings {
+            if matches!(tok, Tok::Variable | Tok::Type) {
+                if funcs.contains(slice) {
+                    color = theme.func;
+                } else if *tok == Tok::Variable && consts.contains(slice) {
+                    color = theme.constant;
+                }
+            }
+        }
+        let mut f = base.clone();
+        f.color = color;
+        append_merged(job, slice, f);
+    }
+}
+
+/// Build a colored [`LayoutJob`] for the whole document with explicit options.
+pub fn layout_job_with_options(
+    text: &str,
+    lang: Language,
+    theme: &Theme,
+    font_size: f32,
+    opts: SyntaxOptions,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     let base = TextFormat {
         font_id: egui::FontId::monospace(font_size),
         color: theme.text,
+        extra_letter_spacing: opts.letter_spacing,
+        line_height: opts.line_height,
         ..Default::default()
     };
-    if text.len() > MAX_HIGHLIGHT_BYTES || lang == Language::Plain {
+    if text.is_empty() || text.len() > MAX_HIGHLIGHT_BYTES || lang == Language::Plain {
         job.append(text, 0.0, base);
         job.wrap.max_width = f32::INFINITY;
         return job;
@@ -779,37 +1232,34 @@ pub fn layout_job(text: &str, lang: Language, theme: &Theme, font_size: f32) -> 
     job.text.reserve(text.len() + 64);
     job.sections.reserve((text.len() / 24).min(16_384));
 
-    let fmt = |tok: Tok| {
-        let mut f = base.clone();
-        f.color = match tok {
-            Tok::Keyword => theme.keyword,
-            Tok::Type => theme.typ,
-            Tok::Str => theme.string,
-            Tok::Comment => theme.comment,
-            Tok::Number => theme.number,
-            Tok::Macro => theme.macro_color,
-            Tok::Annotation => theme.accent,
-            Tok::Punct | Tok::Ident | Tok::Whitespace => theme.text,
-        };
-        f.italics = tok == Tok::Comment && theme.comment_italics;
-        f
+    let js_bindings = {
+        let b = collect_js_bindings(text, lang);
+        (!b.0.is_empty() || !b.1.is_empty()).then_some(b)
     };
 
     let mut in_block: Option<String> = None;
+    let mut bracket_depth = 0usize;
     let mut tok_buf: Vec<(Tok, Range<usize>)> = Vec::with_capacity(32);
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
-        // Keep the original line (possibly empty) so row alignment is exact.
-        let show = if line.is_empty() { " " } else { line };
-        tokenize_line_into(line, lang, &mut in_block, &mut tok_buf);
-        for (tok, range) in tok_buf.drain(..) {
-            append_merged(&mut job, &show[range], fmt(tok));
+        if !line.is_empty() {
+            tokenize_line_into(line, lang, &mut in_block, &mut tok_buf);
+            append_line_tokens(
+                &mut job,
+                line,
+                &tok_buf,
+                lang,
+                theme,
+                &base,
+                opts,
+                &mut bracket_depth,
+                js_bindings.as_ref(),
+            );
         }
         if lines.peek().is_some() {
             append_merged(&mut job, "\n", base.clone());
         }
     }
-    // Match egui's code-editor tab behavior expectations.
     job.wrap.max_width = f32::INFINITY;
     job
 }
@@ -839,6 +1289,64 @@ mod tests {
     }
 
     #[test]
+    fn js_vscode_tokens_match_screenshot() {
+        let toks = kinds(
+            "const isGhost = useSelector(state => state['features']);",
+            Language::JavaScript,
+        );
+        let get = |w: &str| toks.iter().find(|(_, s)| s == w).map(|(t, _)| *t);
+        assert_eq!(get("const"), Some(Tok::Keyword));
+        assert_eq!(get("isGhost"), Some(Tok::Constant));
+        assert_eq!(get("useSelector"), Some(Tok::Func));
+        assert_eq!(get("state"), Some(Tok::Variable));
+        assert_eq!(get("=>"), Some(Tok::Keyword));
+
+        let ret = kinds("return import('./x');", Language::JavaScript);
+        assert_eq!(ret[0], (Tok::Control, "return".into()));
+        assert_eq!(ret[2], (Tok::Control, "import".into()));
+
+        let bindings = collect_js_bindings(
+            "const LanguageSelectorDialog = (\n    props\n) => {\n    const isGhost = x;\n};\n",
+            Language::JavaScript,
+        );
+        assert!(bindings.1.contains("LanguageSelectorDialog"));
+        assert!(bindings.0.contains("isGhost"));
+
+        // Nested arrow inside call must NOT turn the outer const into a function.
+        let nested = collect_js_bindings(
+            "const useStyles = makeStyles()(() => {\n    return {};\n});\nconst translatedVoiceEnabled = useSelector(state => state['features']);\n",
+            Language::JavaScript,
+        );
+        assert!(nested.1.contains("useStyles"));
+        assert!(nested.0.contains("translatedVoiceEnabled"));
+        assert!(!nested.1.contains("translatedVoiceEnabled"));
+
+        // Rainbow bracket depth wraps mod 3 across lines matching VS Code Dark Modern.
+        let dark = crate::vscode_theme::builtin("dark_modern.json", false);
+        let opts = SyntaxOptions::simple(&dark);
+        let job = layout_job_with_options(
+            "const f = (a) => {\n  return arr[0];\n};",
+            Language::JavaScript,
+            &dark,
+            14.0,
+            opts,
+        );
+        let color_of = |needle: &str| {
+            let pos = job.text.find(needle).unwrap();
+            job.sections
+                .iter()
+                .find(|s| s.byte_range.start <= pos && pos < s.byte_range.end)
+                .map(|s| s.format.color)
+        };
+        assert_eq!(color_of("const"), Some(dark.keyword));
+        assert_eq!(color_of("return"), Some(dark.control));
+        assert_eq!(color_of("=>"), Some(dark.keyword));
+        assert_eq!(color_of("("), Some(dark.brackets[0]));
+        assert_eq!(color_of("{"), Some(dark.brackets[0]));
+        assert_eq!(color_of("["), Some(dark.brackets[1]));
+    }
+
+    #[test]
     fn strings_and_comments() {
         let toks = kinds(r#"let s = "hi"; # hello"#, Language::Python);
         assert!(toks.iter().any(|(t, _)| *t == Tok::Str));
@@ -855,6 +1363,7 @@ mod tests {
         assert!(st.is_none());
         assert!(b.iter().any(|(t, _)| *t == Tok::Keyword));
     }
+
     #[test]
     #[ignore = "manual scanner benchmark; run with --ignored --nocapture --test-threads=1"]
     fn hardening_measure_minified_strings() {
@@ -874,6 +1383,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn perf_001_strings_preserve_escaped_unicode_and_unclosed_tail() {
         let line = r#""猫 \"hello\"" "second""#;
@@ -893,9 +1403,9 @@ mod tests {
         let k = kinds("fn f<'a>(x: &'a str) -> char { 'x' }", Language::Rust);
         assert!(k.contains(&(Tok::Keyword, "'a".into())));
         assert!(k.contains(&(Tok::Str, "'x'".into())));
-        assert!(
-            k.contains(&(Tok::Keyword, "str".into())) || k.contains(&(Tok::Ident, "str".into()))
-        );
+        assert!(k.contains(&(Tok::Func, "f".into())));
+        assert!(k.contains(&(Tok::Type, "str".into())));
+        assert!(k.contains(&(Tok::Type, "char".into())));
     }
 
     #[test]
@@ -922,7 +1432,7 @@ mod tests {
         );
         let html = kinds("<my-card v-if=\"ok\" />", Language::Vue);
         assert!(html.contains(&(Tok::Keyword, "my-card".into())));
-        assert!(html.contains(&(Tok::Type, "v-if".into())));
+        assert!(html.contains(&(Tok::Variable, "v-if".into())));
         let lua = kinds("--[[ block ]] local x = 1 -- tail", Language::Lua);
         assert_eq!(lua[0], (Tok::Comment, "--[[ block ]]".into()));
         assert_eq!(lua.last().unwrap(), &(Tok::Comment, "-- tail".into()));
@@ -983,6 +1493,7 @@ mod tests {
     fn highlight_cache_reuses_galley_and_caps_large_vertex_hints() {
         let ctx = egui::Context::default();
         let theme = crate::theme::ThemeKind::DarkModern.colors();
+        let opts = SyntaxOptions::simple(&theme);
         let mut cache = HighlightCache::default();
         let sample = "/* block\n\ncomment */\nfn main() {\n    let x = 42;\n}\n";
 
@@ -991,9 +1502,9 @@ mod tests {
         let mut g3 = None;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                g1 = Some(cache.layout(ui, sample, Language::Rust, &theme, 13.0));
-                g2 = Some(cache.layout(ui, sample, Language::Rust, &theme, 13.0));
-                g3 = Some(cache.layout(ui, "fn other() {}", Language::Rust, &theme, 13.0));
+                g1 = Some(cache.layout(ui, sample, Language::Rust, &theme, 13.0, opts));
+                g2 = Some(cache.layout(ui, sample, Language::Rust, &theme, 13.0, opts));
+                g3 = Some(cache.layout(ui, "fn other() {}", Language::Rust, &theme, 13.0, opts));
             });
         });
         assert!(Arc::ptr_eq(g1.as_ref().unwrap(), g2.as_ref().unwrap()));
@@ -1006,7 +1517,7 @@ mod tests {
         let mut capped_indices = usize::MAX;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let g = cache.layout(ui, &big, Language::Rust, &theme, 13.0);
+                let g = cache.layout(ui, &big, Language::Rust, &theme, 13.0, opts);
                 capped_vertices = g.num_vertices;
                 capped_indices = g.num_indices;
             });

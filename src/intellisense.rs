@@ -1038,9 +1038,9 @@ fn go_to_definition(
 
 fn severity_color(theme: &crate::theme::Theme, severity: u8) -> egui::Color32 {
     match severity {
-        1 => theme.error,
-        2 => theme.warning,
-        _ => theme.accent,
+        1 => theme.diag_error,
+        2 => theme.diag_warning,
+        _ => theme.diag_info,
     }
 }
 
@@ -1118,14 +1118,14 @@ fn paint_squiggles(
             right = a.left() + 6.0;
         }
         let color = severity_color(&app.theme, *severity);
-        let y = a.bottom() - 1.0;
+        let y = a.bottom() - 1.5;
         let mut points = Vec::new();
         let mut x = a.left();
-        let mut up = true;
+        let step = 1.5_f32;
         while x <= right {
-            points.push(egui::pos2(x, if up { y - 1.5 } else { y + 0.5 }));
-            x += 2.0;
-            up = !up;
+            let phase = (x - a.left()) * (std::f32::consts::TAU / 6.0);
+            points.push(egui::pos2(x, y + phase.sin() * 1.35));
+            x += step;
         }
         painter.add(egui::Shape::line(points, egui::Stroke::new(1.0_f32, color)));
     }

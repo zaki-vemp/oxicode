@@ -1537,6 +1537,237 @@ fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
                     if let Some(id) = selected {
                         app.select_extension_theme(id);
                     }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("FONTS & TYPOGRAPHY")
+                            .color(theme.dim)
+                            .size(11.0),
+                    );
+                    ui.add_space(4.0);
+                    show_font_preview(app, ui, &theme);
+                    ui.add_space(6.0);
+
+                    let cat = crate::fonts::catalog();
+                    let mut font_changed = false;
+
+                    // Editor font family dropdown.
+                    ui.label(
+                        egui::RichText::new("Editor Font")
+                            .color(theme.dim)
+                            .size(11.5),
+                    );
+                    egui::ComboBox::from_id_salt("settings-editor-font")
+                        .selected_text(&app.font_prefs.editor_font)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut app.font_prefs.editor_font,
+                                    crate::fonts::DEFAULT_EDITOR_FONT.to_string(),
+                                    crate::fonts::DEFAULT_EDITOR_FONT,
+                                )
+                                .changed()
+                            {
+                                app.font_prefs.editor_weight = "Regular".to_string();
+                                font_changed = true;
+                            }
+                            for entry in &cat.mono {
+                                if ui
+                                    .selectable_value(
+                                        &mut app.font_prefs.editor_font,
+                                        entry.name.clone(),
+                                        &entry.name,
+                                    )
+                                    .changed()
+                                {
+                                    app.font_prefs.editor_weight = "Regular".to_string();
+                                    font_changed = true;
+                                }
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut app.font_prefs.editor_font,
+                                    crate::fonts::CUSTOM_FONT_LABEL.to_string(),
+                                    crate::fonts::CUSTOM_FONT_LABEL,
+                                )
+                                .changed()
+                            {
+                                font_changed = true;
+                            }
+                        });
+
+                    if app.font_prefs.editor_font == crate::fonts::CUSTOM_FONT_LABEL {
+                        ui.horizontal(|ui| {
+                            let label = app
+                                .font_prefs
+                                .editor_font_custom_path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "No file selected".into());
+                            ui.label(egui::RichText::new(label).color(theme.dim).size(11.0));
+                            if ui.button("Browse…").clicked() {
+                                app.pick(crate::app::Picker::FontFile);
+                            }
+                        });
+                    }
+
+                    // Font weight dropdown (shown only when multiple weights exist on disk).
+                    let weights = crate::fonts::weights_for_editor_font(&app.font_prefs);
+                    if weights.len() > 1 {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Weight").color(theme.dim).size(11.5));
+                            egui::ComboBox::from_id_salt("settings-editor-weight")
+                                .selected_text(&app.font_prefs.editor_weight)
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for w in &weights {
+                                        if ui
+                                            .selectable_value(
+                                                &mut app.font_prefs.editor_weight,
+                                                w.clone(),
+                                                w,
+                                            )
+                                            .changed()
+                                        {
+                                            font_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    // UI font family dropdown.
+                    ui.label(egui::RichText::new("UI Font").color(theme.dim).size(11.5));
+                    egui::ComboBox::from_id_salt("settings-ui-font")
+                        .selected_text(&app.font_prefs.ui_font)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut app.font_prefs.ui_font,
+                                    crate::fonts::DEFAULT_UI_FONT.to_string(),
+                                    crate::fonts::DEFAULT_UI_FONT,
+                                )
+                                .changed()
+                            {
+                                font_changed = true;
+                            }
+                            for entry in &cat.ui {
+                                if ui
+                                    .selectable_value(
+                                        &mut app.font_prefs.ui_font,
+                                        entry.name.clone(),
+                                        &entry.name,
+                                    )
+                                    .changed()
+                                {
+                                    font_changed = true;
+                                }
+                            }
+                        });
+
+                    // Terminal font family dropdown.
+                    ui.label(
+                        egui::RichText::new("Terminal Font")
+                            .color(theme.dim)
+                            .size(11.5),
+                    );
+                    egui::ComboBox::from_id_salt("settings-term-font")
+                        .selected_text(&app.font_prefs.terminal_font)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut app.font_prefs.terminal_font,
+                                    crate::fonts::SAME_AS_EDITOR.to_string(),
+                                    crate::fonts::SAME_AS_EDITOR,
+                                )
+                                .changed()
+                            {
+                                font_changed = true;
+                            }
+                            for entry in &cat.mono {
+                                if ui
+                                    .selectable_value(
+                                        &mut app.font_prefs.terminal_font,
+                                        entry.name.clone(),
+                                        &entry.name,
+                                    )
+                                    .changed()
+                                {
+                                    font_changed = true;
+                                }
+                            }
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Font size");
+                        if ui
+                            .add(egui::Slider::new(&mut app.font_size, 9.0..=24.0).step_by(1.0))
+                            .changed()
+                        {
+                            font_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Line height");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut app.font_prefs.line_height, 1.0..=2.2)
+                                    .step_by(0.05)
+                                    .suffix("×"),
+                            )
+                            .changed()
+                        {
+                            font_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Letter spacing");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut app.font_prefs.letter_spacing, -1.0..=4.0)
+                                    .step_by(0.1)
+                                    .suffix("px"),
+                            )
+                            .changed()
+                        {
+                            font_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Italic comments");
+                        egui::ComboBox::from_id_salt("settings-comment-italics")
+                            .selected_text(app.font_prefs.comment_italics.label())
+                            .width(122.0)
+                            .show_ui(ui, |ui| {
+                                for mode in crate::fonts::CommentItalics::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut app.font_prefs.comment_italics,
+                                            mode,
+                                            mode.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        font_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if ui.small_button("Reset Typography").clicked() {
+                        app.font_prefs = crate::fonts::FontSettings::default();
+                        app.font_size = 14.0;
+                        font_changed = true;
+                    }
+                    if font_changed {
+                        app.font_prefs.clamp();
+                        app.save_config();
+                    }
+
                     ui.add_space(8.0);
                     ui.separator();
                     ui.label(
@@ -1545,6 +1776,38 @@ fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
                             .size(11.0),
                     );
                     let mut changed = ui
+                        .checkbox(
+                            &mut app.font_prefs.bracket_colorization,
+                            "Bracket Pair Colorization",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut app.font_prefs.indent_guides, "Indentation Guides")
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut app.font_prefs.match_brackets,
+                            "Highlight Matching Brackets",
+                        )
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Line highlight");
+                        egui::ComboBox::from_id_salt("settings-line-highlight")
+                            .selected_text(app.font_prefs.line_highlight.label())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for mode in crate::fonts::LineHighlight::ALL {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut app.font_prefs.line_highlight,
+                                            mode,
+                                            mode.label(),
+                                        )
+                                        .changed();
+                                }
+                            });
+                    });
+                    changed |= ui
                         .checkbox(&mut app.gitlens_blame, "GitLens: Inline Blame")
                         .changed();
                     changed |= ui
@@ -1584,15 +1847,6 @@ fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
                         app.save_config();
                     }
                     ui.horizontal(|ui| {
-                        ui.label("Font size");
-                        if ui
-                            .add(egui::Slider::new(&mut app.font_size, 9.0..=24.0))
-                            .changed()
-                        {
-                            app.save_config();
-                        }
-                    });
-                    ui.horizontal(|ui| {
                         ui.label("Tab size");
                         if ui
                             .add(egui::Slider::new(&mut app.tab_size, 2..=8))
@@ -1601,6 +1855,34 @@ fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
                             app.save_config();
                         }
                     });
+                });
+        });
+}
+
+fn show_font_preview(app: &OxideApp, ui: &mut egui::Ui, theme: &Theme) {
+    const SAMPLE: &str = "// Comment preview\nconst fn = (x: T) => {\n  return x['a'] ?? 42;\n};";
+    let size = app.font_size.clamp(10.0, 12.0);
+    let opts = crate::highlight::SyntaxOptions::from_settings(&app.font_prefs, theme, size);
+    let mut job = crate::highlight::layout_job_with_options(
+        SAMPLE,
+        crate::languages::Language::TypeScript,
+        theme,
+        size,
+        opts,
+    );
+    job.wrap.max_width = f32::INFINITY;
+    egui::Frame::NONE
+        .fill(theme.bg)
+        .stroke(egui::Stroke::new(1.0_f32, theme.border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::horizontal()
+                .id_salt("settings-font-preview-scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.label(job);
                 });
         });
 }

@@ -927,7 +927,11 @@ pub fn tab_pill(
         0.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(12.5),
-            color: theme.text,
+            color: if selected {
+                theme.tab_active_fg
+            } else {
+                theme.tab_inactive_fg
+            },
             italics: preview,
             ..Default::default()
         },
@@ -959,7 +963,11 @@ pub fn tab_pill(
         egui::vec2(14.0, 14.0),
     );
     icons::draw_file_icon(p, icon, name);
-    let fg = mix(mix(theme.dim, theme.text, t * 0.6), theme.text, on);
+    let fg = mix(
+        mix(theme.tab_inactive_fg, theme.tab_active_fg, t * 0.6),
+        theme.tab_active_fg,
+        on,
+    );
     p.galley(
         egui::pos2(icon.right() + 7.0, r.center().y - g.size().y / 2.0),
         g,
@@ -1395,78 +1403,132 @@ fn layout_card(
     }
 }
 
-/// Theme rows with a strip of each theme's real colors.
+/// Theme rows with a compact All / Dark / Light filter and real color swatches.
 pub fn theme_picker(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
-    for (name, kind) in crate::theme::ThemeKind::all() {
-        let preview = preview_colors(*kind);
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width() - 10.0, 34.0),
-            Sense::click(),
-        );
-        let t = hover(ui, &resp);
-        let on = app.extension_theme.is_none() && app.theme_kind == *kind;
-        let r = pressed(rect, &resp);
-        let p = ui.painter();
-        if on {
-            p.rect_filled(r, 8.0, mix(theme.sidebar, theme.accent, 0.12));
-        } else if t > 0.0 {
-            p.rect_filled(r, 8.0, with_alpha(mix(theme.sidebar, theme.text, 0.06), t));
-        }
-        // Swatch: ground, editor, then accent and three syntax colors.
-        let sw = Rect::from_min_size(
-            egui::pos2(r.left() + 8.0, r.top() + 7.0),
-            egui::vec2(52.0, 20.0),
-        );
-        p.rect_filled(sw, 5.0, preview[0]);
-        let inner =
-            Rect::from_min_max(sw.min + egui::vec2(4.0, 4.0), sw.max - egui::vec2(4.0, 4.0));
-        p.rect_filled(inner, 3.0, preview[1]);
-        for (i, c) in preview[2..].iter().enumerate() {
-            p.circle_filled(
-                egui::pos2(inner.left() + 6.0 + i as f32 * 9.0, inner.center().y),
-                3.0,
-                *c,
+    let filter_id = ui.make_persistent_id("settings-theme-filter");
+    let mut filter: u8 = ui.data_mut(|d| *d.get_persisted_mut_or(filter_id, 0u8));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (val, label) in [(0u8, "All"), (1u8, "Dark"), (2u8, "Light")] {
+            let on = filter == val;
+            let btn = ui.add(
+                egui::Button::new(egui::RichText::new(label).size(11.0).color(if on {
+                    theme.text
+                } else {
+                    theme.dim
+                }))
+                .fill(if on {
+                    mix(theme.sidebar, theme.accent, 0.22)
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if on {
+                        with_alpha(theme.accent, 0.55)
+                    } else {
+                        with_alpha(theme.border, 0.8)
+                    },
+                ))
+                .corner_radius(CornerRadius::same(5)),
             );
+            if btn.clicked() {
+                filter = val;
+                ui.data_mut(|d| d.insert_persisted(filter_id, filter));
+            }
         }
-        p.text(
-            egui::pos2(sw.right() + 10.0, r.center().y),
-            egui::Align2::LEFT_CENTER,
-            *name,
-            egui::FontId::proportional(12.5),
-            if on {
-                theme.text
-            } else {
-                mix(theme.dim, theme.text, t)
-            },
-        );
-        if on {
-            icons::codicon(
-                p,
-                egui::pos2(r.right() - 14.0, r.center().y),
-                ci::CHECK,
-                14.0,
-                theme.accent,
-            );
-        }
-        if resp.clicked() {
-            app.select_theme(*kind);
-        }
-    }
+    });
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical()
+        .id_salt("settings-theme-list")
+        .max_height(224.0)
+        .show(ui, |ui| {
+            for (name, kind) in crate::theme::ThemeKind::all() {
+                if filter == 1 && !kind.is_dark() {
+                    continue;
+                }
+                if filter == 2 && kind.is_dark() {
+                    continue;
+                }
+                let preview = preview_colors(*kind);
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width() - 8.0, 32.0),
+                    Sense::click(),
+                );
+                let t = hover(ui, &resp);
+                let on = app.extension_theme.is_none() && app.theme_kind == *kind;
+                let r = pressed(rect, &resp);
+                let p = ui.painter();
+                if on {
+                    p.rect_filled(r, 7.0, mix(theme.sidebar, theme.accent, 0.14));
+                } else if t > 0.0 {
+                    p.rect_filled(r, 7.0, with_alpha(mix(theme.sidebar, theme.text, 0.06), t));
+                }
+                // Swatch: ground, editor, then keyword, control, function, type, string.
+                let sw = Rect::from_min_size(
+                    egui::pos2(r.left() + 6.0, r.top() + 6.0),
+                    egui::vec2(52.0, 20.0),
+                );
+                p.rect_filled(sw, 5.0, preview[0]);
+                let inner = Rect::from_min_max(
+                    sw.min + egui::vec2(3.0, 3.0),
+                    sw.max - egui::vec2(3.0, 3.0),
+                );
+                p.rect_filled(inner, 3.0, preview[1]);
+                for (i, c) in preview[2..].iter().enumerate() {
+                    p.circle_filled(
+                        egui::pos2(inner.left() + 6.0 + i as f32 * 8.2, inner.center().y),
+                        2.7,
+                        *c,
+                    );
+                }
+                p.text(
+                    egui::pos2(sw.right() + 9.0, r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    *name,
+                    egui::FontId::proportional(12.0),
+                    if on {
+                        theme.text
+                    } else {
+                        mix(theme.dim, theme.text, t)
+                    },
+                );
+                if on {
+                    icons::codicon(
+                        p,
+                        egui::pos2(r.right() - 12.0, r.center().y),
+                        ci::CHECK,
+                        13.0,
+                        theme.accent,
+                    );
+                }
+                if resp.clicked() {
+                    app.select_theme(*kind);
+                }
+            }
+        });
 }
 
-/// [ground, editor, accent, keyword, string, type] for a theme, cached:
-/// VS Code themes are parsed from JSON, too slow to repeat every frame.
-fn preview_colors(kind: crate::theme::ThemeKind) -> [Color32; 6] {
+/// [ground, editor, keyword, control, function, type, string] for a theme, cached.
+fn preview_colors(kind: crate::theme::ThemeKind) -> [Color32; 7] {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<crate::theme::ThemeKind, [Color32; 6]>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<crate::theme::ThemeKind, [Color32; 7]>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(c) = cache.lock().ok().and_then(|m| m.get(&kind).copied()) {
         return c;
     }
     let t = kind.colors();
-    let c = [t.ground(), t.bg, t.accent, t.keyword, t.string, t.typ];
+    let c = [
+        t.ground(),
+        t.bg,
+        t.keyword,
+        t.control,
+        t.func,
+        t.typ,
+        t.string,
+    ];
     if let Ok(mut m) = cache.lock() {
         m.insert(kind, c);
     }
