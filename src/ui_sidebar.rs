@@ -100,8 +100,41 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                         app,
                         "",
                         ci::EXTENSIONS,
-                        "Extensions (Ctrl+Shift+X)",
+                        "Extensions Hub (Ctrl+Shift+X)",
                     );
+
+                    // Divider + enabled native extension views (VS Code Activity Bar style)
+                    let enabled_ext = app.ext.enabled_sidebar();
+                    if !enabled_ext.is_empty() {
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(egui::vec2(48.0, 9.0), egui::Sense::hover());
+                        ui.painter().hline(
+                            sep_r.left() + 10.0..=sep_r.right() - 10.0,
+                            sep_r.center().y,
+                            egui::Stroke::new(1.0_f32, theme.border),
+                        );
+                        for ext_id in enabled_ext {
+                            if let Some(act) = ext_id.activity() {
+                                let count = app.ext.badge_for(ext_id);
+                                let badge = if count > 99 {
+                                    "99+".to_string()
+                                } else if count > 0 {
+                                    count.to_string()
+                                } else {
+                                    String::new()
+                                };
+                                rail_icon(
+                                    ui,
+                                    &theme,
+                                    act,
+                                    app,
+                                    &badge,
+                                    ext_id.icon(),
+                                    ext_id.tooltip(),
+                                );
+                            }
+                        }
+                    }
 
                     // Bottom cluster: account + manage gear
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
@@ -126,14 +159,25 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
         return;
     }
 
+    let wide_activity = matches!(
+        app.activity,
+        Activity::Git
+            | Activity::GitLens
+            | Activity::Docker
+            | Activity::Extensions
+            | Activity::RestClient
+            | Activity::Database
+    );
     let (panel_id, width) = if horizon {
         let w = if ctx.screen_rect().width() < 1120.0 {
-            224.0
+            240.0
+        } else if wide_activity {
+            286.0
         } else {
-            256.0
+            258.0
         };
         ("horizon_nav", w)
-    } else if app.activity == Activity::Git {
+    } else if wide_activity {
         ("scm_sidebar", 300.0)
     } else {
         ("side_bar", 256.0)
@@ -177,7 +221,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
     let panel = egui::SidePanel::left(panel_id)
         .default_width(width)
         .min_width(210.0)
-        .max_width(420.0)
+        .max_width(440.0)
         .show_separator_line(!elevated)
         .frame(frame);
     let body = |ui: &mut egui::Ui| {
@@ -188,7 +232,13 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 Activity::Explorer | Activity::Git => show_explorer(app, ui),
                 Activity::Search => show_search(app, ui),
                 Activity::Debug => show_debug(app, ui),
-                Activity::Extensions => show_extensions(app, ui),
+                Activity::Extensions => crate::ext::ui_hub::show_hub(app, ui),
+                Activity::GitLens => crate::ext::gitlens::show_sidebar(app, ui),
+                Activity::Docker => crate::ext::docker::show_sidebar(app, ui),
+                Activity::RestClient => crate::ext::rest_client::show_sidebar(app, ui),
+                Activity::Todos => crate::ext::todo_bookmarks::show_sidebar(app, ui),
+                Activity::Tasks => crate::ext::tasks_ports::show_sidebar(app, ui),
+                Activity::Database => crate::ext::sqlite::show_sidebar(app, ui),
                 Activity::Settings => show_settings(app, ui),
             }
         } else {
@@ -200,7 +250,13 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 Activity::Search => show_search(app, ui),
                 Activity::Git => scm::show(app, ui),
                 Activity::Debug => show_debug(app, ui),
-                Activity::Extensions => show_extensions(app, ui),
+                Activity::Extensions => crate::ext::ui_hub::show_hub(app, ui),
+                Activity::GitLens => crate::ext::gitlens::show_sidebar(app, ui),
+                Activity::Docker => crate::ext::docker::show_sidebar(app, ui),
+                Activity::RestClient => crate::ext::rest_client::show_sidebar(app, ui),
+                Activity::Todos => crate::ext::todo_bookmarks::show_sidebar(app, ui),
+                Activity::Tasks => crate::ext::tasks_ports::show_sidebar(app, ui),
+                Activity::Database => crate::ext::sqlite::show_sidebar(app, ui),
                 Activity::Settings => show_settings(app, ui),
             }
         }
@@ -1443,228 +1499,6 @@ fn show_debug(app: &mut OxideApp, ui: &mut egui::Ui) {
         });
 }
 
-// ---------- Extensions Marketplace ----------
-
-fn show_extensions(app: &mut OxideApp, ui: &mut egui::Ui) {
-    let theme = app.theme.clone();
-    if !app.layout.is_horizon() {
-        sidebar_top_bar(ui, &theme, "EXTENSIONS", |ui| {
-            if icons::icon_button(ui, ci::ADD, "Load VSIX or Extension Folder…", &theme).clicked()
-            {
-                app.show_add_extension = true;
-            }
-        });
-    }
-    egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 8.0);
-            let full_w = ui.available_width();
-
-            panel_text_input(
-                ui,
-                &theme,
-                "ext-search",
-                &mut app.ext_search,
-                "Search loaded extensions",
-                Some(ci::SEARCH),
-                egui::vec2(full_w, 30.0),
-            );
-
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if panel_button(
-                ui,
-                &theme,
-                "Load VSIX or Extension…",
-                Some(ci::ADD),
-                egui::vec2(full_w, 30.0),
-                true,
-                true,
-            )
-            .on_hover_text("Load a local .vsix package or folder containing package.json")
-            .clicked()
-            {
-                app.show_add_extension = true;
-            }
-            if panel_button(
-                ui,
-                &theme,
-                "Import from VS Code",
-                Some(ci::CLOUD_DOWNLOAD),
-                egui::vec2(full_w, 30.0),
-                false,
-                true,
-            )
-            .on_hover_text("Import compatible JSON color themes and snippets from VS Code")
-            .clicked()
-            {
-                app.import_vscode_extensions();
-            }
-
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(
-                    "JSON color themes and basic snippets supported. JavaScript features require an extension host.",
-                )
-                .color(theme.dim)
-                .size(11.5),
-            );
-            if let Some(error) = &app.extension_error {
-                ui.colored_label(theme.error, error);
-            }
-            panel_divider(ui, &theme);
-
-            let query = app.ext_search.to_lowercase();
-            let mut selected = None;
-            let mut remove = None;
-            egui::ScrollArea::vertical()
-                .id_salt("ext-scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    for ext in &app.extensions {
-                        if !format!("{} {} {}", ext.display_name, ext.publisher, ext.description)
-                            .to_lowercase()
-                            .contains(&query)
-                        {
-                            continue;
-                        }
-                        egui::Frame::NONE
-                            .fill(crate::theme::mix(
-                                theme.sidebar,
-                                theme.text,
-                                if theme.dark { 0.045 } else { 0.03 },
-                            ))
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                crate::theme::mix(theme.sidebar, theme.text, 0.09),
-                            ))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.label(
-                                    egui::RichText::new(&ext.display_name)
-                                        .strong()
-                                        .size(12.5)
-                                        .color(theme.text),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · {}",
-                                        ext.publisher, ext.version
-                                    ))
-                                    .size(11.0)
-                                    .color(theme.dim),
-                                );
-                                if !ext.description.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(&ext.description)
-                                            .size(11.5)
-                                            .color(theme.dim),
-                                    );
-                                }
-                                if !ext.snippets.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} snippets · Ctrl+Space to insert",
-                                            ext.snippets.len()
-                                        ))
-                                        .size(11.0)
-                                        .color(theme.dim),
-                                    );
-                                }
-                                for t in &ext.themes {
-                                    if ui
-                                        .selectable_label(
-                                            app.extension_theme.as_ref() == Some(&t.id),
-                                            &t.label,
-                                        )
-                                        .clicked()
-                                    {
-                                        selected = Some(t.id.clone());
-                                    }
-                                }
-                                if ext.needs_host {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Supported data loaded. Code features are unavailable.",
-                                        )
-                                        .color(theme.warning)
-                                        .size(11.0),
-                                    );
-                                }
-                                ui.add_space(2.0);
-                                if panel_button(
-                                    ui,
-                                    &theme,
-                                    "Remove",
-                                    Some(ci::TRASH),
-                                    egui::vec2(82.0, 24.0),
-                                    false,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    remove = Some(ext.id.clone());
-                                }
-                            });
-                    }
-                    if app.extensions.is_empty() {
-                        egui::Frame::NONE
-                            .fill(crate::theme::mix(
-                                theme.sidebar,
-                                theme.text,
-                                if theme.dark { 0.035 } else { 0.025 },
-                            ))
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                crate::theme::mix(theme.sidebar, theme.text, 0.08),
-                            ))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 14))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.vertical_centered(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 5.0;
-                                    let (ir, _) = ui.allocate_exact_size(
-                                        egui::vec2(20.0, 20.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    icons::codicon(
-                                        ui.painter(),
-                                        ir.center(),
-                                        ci::EXTENSIONS,
-                                        18.0,
-                                        theme.dim,
-                                    );
-                                    ui.label(
-                                        egui::RichText::new("No extensions loaded")
-                                            .size(12.0)
-                                            .color(theme.text),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Choose a local .vsix file or a folder containing package.json.",
-                                        )
-                                        .size(11.0)
-                                        .color(theme.dim),
-                                    );
-                                });
-                            });
-                    }
-                });
-            if let Some(id) = selected {
-                app.select_extension_theme(id);
-            }
-            if let Some(id) = remove {
-                app.remove_extension(&id);
-            }
-        });
-}
-
 // ---------- Settings ----------
 
 fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
@@ -1705,10 +1539,35 @@ fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
                     }
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(egui::RichText::new("EDITOR").color(theme.dim).size(11.0));
+                    ui.label(
+                        egui::RichText::new("EDITOR & EXTENSIONS")
+                            .color(theme.dim)
+                            .size(11.0),
+                    );
                     let mut changed = ui
-                        .checkbox(&mut app.gitlens_blame, "Git: Inline Blame")
+                        .checkbox(&mut app.gitlens_blame, "GitLens: Inline Blame")
                         .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut app.ext.settings.gitlens.gutter_blame,
+                            "GitLens: Gutter Blame Annotations",
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut app.ext.settings.gitlens.heatmap,
+                            "GitLens: Gutter Age Heatmap",
+                        )
+                        .changed();
+                    let mut error_lens = app.ext.is_enabled(crate::ext::ExtensionId::ErrorLens);
+                    if ui
+                        .checkbox(&mut error_lens, "Error Lens: Inline Diagnostics")
+                        .changed()
+                    {
+                        app.ext
+                            .set_enabled(crate::ext::ExtensionId::ErrorLens, error_lens);
+                        changed = true;
+                    }
                     changed |= ui
                         .checkbox(&mut app.preview_editors, "Enable Preview Editors")
                         .changed();

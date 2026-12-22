@@ -195,6 +195,26 @@ fn inspector_mode_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
 
 fn show_git(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
     ui.spacing_mut().item_spacing = Vec2::ZERO;
+    if app.ext.is_enabled(crate::ext::ExtensionId::GitLens) {
+        let mode_id = ui.id().with("hz-git-submode");
+        let mut gitlens_mode = ui.data(|d| d.get_temp::<bool>(mode_id).unwrap_or(false));
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                crate::ext::ui_shared::segmented_tabs(
+                    ui,
+                    theme,
+                    "hz-git-scm-gl-tabs",
+                    &[(false, "Source Control", None), (true, "GitLens", None)],
+                    &mut gitlens_mode,
+                );
+            });
+        ui.data_mut(|d| d.insert_temp(mode_id, gitlens_mode));
+        if gitlens_mode {
+            crate::ext::gitlens::show_sidebar(app, ui);
+            return;
+        }
+    }
     let Some(snap) = app.git.snapshot.clone() else {
         egui::Frame::NONE
             .inner_margin(Margin::symmetric(14, 14))

@@ -205,6 +205,71 @@ impl TerminalManager {
         self.new_session()
     }
 
+    /// Spawn a dedicated PTY session running a specific executable + argv directly
+    /// (e.g. `docker exec -it <id> /bin/sh` or `docker logs -f <id>`).
+    pub fn spawn_command(
+        &mut self,
+        title: String,
+        program: String,
+        args: Vec<String>,
+        cwd: Option<PathBuf>,
+    ) -> Option<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        match TerminalBackend::new(
+            id,
+            self.ctx.clone(),
+            self.tx.clone(),
+            BackendSettings {
+                shell: program.clone(),
+                args,
+                working_directory: Some(cwd.unwrap_or_else(|| self.cwd.clone())),
+            },
+        ) {
+            Ok(backend) => {
+                self.sessions.push(Session {
+                    id,
+                    backend,
+                    title: title.clone(),
+                    profile: title,
+                    exited: false,
+                });
+                self.panes.add_primary(id);
+                self.last_error = None;
+                Some(id)
+            }
+            Err(e) => {
+                self.last_error = Some(format!("failed to spawn {program}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Open a fresh shell session and send a command line into it so the user
+    /// sees full color output and remains in an interactive shell afterward.
+    pub fn run_shell_command(
+        &mut self,
+        title: String,
+        command: &str,
+        cwd: Option<PathBuf>,
+    ) -> Option<u64> {
+        let prev_cwd = self.cwd.clone();
+        if let Some(dir) = cwd {
+            self.cwd = dir;
+        }
+        let id = self.new_session();
+        self.cwd = prev_cwd;
+        if let Some(id) = id {
+            if let Some(s) = self.get(id) {
+                s.title = title;
+            }
+            let mut line = command.to_string();
+            line.push('\r');
+            self.send(id, line.as_bytes());
+        }
+        id
+    }
+
     /// Split view: a brand-new session occupies the split pane (primary
     /// preserved). With zero sessions, spawn primary only. Max two panes.
     pub fn split_session(&mut self) {

@@ -42,7 +42,7 @@ impl GitEntry {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitSnapshot {
     pub root: PathBuf,
     pub branch: String,
@@ -450,7 +450,10 @@ impl GitState {
         let result_tx = wtx.clone();
         let wctx = ctx.clone();
         thread::spawn(move || {
+            let mut status_cache = StatusCache::default();
+            let mut last_status: Option<Result<GitSnapshot, String>> = None;
             while let Ok(req) = wrx.recv() {
+                let mut should_repaint = true;
                 let res = match req {
                     GitRequest::History { root, head } => GitResult::History {
                         commits: history(&root, &head),
@@ -503,9 +506,19 @@ impl GitState {
                         path,
                         sig,
                     },
-                    GitRequest::Status { dir } => GitResult::Snapshot(Box::new(status(&dir))),
+                    GitRequest::Status { dir } => {
+                        let next = status_cached(&dir, &mut status_cache);
+                        if last_status.as_ref() == Some(&next) {
+                            should_repaint = false;
+                        } else {
+                            last_status = Some(next.clone());
+                        }
+                        GitResult::Snapshot(Box::new(next))
+                    }
                     GitRequest::Refs { root } => GitResult::Refs(refs(&root)),
                     GitRequest::Action(a) => {
+                        last_status = None;
+                        status_cache.invalidate_config();
                         let (kind, ok, message) = run_action(a);
                         GitResult::Action { kind, ok, message }
                     }
@@ -549,7 +562,9 @@ impl GitState {
                 if wtx.send(res).is_err() {
                     return;
                 }
-                wctx.request_repaint();
+                if should_repaint {
+                    wctx.request_repaint();
+                }
             }
         });
         Self {
@@ -648,6 +663,9 @@ impl GitState {
     ) {
         let key = (commit, to_head);
         self.commit_files_pending.remove(&key);
+        if self.commit_files.len() >= 128 {
+            self.commit_files.clear();
+        }
         self.commit_files.insert(key, files);
     }
 
@@ -682,6 +700,9 @@ impl GitState {
     ) {
         let key = (rel, head);
         self.file_history_pending.remove(&key);
+        if self.file_history.len() >= 64 {
+            self.file_history.clear();
+        }
         self.file_history.insert(key, revisions);
     }
 
@@ -710,6 +731,9 @@ impl GitState {
         details: Result<CommitDetails, String>,
     ) {
         self.commit_details_pending.remove(&commit);
+        if self.commit_details.len() >= 128 {
+            self.commit_details.clear();
+        }
         self.commit_details.insert(commit, details);
     }
 
@@ -1053,9 +1077,113 @@ fn bytes_to_path(b: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&b).into_owned())
 }
 
+#[derive(Default)]
+struct StatusCache {
+    dir: PathBuf,
+    root: Option<PathBuf>,
+    git_dir: Option<PathBuf>,
+    common_dir: Option<PathBuf>,
+    config_mtime: Option<std::time::SystemTime>,
+    has_remote: bool,
+    remote_url: Option<String>,
+}
+
+impl StatusCache {
+    fn invalidate_config(&mut self) {
+        self.config_mtime = None;
+    }
+}
+
+fn resolve_git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let out = git(
+        root,
+        &["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = text.lines();
+    let git_dir = PathBuf::from(lines.next().unwrap_or_default());
+    let common = lines
+        .next()
+        .map(|c| {
+            let p = PathBuf::from(c);
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        })
+        .unwrap_or_else(|| git_dir.clone());
+    Some((git_dir, common))
+}
+
+fn repo_state_from_dir(git_dir: &Path) -> RepoState {
+    if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+        RepoState::Rebasing
+    } else if git_dir.join("MERGE_HEAD").is_file() {
+        RepoState::Merging
+    } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+        RepoState::CherryPicking
+    } else if git_dir.join("REVERT_HEAD").is_file() {
+        RepoState::Reverting
+    } else {
+        RepoState::Clean
+    }
+}
+
+/// Fast path for reading `(branch, head_oid)` directly from `.git/HEAD` and its
+/// loose ref file without spawning two `git` subprocesses. Returns `None` for
+/// packed/unborn/detached/non-standard refs so callers fall back to `branch_of`.
+fn fast_branch_of(git_dir: &Path, common_dir: &Path) -> Option<(String, Option<String>)> {
+    let head_txt = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head_txt.trim();
+    if let Some(ref_name) = trimmed.strip_prefix("ref: ") {
+        let short = ref_name.strip_prefix("refs/heads/")?;
+        let loose = std::fs::read_to_string(common_dir.join(ref_name))
+            .or_else(|_| std::fs::read_to_string(git_dir.join(ref_name)))
+            .ok()?;
+        let oid = loose.trim();
+        if oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some((short.to_owned(), Some(oid.to_owned())));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn status(dir: &Path) -> Result<GitSnapshot, String> {
-    let root = repo_root(dir).ok_or_else(|| "not a git repository".to_string())?;
-    let (branch, head) = branch_of(&root);
+    status_cached(dir, &mut StatusCache::default())
+}
+
+fn status_cached(dir: &Path, cache: &mut StatusCache) -> Result<GitSnapshot, String> {
+    let reuse = cache.dir == dir
+        && cache.root.is_some()
+        && cache.git_dir.as_ref().is_some_and(|g| g.exists());
+    let (root, git_dir, common_dir) = if reuse {
+        (
+            cache.root.clone().unwrap(),
+            cache.git_dir.clone(),
+            cache.common_dir.clone(),
+        )
+    } else {
+        let root = repo_root(dir).ok_or_else(|| "not a git repository".to_string())?;
+        let dirs = resolve_git_dirs(&root);
+        cache.dir = dir.to_path_buf();
+        cache.root = Some(root.clone());
+        cache.git_dir = dirs.as_ref().map(|(g, _)| g.clone());
+        cache.common_dir = dirs.as_ref().map(|(_, c)| c.clone());
+        cache.config_mtime = None;
+        (root, cache.git_dir.clone(), cache.common_dir.clone())
+    };
+
+    let (branch, head) = match (&git_dir, &common_dir) {
+        (Some(gd), Some(cd)) => fast_branch_of(gd, cd).unwrap_or_else(|| branch_of(&root)),
+        _ => branch_of(&root),
+    };
+
     let out = git(
         &root,
         &[
@@ -1077,12 +1205,34 @@ fn status(dir: &Path) -> Result<GitSnapshot, String> {
         .next()
         .and_then(parse_branch_header)
         .unwrap_or_default();
-    let (state, has_remote) = repo_state(&root);
-    let remote_url = if has_remote {
-        primary_remote_url(&root)
+
+    let state = git_dir
+        .as_deref()
+        .map(repo_state_from_dir)
+        .unwrap_or(RepoState::Clean);
+
+    let (has_remote, remote_url) = if let Some(cd) = &common_dir {
+        let cfg_path = cd.join("config");
+        let mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        if mtime.is_some() && cache.config_mtime == mtime {
+            (cache.has_remote, cache.remote_url.clone())
+        } else {
+            let has_remote =
+                std::fs::read_to_string(&cfg_path).is_ok_and(|c| c.contains("[remote \""));
+            let remote_url = if has_remote {
+                primary_remote_url(&root)
+            } else {
+                None
+            };
+            cache.config_mtime = mtime;
+            cache.has_remote = has_remote;
+            cache.remote_url.clone_from(&remote_url);
+            (has_remote, remote_url)
+        }
     } else {
-        None
+        (false, None)
     };
+
     // Porcelain puts untracked files last. Sort once on the worker so they
     // appear alongside tracked files in the Source Control list.
     let mut entries = parse_porcelain(&out.stdout);
@@ -1121,47 +1271,6 @@ fn parse_branch_header(rec: &[u8]) -> Option<(Option<String>, u32, u32)> {
         }
     }
     Some((upstream, ahead, behind))
-}
-
-/// Paused multi-step operation, and whether any remote is configured.
-fn repo_state(root: &Path) -> (RepoState, bool) {
-    let Ok(out) = git(
-        root,
-        &["rev-parse", "--absolute-git-dir", "--git-common-dir"],
-    ) else {
-        return (RepoState::Clean, false);
-    };
-    if !out.status.success() {
-        return (RepoState::Clean, false);
-    }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut lines = text.lines();
-    let git_dir = PathBuf::from(lines.next().unwrap_or_default());
-    let common = lines
-        .next()
-        .map(|c| {
-            let p = PathBuf::from(c);
-            if p.is_absolute() {
-                p
-            } else {
-                root.join(p)
-            }
-        })
-        .unwrap_or_else(|| git_dir.clone());
-    let state = if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
-        RepoState::Rebasing
-    } else if git_dir.join("MERGE_HEAD").is_file() {
-        RepoState::Merging
-    } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
-        RepoState::CherryPicking
-    } else if git_dir.join("REVERT_HEAD").is_file() {
-        RepoState::Reverting
-    } else {
-        RepoState::Clean
-    };
-    let has_remote =
-        std::fs::read_to_string(common.join("config")).is_ok_and(|c| c.contains("[remote \""));
-    (state, has_remote)
 }
 
 fn refs(root: &Path) -> Result<GitRefs, String> {

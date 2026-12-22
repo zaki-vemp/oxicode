@@ -1141,6 +1141,9 @@ pub(crate) fn dot_pill(
     }
     let c = egui::pos2(r.left() + 11.0, r.center().y);
     if pulse {
+        let active_window = ui.ctx().input(|i| {
+            i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false)
+        });
         let phase = (ui.ctx().input(|i| i.time) % 1.8) as f32 / 1.8;
         let radius = 3.2 + phase * 5.2;
         p.circle_stroke(
@@ -1148,7 +1151,9 @@ pub(crate) fn dot_pill(
             radius,
             Stroke::new(1.2_f32, with_alpha(dot, (1.0 - phase) * 0.55)),
         );
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        if active_window {
+            ui.ctx().request_repaint_after(Duration::from_millis(66));
+        }
     } else {
         p.circle_filled(c, 5.5, with_alpha(dot, 0.18));
     }
@@ -1195,26 +1200,24 @@ pub fn left_mode_bar(app: &mut OxideApp, ui: &mut egui::Ui) {
     );
     let n = modes.len() as f32;
     let slot_w = (inner.width() - 4.0) / n;
-    let mut target_x = inner.left() + 2.0;
-    for (i, (act, _, _)) in modes.iter().enumerate() {
-        if *act == current {
-            target_x = inner.left() + 2.0 + i as f32 * slot_w;
+    let core_idx = modes.iter().position(|(act, _, _)| *act == current);
+    if let Some(idx) = core_idx {
+        let target_x = inner.left() + 2.0 + idx as f32 * slot_w;
+        let slide_x =
+            ui.ctx()
+                .animate_value_with_time(ui.id().with("hz-left-slide"), target_x, 0.16);
+        let pill = Rect::from_min_size(
+            egui::pos2(slide_x, inner.top() + 2.0),
+            Vec2::new(slot_w, inner.height() - 4.0),
+        );
+        p.rect_filled(
+            pill,
+            6.5,
+            if theme.dark { theme.raised() } else { theme.bg },
+        );
+        if !theme.dark {
+            icons::rect_outline(p, pill, plane_edge(&theme), 1.0, 6.5);
         }
-    }
-    let slide_x = ui
-        .ctx()
-        .animate_value_with_time(ui.id().with("hz-left-slide"), target_x, 0.16);
-    let pill = Rect::from_min_size(
-        egui::pos2(slide_x, inner.top() + 2.0),
-        Vec2::new(slot_w, inner.height() - 4.0),
-    );
-    p.rect_filled(
-        pill,
-        6.5,
-        if theme.dark { theme.raised() } else { theme.bg },
-    );
-    if !theme.dark {
-        icons::rect_outline(p, pill, plane_edge(&theme), 1.0, 6.5);
     }
 
     let show_labels = slot_w >= 54.0;
@@ -1263,6 +1266,64 @@ pub fn left_mode_bar(app: &mut OxideApp, ui: &mut egui::Ui) {
         ],
         Stroke::new(1.0_f32, with_alpha(theme.text, 0.06)),
     );
+
+    // Compact Extensions Strip for enabled built-in visual extensions.
+    let enabled_ext = app.ext.enabled_sidebar();
+    if !enabled_ext.is_empty() {
+        let (strip, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        let inner = strip.shrink2(Vec2::new(8.0, 4.0));
+        let slot_w = (inner.width() / enabled_ext.len() as f32).max(24.0);
+        for (i, ext_id) in enabled_ext.into_iter().enumerate() {
+            let Some(act) = ext_id.activity() else {
+                continue;
+            };
+            let r = Rect::from_min_size(
+                egui::pos2(inner.left() + i as f32 * slot_w + 1.0, inner.top()),
+                Vec2::new((slot_w - 2.0).max(20.0), inner.height()),
+            );
+            let resp = ui
+                .interact(r, ui.id().with(("hz-ext-pill", i)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(ext_id.tooltip());
+            let selected = app.activity == act;
+            let ht = hover_t(ui, &resp);
+            let tint = ext_id.tint(&theme);
+            let p = ui.painter();
+            if selected {
+                p.rect_filled(
+                    r,
+                    6.5,
+                    with_alpha(tint, if theme.dark { 0.22 } else { 0.14 }),
+                );
+                icons::rect_outline(p, r, with_alpha(tint, 0.50), 1.0, 6.5);
+            } else if ht > 0.0 {
+                p.rect_filled(r, 6.5, with_alpha(theme.raised(), ht));
+            }
+            let fg = if selected {
+                tint
+            } else {
+                mix(theme.dim, theme.text, ht)
+            };
+            icons::codicon(p, r.center(), ext_id.icon(), 14.5, fg);
+            let badge = app.ext.badge_for(ext_id);
+            if badge > 0 {
+                let dot_pos = egui::pos2(r.right() - 6.0, r.top() + 6.0);
+                p.circle_filled(dot_pos, 3.0, tint);
+            }
+            if resp.clicked() {
+                app.activity = act;
+                app.sidebar_open = true;
+            }
+        }
+        ui.painter().line_segment(
+            [
+                egui::pos2(strip.left() + 10.0, strip.bottom() - 0.5),
+                egui::pos2(strip.right() - 10.0, strip.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, with_alpha(theme.text, 0.06)),
+        );
+    }
 }
 
 /// Compact "Working Set" of open tabs at the top of the Horizon Files Navigator.

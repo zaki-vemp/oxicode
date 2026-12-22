@@ -553,19 +553,17 @@ pub fn nav_switch(app: &mut OxideApp, ui: &mut egui::Ui) {
         ),
     );
     let seg_w = (track.width() - 4.0) / items.len() as f32;
-    let index = items
-        .iter()
-        .position(|(a, ..)| *a == app.activity)
-        .unwrap_or(0) as f32;
-    let x = ui
-        .ctx()
-        .animate_value_with_time(ui.id().with("studio-nav-x"), index, 0.18);
-    let pill = Rect::from_min_size(
-        egui::pos2(track.left() + 2.0 + x * seg_w, track.top() + 2.0),
-        egui::vec2(seg_w, track.height() - 4.0),
-    );
-    p.rect_filled(pill, 7.0, theme.raised());
-    icons::rect_outline(&p, pill, island_edge(&theme), 1.0, 7.0);
+    if let Some(index) = items.iter().position(|(a, ..)| *a == app.activity) {
+        let x = ui
+            .ctx()
+            .animate_value_with_time(ui.id().with("studio-nav-x"), index as f32, 0.18);
+        let pill = Rect::from_min_size(
+            egui::pos2(track.left() + 2.0 + x * seg_w, track.top() + 2.0),
+            egui::vec2(seg_w, track.height() - 4.0),
+        );
+        p.rect_filled(pill, 7.0, theme.raised());
+        icons::rect_outline(&p, pill, island_edge(&theme), 1.0, 7.0);
+    }
     for (i, (activity, glyph, tip, badge)) in items.into_iter().enumerate() {
         let r = Rect::from_min_size(
             egui::pos2(track.left() + 2.0 + i as f32 * seg_w, track.top() + 2.0),
@@ -602,6 +600,58 @@ pub fn nav_switch(app: &mut OxideApp, ui: &mut egui::Ui) {
         if resp.on_hover_text(tip).clicked() {
             app.activity = activity;
             app.sidebar_open = true;
+        }
+    }
+
+    // Secondary compact strip for enabled built-in extensions (GitLens, Docker, REST, TODOs, Tasks, SQLite).
+    let enabled_ext = app.ext.enabled_sidebar();
+    if !enabled_ext.is_empty() {
+        let (strip, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+        let inner = Rect::from_min_max(
+            strip.min + egui::vec2(8.0, 2.0),
+            strip.max - egui::vec2(8.0, 4.0),
+        );
+        let sw = (inner.width() / enabled_ext.len() as f32).max(24.0);
+        for (i, ext_id) in enabled_ext.into_iter().enumerate() {
+            let Some(act) = ext_id.activity() else {
+                continue;
+            };
+            let r = Rect::from_min_size(
+                egui::pos2(inner.left() + i as f32 * sw + 1.0, inner.top()),
+                egui::vec2((sw - 2.0).max(20.0), inner.height()),
+            );
+            let resp = ui
+                .interact(r, ui.id().with(("studio-ext", i)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(ext_id.tooltip());
+            let active = app.activity == act;
+            let t = hover(ui, &resp);
+            let tint = ext_id.tint(&theme);
+            let p = ui.painter();
+            if active {
+                p.rect_filled(
+                    r,
+                    6.5,
+                    with_alpha(tint, if theme.dark { 0.22 } else { 0.14 }),
+                );
+                icons::rect_outline(p, r, with_alpha(tint, 0.5), 1.0, 6.5);
+            } else if t > 0.0 {
+                p.rect_filled(r, 6.5, with_alpha(theme.raised(), t));
+            }
+            let fg = if active {
+                tint
+            } else {
+                mix(theme.dim, theme.text, t)
+            };
+            icons::codicon(p, r.center(), ext_id.icon(), 15.0, fg);
+            if app.ext.badge_for(ext_id) > 0 {
+                p.circle_filled(egui::pos2(r.right() - 5.5, r.top() + 5.5), 2.8, tint);
+            }
+            if resp.clicked() {
+                app.activity = act;
+                app.sidebar_open = true;
+            }
         }
     }
 }

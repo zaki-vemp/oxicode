@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui;
 
 use crate::app::OxideApp;
-use crate::highlight;
 use crate::icons::{self, ci};
 use crate::theme::Theme;
 use crate::ui_menu;
@@ -85,6 +84,18 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             }
             ui.spacing_mut().item_spacing.y = prev_y;
             show_git_diff(app, ui);
+            return;
+        }
+        if app.ext.active_workbench.is_some() {
+            let prev_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if horizon {
+                crate::horizon::stage_header(app, ui);
+            } else if !studio {
+                show_tabs(app, ui);
+            }
+            ui.spacing_mut().item_spacing.y = prev_y;
+            crate::ext::show_active_workbench(app, ui);
             return;
         }
         if app.active.is_none() {
@@ -684,6 +695,48 @@ pub(crate) fn editor_actions_strip(
         if ui_menu::check_item(ui, theme, app.gitlens_blame, "Inline File Blame", "").clicked() {
             app.gitlens_blame = !app.gitlens_blame;
             app.save_config();
+            ui.close();
+        }
+        if ui_menu::check_item(
+            ui,
+            theme,
+            app.ext.settings.gitlens.gutter_blame,
+            "Gutter Blame Annotations",
+            "",
+        )
+        .clicked()
+        {
+            app.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+            app.ext.settings.gitlens.gutter_blame = !app.ext.settings.gitlens.gutter_blame;
+            app.save_config();
+            ui.close();
+        }
+        if ui_menu::check_item(
+            ui,
+            theme,
+            app.ext.settings.gitlens.heatmap,
+            "Gutter Age Heatmap",
+            "",
+        )
+        .clicked()
+        {
+            app.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+            app.ext.settings.gitlens.heatmap = !app.ext.settings.gitlens.heatmap;
+            app.save_config();
+            ui.close();
+        }
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::GIT_COMPARE),
+            "Open GitLens Workbench",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            app.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+            app.show_activity(crate::app::Activity::GitLens);
             ui.close();
         }
         if let Some(cid) = inspect_commit.clone() {
@@ -1437,6 +1490,23 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
     }
 
     let editor_id = egui::Id::new(("source-editor", &active));
+    // Bound egui's per-file Undoer snapshot depth so large files do not retain
+    // 100 full-file String copies in egui::Memory.
+    if egui::TextEdit::load_state(ctx, editor_id).is_none() {
+        let max_undos = if app.editor_text.len() > 128 * 1024 {
+            12
+        } else {
+            32
+        };
+        let mut state = egui::widgets::text_edit::TextEditState::default();
+        state.set_undoer(egui::util::undoer::Undoer::with_settings(
+            egui::util::undoer::Settings {
+                max_undos,
+                ..Default::default()
+            },
+        ));
+        state.store(ctx, editor_id);
+    }
     if let Some(snippet) = app.pending_snippet.take() {
         let range = egui::TextEdit::load_state(ctx, editor_id).and_then(|s| s.cursor.char_range());
         let range = range.map(|r| r.as_sorted_char_range()).unwrap_or(0..0);
@@ -1478,11 +1548,14 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         .map(|d| (d.line, d.severity))
         .collect();
 
-    if app.gitlens_blame {
+    let gitlens_on = app.ext.is_enabled(crate::ext::ExtensionId::GitLens);
+    let gutter_blame_on = gitlens_on && app.ext.settings.gitlens.gutter_blame;
+    let heatmap_on = gitlens_on && app.ext.settings.gitlens.heatmap;
+    if app.gitlens_blame || gutter_blame_on || heatmap_on {
         refresh_blame(app, &active);
     }
 
-    // Gutter width tracks the digit count of the last line number.
+    // Gutter width tracks the digit count of the last line number (+ optional GitLens blame column).
     let line_count = app
         .workspace
         .as_ref()
@@ -1491,6 +1564,7 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         .unwrap_or(1)
         .max(1);
     let digits = line_count.to_string().len();
+    let blame_col_w = if gutter_blame_on { 58.0 } else { 0.0 };
     let gutter_w = ui.fonts(|f| {
         f.layout_no_wrap(
             "9".repeat(digits),
@@ -1499,6 +1573,7 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         )
         .size()
         .x + 26.0
+            + blame_col_w
     });
     let total_h = ui.available_height();
 
@@ -1634,6 +1709,8 @@ fn show_editor(app: &mut OxideApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         view,
         gutter_rect,
         cursor_line,
+        &active,
+        &rel,
         &diag_lines,
     );
     crate::editor_find::paint(&app.find, ui, &output, view, theme.find_match);
@@ -1664,14 +1741,20 @@ fn show_split_pane(app: &mut OxideApp, ui: &mut egui::Ui) {
         return;
     };
     let lang = app.active_language();
-    let text = app
-        .workspace
-        .as_ref()
-        .and_then(|w| w.get(&active))
-        .map(|b| b.text())
-        .unwrap_or_else(|| app.editor_text.clone());
-    let job = highlight::layout_job(&text, lang, &theme, app.font_size);
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let font_size = app.font_size;
+    let galley = if app.editor_for.as_ref() == Some(&active) {
+        app.highlight_cache
+            .layout(ui, &app.editor_text, lang, &theme, font_size)
+    } else {
+        let text = app
+            .workspace
+            .as_ref()
+            .and_then(|w| w.get(&active))
+            .map(|b| b.text())
+            .unwrap_or_default();
+        app.highlight_cache
+            .layout(ui, &text, lang, &theme, font_size)
+    };
     egui::ScrollArea::vertical()
         .id_salt("split-scroll")
         .show(ui, |ui| {
@@ -1694,10 +1777,7 @@ fn refresh_blame(app: &mut OxideApp, active: &std::path::Path) {
         .workspace
         .as_ref()
         .and_then(|w| w.get(active))
-        .map(|b| {
-            b.saved_lines().len() * 1_000_003
-                + b.saved_lines().iter().map(|l| l.len()).sum::<usize>()
-        })
+        .map(|b| b.saved_revision() as usize)
         .unwrap_or(0);
     let stale = match &app.blame {
         Some((p, s, _)) => p != active || *s != sig,
@@ -1709,6 +1789,7 @@ fn refresh_blame(app: &mut OxideApp, active: &std::path::Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_gutter(
     app: &mut OxideApp,
     ui: &mut egui::Ui,
@@ -1716,6 +1797,8 @@ fn paint_gutter(
     clip: egui::Rect,
     gutter_rect: egui::Rect,
     cursor_line: usize,
+    active: &Path,
+    rel: &str,
     diag_lines: &[(usize, crate::diagnostics::Severity)],
 ) {
     let theme = app.theme.clone();
@@ -1730,6 +1813,23 @@ fn paint_gutter(
     let origin = output.galley_pos;
     let font = egui::FontId::monospace(app.font_size);
     let minimap_w = if app.minimap_enabled { 84.0 } else { 0.0 };
+
+    let gitlens_on = app.ext.is_enabled(crate::ext::ExtensionId::GitLens);
+    let gutter_blame_on = gitlens_on && app.ext.settings.gitlens.gutter_blame;
+    let heatmap_on = gitlens_on && app.ext.settings.gitlens.heatmap;
+    let error_lens_on = app.ext.is_enabled(crate::ext::ExtensionId::ErrorLens);
+    let error_lens_cfg = app.ext.settings.error_lens.clone();
+    let bookmarks_on = app.ext.is_enabled(crate::ext::ExtensionId::TodoBookmarks);
+
+    let mut error_lens_action: Option<crate::ext::error_lens::ErrorLensAction> = None;
+    let mut clicked_commit: Option<String> = None;
+    let mut request_details_commit: Option<String> = None;
+
+    let blame_slice = app
+        .blame
+        .as_ref()
+        .filter(|(p, _, _)| p.as_path() == active)
+        .map(|(_, _, b)| b.as_slice());
 
     let mut line_no = 0usize;
     for (i, prow) in galley.rows.iter().enumerate() {
@@ -1781,23 +1881,116 @@ fn paint_gutter(
             }
         }
 
-        // Diagnostic squiggle marker in the gutter.
-        if let Some((_, sev)) = diag_lines.iter().find(|(l, _)| *l == line_no) {
+        // Borrow GitLens blame data directly without per-row String cloning.
+        let line_blame = blame_slice.and_then(|b| b.get(line_no - 1));
+
+        // GitLens Age Heatmap strip on the left gutter edge.
+        if heatmap_on {
+            if let Some(bl) = line_blame {
+                let hc = crate::ext::gitlens::heatmap_color(bl.time, bl.is_uncommitted(), &theme);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(gutter_rect.left(), row_top + 0.5),
+                        egui::pos2(gutter_rect.left() + 2.5, row_top + row_h - 0.5),
+                    ),
+                    1.0,
+                    hc,
+                );
+            }
+        }
+
+        // GitLens Gutter Blame compact column (`AL 3d`, clickable).
+        if gutter_blame_on {
+            if let Some(bl) = line_blame {
+                let label = if bl.is_uncommitted() {
+                    "WIP".to_owned()
+                } else {
+                    format!(
+                        "{} {}",
+                        crate::ext::gitlens::author_initials(&bl.author),
+                        crate::ext::gitlens::short_age(bl.time)
+                    )
+                };
+                let brect = egui::Rect::from_min_size(
+                    egui::pos2(gutter_rect.left() + 5.0, row_top),
+                    egui::vec2(52.0, row_h),
+                );
+                let bresp = if !bl.is_uncommitted() {
+                    ui.interact(
+                        brect,
+                        ui.id().with(("gl-gutter-blame", line_no)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "{}, {}\n{}\nClick for commit details",
+                        bl.author,
+                        rel_time(bl.time),
+                        bl.summary
+                    ))
+                } else {
+                    ui.interact(
+                        brect,
+                        ui.id().with(("gl-gutter-blame", line_no)),
+                        egui::Sense::hover(),
+                    )
+                };
+                let fg = if bresp.hovered() && !bl.is_uncommitted() {
+                    theme.accent
+                } else {
+                    theme.dim
+                };
+                painter.text(
+                    egui::pos2(brect.left() + 2.0, row_center),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::monospace(10.0),
+                    fg,
+                );
+                if bresp.clicked() && !bl.is_uncommitted() {
+                    clicked_commit = Some(bl.commit.clone());
+                }
+            }
+        }
+
+        let icon_x = if gutter_blame_on {
+            gutter_rect.left() + 62.0
+        } else {
+            gutter_rect.left() + 10.0
+        };
+
+        // Code Bookmark gutter ribbon icon.
+        let has_bookmark = bookmarks_on && app.ext.todos.is_bookmarked(active, line_no);
+        if has_bookmark {
             icons::codicon(
                 &painter,
-                egui::pos2(gutter_rect.left() + 10.0, row_center),
-                match sev {
-                    crate::diagnostics::Severity::Error => ci::ERROR,
-                    crate::diagnostics::Severity::Warning => ci::WARNING,
-                    crate::diagnostics::Severity::Info => ci::INFO,
-                },
+                egui::pos2(icon_x, row_center),
+                ci::BOOKMARK,
                 12.0,
-                match sev {
-                    crate::diagnostics::Severity::Error => theme.error,
-                    crate::diagnostics::Severity::Warning => theme.warning,
-                    crate::diagnostics::Severity::Info => theme.accent,
-                },
+                theme.accent,
             );
+        }
+
+        // Diagnostic squiggle marker in the gutter.
+        let show_diag_icon = !error_lens_on || error_lens_cfg.show_gutter_icons;
+        if show_diag_icon && !has_bookmark {
+            if let Some((_, sev)) = diag_lines.iter().find(|(l, _)| *l == line_no) {
+                icons::codicon(
+                    &painter,
+                    egui::pos2(icon_x, row_center),
+                    match sev {
+                        crate::diagnostics::Severity::Error => ci::ERROR,
+                        crate::diagnostics::Severity::Warning => ci::WARNING,
+                        crate::diagnostics::Severity::Info => ci::INFO,
+                    },
+                    12.0,
+                    match sev {
+                        crate::diagnostics::Severity::Error => theme.error,
+                        crate::diagnostics::Severity::Warning => theme.warning,
+                        crate::diagnostics::Severity::Info => theme.accent,
+                    },
+                );
+            }
         }
 
         // Git gutter bar from the cached index baseline.
@@ -1841,23 +2034,49 @@ fn paint_gutter(
             num_color,
         );
 
+        // Error Lens: soft row highlight + inline end-of-line diagnostic pill.
+        let max_x = clip.right() - minimap_w - 6.0;
+        let mut painted_error_lens = false;
+        if error_lens_on {
+            if let Some(summary) = crate::ext::error_lens::line_summary(
+                &app.diagnostics,
+                active,
+                rel,
+                line_no,
+                &error_lens_cfg,
+            ) {
+                let (painted, act) = crate::ext::error_lens::paint_line_overlay(
+                    ui,
+                    &painter,
+                    &theme,
+                    &error_lens_cfg,
+                    &summary,
+                    line_no,
+                    row_top,
+                    row_h,
+                    gutter_rect.right(),
+                    origin.x + prow.row.size.x,
+                    max_x,
+                );
+                painted_error_lens = painted;
+                if act.is_some() {
+                    error_lens_action = act;
+                }
+            }
+        }
+
         // GitLens-style inline blame on the active line (async `git blame`, clickable).
-        if app.gitlens_blame && is_cursor {
-            let bl_opt = app
-                .blame
-                .as_ref()
-                .and_then(|(_, _, b)| b.get(line_no - 1))
-                .cloned();
-            if let Some(bl) = bl_opt {
+        // Yields gracefully if Error Lens already rendered a diagnostic pill on this line.
+        if app.gitlens_blame && is_cursor && !painted_error_lens {
+            if let Some(bl) = line_blame {
                 let mut pr_tag = String::new();
                 if !bl.is_uncommitted() {
-                    if let Some(root) = app.git.snapshot.as_ref().map(|s| s.root.clone()) {
-                        app.git.request_commit_details(&root, &bl.commit);
-                    }
                     if let Some(Ok(d)) = app.git.commit_details(&bl.commit) {
                         if let Some(pr) = d.pr_number {
                             pr_tag = format!("  •  PR #{pr}");
                         }
+                    } else {
+                        request_details_commit = Some(bl.commit.clone());
                     }
                 }
                 let blame_text = if bl.is_uncommitted() {
@@ -1871,7 +2090,6 @@ fn paint_gutter(
                     )
                 };
                 let x = origin.x + prow.row.size.x + 16.0;
-                let max_x = clip.right() - minimap_w - 6.0;
                 if x + 100.0 < max_x {
                     let mut bjob = egui::text::LayoutJob::simple_singleline(
                         blame_text,
@@ -1910,8 +2128,34 @@ fn paint_gutter(
                     };
                     painter.galley(egui::pos2(x, row_center - g.size().y / 2.0), g, fg);
                     if bresp.clicked() && !bl.is_uncommitted() {
-                        app.gitlens_commit = Some(bl.commit.clone());
+                        clicked_commit = Some(bl.commit.clone());
                     }
+                }
+            }
+        }
+    }
+
+    if let Some(commit) = request_details_commit {
+        if let Some(root) = app.git.snapshot.as_ref().map(|s| s.root.clone()) {
+            app.git.request_commit_details(&root, &commit);
+        }
+    }
+    if let Some(commit) = clicked_commit {
+        app.gitlens_commit = Some(commit);
+    }
+
+    if let Some(act) = error_lens_action {
+        match act {
+            crate::ext::error_lens::ErrorLensAction::CopyMessage(msg) => {
+                ui.ctx().copy_text(msg);
+                app.status("Copied diagnostic message".into());
+            }
+            crate::ext::error_lens::ErrorLensAction::OpenProblems => {
+                if app.layout.is_horizon() {
+                    app.inspector_open = true;
+                    app.inspector_tab = crate::horizon::InspectorTab::Checks;
+                } else {
+                    app.show_panel(crate::app::BottomTab::Problems);
                 }
             }
         }

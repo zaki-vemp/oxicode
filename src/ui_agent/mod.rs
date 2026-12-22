@@ -326,8 +326,17 @@ fn show_contents_mode(
     }
 
     if app.agent.is_busy() || app.agent.options_loading(app.agent.selected_agent()) {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(80));
+        let (focused, minimized) = ui.ctx().input(|i| {
+            (
+                i.viewport().focused.unwrap_or(true),
+                i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        if !minimized {
+            let delay = if focused { 100 } else { 250 };
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(delay));
+        }
     }
 }
 

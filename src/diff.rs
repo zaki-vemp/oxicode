@@ -171,49 +171,58 @@ fn myers_rows(a: &[String], b: &[String]) -> Option<Vec<DiffRow>> {
     let max = (n + m).min(MYERS_MAX_EDIT_DIST as usize);
     let size = 2 * max + 1;
     let idx = |k: isize| (k + max as isize) as usize;
-    let mut v = vec![0isize; size];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut v = vec![0i32; size];
+    let mut next_v = vec![0i32; size];
+    // Store only the active triangular slice [-d..=d] per edit depth `d`
+    // (d+1 elements since only same-parity diagonals are populated), cutting
+    // worst-case Myers trace RAM by ~90% compared to full-width isize rows.
+    let mut trace: Vec<Vec<i32>> = Vec::new();
 
     let mut found = None;
     'outer: for d in 0..=max as isize {
-        let mut cur = v.clone();
+        let mut slice = Vec::with_capacity((d + 1) as usize);
         for k in (-d..=d).step_by(2) {
             let mut x = if k == -d || (k != d && v[idx(k - 1)] < v[idx(k + 1)]) {
                 v[idx(k + 1)]
             } else {
                 v[idx(k - 1)] + 1
             };
-            let mut y = x - k;
-            while x < n as isize && y < m as isize && a[x as usize] == b[y as usize] {
+            let mut y = x - k as i32;
+            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
                 x += 1;
                 y += 1;
             }
-            cur[idx(k)] = x;
-            if x >= n as isize && y >= m as isize {
-                trace.push(cur);
+            next_v[idx(k)] = x;
+            slice.push(x);
+            if (x as usize) >= n && (y as usize) >= m {
+                trace.push(slice);
                 found = Some(d);
                 break 'outer;
             }
         }
-        trace.push(cur.clone());
-        v = cur;
+        trace.push(slice);
+        for k in (-d..=d).step_by(2) {
+            v[idx(k)] = next_v[idx(k)];
+        }
     }
     let d = found?;
 
-    // Backtrack.
-    let mut x = n as isize;
-    let mut y = m as isize;
+    // Backtrack using compact triangular slices (`slice[(k + prev_d) / 2]`).
+    let mut x = n as i32;
+    let mut y = m as i32;
     let mut rev: Vec<DiffTag> = Vec::new();
     for dd in (1..=d).rev() {
-        let prev = &trace[(dd - 1) as usize];
-        let k = x - y;
-        let prev_k = if k == -dd || (k != dd && prev[idx(k - 1)] < prev[idx(k + 1)]) {
+        let prev_d = dd - 1;
+        let prev = &trace[prev_d as usize];
+        let prev_at = |diag: isize| -> i32 { prev[((diag + prev_d) / 2) as usize] };
+        let k = (x - y) as isize;
+        let prev_k = if k == -dd || (k != dd && prev_at(k - 1) < prev_at(k + 1)) {
             k + 1
         } else {
             k - 1
         };
-        let prev_x = prev[idx(prev_k)];
-        let prev_y = prev_x - prev_k;
+        let prev_x = prev_at(prev_k);
+        let prev_y = prev_x - prev_k as i32;
         while x > prev_x && y > prev_y {
             rev.push(DiffTag::Equal);
             x -= 1;
@@ -315,5 +324,42 @@ mod tests {
         let ins = rows.iter().find(|r| r.tag == DiffTag::Insert).unwrap();
         assert_eq!(del.old_no, Some(1));
         assert_eq!(ins.new_no, Some(1));
+    }
+
+    #[test]
+    fn triangular_myers_round_trips_medium_and_large_diffs() {
+        let old: Vec<String> = (0..400).map(|i| format!("line-{i:04}")).collect();
+        let mut new = old.clone();
+        // Scattered deletes, replacements, and inserts across the whole file.
+        new.drain(15..25);
+        new[60] = "modified-60".into();
+        new[180] = "modified-180".into();
+        new.insert(240, "inserted-a".into());
+        new.insert(241, "inserted-b".into());
+        new.drain(310..335);
+        new.push("tail-added".into());
+
+        let rows = diff_lines(&old, &new);
+        let rebuilt_old: Vec<String> = rows
+            .iter()
+            .filter(|r| r.tag != DiffTag::Insert)
+            .map(|r| r.text.clone())
+            .collect();
+        let rebuilt_new: Vec<String> = rows
+            .iter()
+            .filter(|r| r.tag != DiffTag::Delete)
+            .map(|r| r.text.clone())
+            .collect();
+        assert_eq!(rebuilt_old, old);
+        assert_eq!(rebuilt_new, new);
+        // Line numbers must stay monotonic and match indices.
+        for r in &rows {
+            if let Some(oi) = r.old_no {
+                assert_eq!(old[oi], r.text);
+            }
+            if let Some(ni) = r.new_no {
+                assert_eq!(new[ni], r.text);
+            }
+        }
     }
 }
