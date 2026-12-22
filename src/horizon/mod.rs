@@ -49,12 +49,12 @@ impl InspectorTab {
     }
 }
 
-/// Spatial geometry tokens (follows 4/8/12 spacing rhythm and nested radii).
-pub const GAP: i8 = 8;
-pub const OUTER: i8 = 10;
-pub const RADIUS: u8 = 12;
-pub const BRIDGE_H: f32 = 48.0;
-pub const DOCK_BAR_H: f32 = 48.0;
+/// Spatial geometry tokens (tight architectural spacing rhythm and nested radii).
+pub const GAP: i8 = 6;
+pub const OUTER: i8 = 8;
+pub const RADIUS: u8 = 10;
+pub const BRIDGE_H: f32 = 46.0;
+pub const DOCK_BAR_H: f32 = 46.0;
 
 mod glyph {
     pub const REPO: char = '\u{ea62}';
@@ -101,7 +101,7 @@ pub(crate) fn with_alpha(c: Color32, a: f32) -> Color32 {
 
 pub(crate) fn plane_edge(theme: &Theme) -> Color32 {
     if theme.dark {
-        mix(theme.ground(), theme.text, 0.105)
+        mix(theme.ground(), theme.text, 0.135)
     } else {
         mix(theme.ground(), Color32::BLACK, 0.11)
     }
@@ -117,7 +117,7 @@ pub(crate) fn paint_top_highlight(p: &egui::Painter, rect: Rect, theme: &Theme, 
             egui::pos2(rect.left() + inset, rect.top() + 0.5),
             egui::pos2(rect.right() - inset, rect.top() + 0.5),
         ],
-        Stroke::new(1.0_f32, Color32::from_white_alpha(15)),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(22)),
     );
 }
 

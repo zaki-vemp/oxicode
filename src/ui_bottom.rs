@@ -59,9 +59,17 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             &theme,
             theme.panel,
             egui::Margin {
-                left: crate::studio::GAP,
-                right: crate::studio::EDGE,
-                top: 0,
+                left: if app.sidebar_open {
+                    0
+                } else {
+                    crate::studio::EDGE
+                },
+                right: if app.agent_open {
+                    0
+                } else {
+                    crate::studio::EDGE
+                },
+                top: crate::studio::GAP,
                 bottom: crate::studio::EDGE,
             },
         )
@@ -133,11 +141,11 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
 
         if elevated {
             let segments: Vec<(BottomTab, &str, usize)> = if studio {
-                // The console column is narrow: three segments, terminal first.
                 vec![
                     (BottomTab::Terminal, "Terminal", 0),
                     (BottomTab::Problems, "Problems", app.diagnostics.len()),
                     (BottomTab::Output, "Output", 0),
+                    (BottomTab::DebugConsole, "Debug", 0),
                 ]
             } else {
                 vec![
@@ -150,7 +158,11 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             if let Some(tab) =
                 crate::studio::segmented(&mut child_ui, &theme, &segments, app.bottom_tab)
             {
-                app.show_panel(tab);
+                if studio && tab == BottomTab::Terminal {
+                    app.dock_terminal_to_bottom();
+                } else {
+                    app.show_panel(tab);
+                }
             }
         }
         for &(tab, label) in tabs.iter().filter(|_| !elevated) {
@@ -223,22 +235,6 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 app.hide_panel();
                 ctx.request_discard("panel closed");
             }
-            if studio {
-                // The console keeps two controls: new and kill terminal.
-                if app.bottom_tab == BottomTab::Terminal {
-                    if icons::icon_button(ui, ci::TRASH, "Kill Terminal", &theme).clicked() {
-                        if let Some(id) = app.pty.panes.target() {
-                            app.pty.kill(id);
-                        }
-                    }
-                    if icons::icon_button(ui, ci::ADD, "New Terminal (Ctrl+Shift+`)", &theme)
-                        .clicked()
-                    {
-                        app.pty.new_session();
-                    }
-                }
-                return;
-            }
             let (glyph, tip) = if app.panel_maximized {
                 (ci::CHEVRON_DOWN, "Restore Panel Size")
             } else {
@@ -249,6 +245,18 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 ctx.request_discard("panel size changed");
             }
             if app.bottom_tab == BottomTab::Terminal {
+                if studio
+                    && icons::icon_button(
+                        ui,
+                        ci::OPEN_PREVIEW,
+                        "Open Terminal as Editor Tab",
+                        &theme,
+                    )
+                    .clicked()
+                {
+                    app.open_terminal_in_editor();
+                    ctx.request_discard("terminal moved to editor tab");
+                }
                 if icons::icon_button(ui, ci::TRASH, "Kill Terminal", &theme).clicked() {
                     if let Some(id) = app.pty.panes.target() {
                         app.pty.kill(id);
@@ -284,7 +292,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
         if !app.bottom_open || ctx.will_discard() {
             return;
         }
-        // Content body, VS Code-like side padding. Studio keeps content
+        // Content body, VS Code-like side padding. Studio/Horizon keep content
         // off the island's rounded bottom corners.
         egui::Frame::default()
             .inner_margin(egui::Margin {
@@ -297,25 +305,130 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 BottomTab::Problems => show_problems(app, ui),
                 BottomTab::Output => show_output(app, ui),
                 BottomTab::DebugConsole => {}
-                BottomTab::Terminal => show_terminal(app, ui),
+                BottomTab::Terminal => {
+                    if !app.terminal_in_editor_tab() {
+                        show_terminal(app, ui);
+                    }
+                }
             });
     };
-    if studio {
-        // Studio puts the console beside the code, not under it.
-        let max_w = (ctx.screen_rect().width() * 0.55).max(320.0);
-        egui::SidePanel::right("studio_console")
-            .resizable(true)
-            .default_width(440.0)
-            .min_width(300.0)
-            .max_width(max_w)
-            .show_separator_line(false)
-            .frame(frame)
-            .show_animated(ctx, open, body);
-    } else if elevated {
+    if elevated {
         panel.show_animated(ctx, open, body);
     } else {
         panel.show(ctx, body);
     }
+}
+
+/// Render the interactive PTY terminal inside the center editor island as a file-like tab.
+pub fn show_editor_terminal(app: &mut OxideApp, ui: &mut egui::Ui) {
+    let theme = app.theme.clone();
+    let (header_rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::hover());
+    let painter = ui.painter_at(header_rect);
+    painter.line_segment(
+        [
+            egui::pos2(header_rect.left() + 10.0, header_rect.bottom() - 0.5),
+            egui::pos2(header_rect.right() - 10.0, header_rect.bottom() - 0.5),
+        ],
+        egui::Stroke::new(1.0_f32, crate::theme::mix(theme.bg, theme.text, 0.07)),
+    );
+
+    let active_title = app
+        .pty
+        .panes
+        .target()
+        .and_then(|id| app.pty.sessions().iter().find(|s| s.id == id))
+        .map(|s| s.title.clone())
+        .unwrap_or_else(|| "Shell".to_string());
+
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(header_rect.shrink2(egui::vec2(12.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = 6.0;
+
+    let (icon_r, _) = bar.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    icons::codicon(
+        bar.painter(),
+        icon_r.center(),
+        ci::TERMINAL,
+        14.5,
+        theme.accent,
+    );
+    bar.label(
+        egui::RichText::new("Terminal")
+            .color(theme.text)
+            .font(egui::FontId::new(
+                12.5,
+                egui::FontFamily::Name("bold".into()),
+            )),
+    );
+    bar.label(
+        egui::RichText::new(format!("·  {active_title}"))
+            .color(theme.dim)
+            .size(12.0),
+    );
+    if app.terminal.is_busy() {
+        bar.spinner();
+    }
+
+    bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        if icons::icon_button(ui, ci::CLOSE, "Close Terminal Tab (Ctrl+W)", &theme).clicked() {
+            app.close_terminal_tab();
+        }
+        if icons::icon_button(
+            ui,
+            ci::LAYOUT_PANEL,
+            "Dock Terminal to Bottom Panel",
+            &theme,
+        )
+        .clicked()
+        {
+            app.dock_terminal_to_bottom();
+        }
+        if icons::icon_button(ui, ci::TRASH, "Kill Terminal", &theme).clicked() {
+            if let Some(id) = app.pty.panes.target() {
+                app.pty.kill(id);
+            }
+        }
+        if icons::icon_button(ui, ci::SPLIT_HORIZONTAL, "Split Terminal", &theme).clicked() {
+            app.pty.split_session();
+        }
+        if icons::icon_button(ui, ci::ADD, "New Terminal (Ctrl+Shift+`)", &theme).clicked() {
+            app.pty.new_session();
+        }
+        let profile_btn = icons::icon_button(ui, ci::CHEVRON_DOWN, "Launch Profile…", &theme);
+        crate::ui_menu::popup_menu_end(&profile_btn, &theme).show(|ui| {
+            crate::ui_menu::apply_style(ui, &theme);
+            ui.set_min_width(184.0);
+            let names: Vec<String> = app.pty.profiles.iter().map(|p| p.name.clone()).collect();
+            for (i, name) in names.iter().enumerate() {
+                if crate::ui_menu::item(ui, &theme, Some(ci::TERMINAL), name, "", true).clicked() {
+                    app.pty.new_session_with(i);
+                    ui.close();
+                }
+            }
+        });
+    });
+
+    if !app.terminal_in_editor_tab() {
+        return;
+    }
+
+    egui::Frame::NONE
+        .fill(theme.terminal_bg)
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            show_terminal(app, ui);
+        });
 }
 
 fn vscode_terminal_theme(theme: &Theme) -> egui_term::TerminalTheme {

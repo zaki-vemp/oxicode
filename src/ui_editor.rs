@@ -42,13 +42,9 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             app.theme.bg,
             egui::Margin {
                 left: if app.sidebar_open { 0 } else { EDGE },
-                right: if app.bottom_open || app.agent_open {
-                    0
-                } else {
-                    EDGE
-                },
+                right: if app.agent_open { 0 } else { EDGE },
                 top: 0,
-                bottom: EDGE,
+                bottom: if app.bottom_open { 0 } else { EDGE },
             },
         )
     } else {
@@ -72,6 +68,9 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 .frame(egui::Frame::NONE)
                 .show_inside(ui, |ui| crate::studio::footer(app, ui));
         }
+        let studio_inline_tabs = studio
+            && !crate::studio::header_showed_tabs(ctx)
+            && (!app.tabs.is_empty() || app.terminal_tab_open || app.git_diff.is_some());
         // A Git diff is independent of any editable file — render it
         // even with no editor open (e.g. a deleted file), keeping the
         // tab/action bar visible so revision navigation stays accessible.
@@ -80,7 +79,7 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             ui.spacing_mut().item_spacing.y = 0.0;
             if horizon {
                 crate::horizon::stage_header(app, ui);
-            } else if !studio {
+            } else if !studio || studio_inline_tabs {
                 show_tabs(app, ui);
             }
             ui.spacing_mut().item_spacing.y = prev_y;
@@ -92,14 +91,27 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             ui.spacing_mut().item_spacing.y = 0.0;
             if horizon {
                 crate::horizon::stage_header(app, ui);
-            } else if !studio {
+            } else if !studio || studio_inline_tabs {
                 show_tabs(app, ui);
             }
             ui.spacing_mut().item_spacing.y = prev_y;
             crate::ext::show_active_workbench(app, ui);
             return;
         }
+        if app.terminal_in_editor_tab() {
+            let prev_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if studio_inline_tabs {
+                show_tabs(app, ui);
+            }
+            ui.spacing_mut().item_spacing.y = prev_y;
+            crate::ui_bottom::show_editor_terminal(app, ui);
+            return;
+        }
         if app.active.is_none() {
+            if studio_inline_tabs {
+                show_tabs(app, ui);
+            }
             if horizon {
                 crate::horizon::launchpad(app, ui);
             } else if studio {
@@ -115,9 +127,13 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
             crate::horizon::stage_header(app, ui);
             crate::horizon::file_context_ribbon(app, ui);
         } else if studio {
-            // Tabs live in the Studio title bar; leave room under the
-            // island's rounded top edge.
-            ui.add_space(4.0);
+            if studio_inline_tabs {
+                show_tabs(app, ui);
+            } else {
+                // Tabs live in the Studio title bar; leave room under the
+                // island's rounded top edge.
+                ui.add_space(4.0);
+            }
             show_breadcrumbs(app, ui);
         } else {
             show_tabs(app, ui);
@@ -362,6 +378,9 @@ pub(crate) fn show_tabs(app: &mut OxideApp, ui: &mut egui::Ui) {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for tab in &tabs {
                     tab_widget(app, ui, tab, &theme);
+                }
+                if studio && app.terminal_tab_open {
+                    terminal_tab_widget(app, ui, &theme);
                 }
             });
         });
@@ -1251,7 +1270,7 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
         .as_ref()
         .and_then(|w| w.get(tab))
         .is_some_and(|b| b.is_dirty());
-    let selected = app.active.as_deref() == Some(tab);
+    let selected = !app.terminal_in_editor_tab() && app.active.as_deref() == Some(tab);
 
     let is_preview = app.preview_tab.as_deref() == Some(tab);
     let (rect, resp) = if app.layout.is_studio() {
@@ -1348,6 +1367,8 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
                 return;
             }
         }
+        app.terminal_tab_active = false;
+        app.pty.unfocus();
         app.active = Some(tab.to_path_buf());
         app.editor_for = None;
         app.diff_mode = false;
@@ -1388,6 +1409,79 @@ fn tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, tab: &std::path::Path, them
             .unwrap_or_default();
         if ui_menu::item(ui, theme, Some(ci::COPY), "Copy Relative Path", "", true).clicked() {
             ui.ctx().copy_text(rel);
+            ui.close();
+        }
+    });
+}
+
+fn terminal_tab_widget(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
+    let selected = app.terminal_in_editor_tab();
+    let title = app
+        .pty
+        .panes
+        .target()
+        .and_then(|id| app.pty.sessions().iter().find(|s| s.id == id))
+        .map(|s| {
+            if s.title.is_empty() || s.title.eq_ignore_ascii_case("terminal") {
+                "Terminal".to_string()
+            } else {
+                format!("Terminal · {}", s.title)
+            }
+        })
+        .unwrap_or_else(|| "Terminal".to_string());
+    let (rect, resp) = crate::studio::terminal_tab_pill(ui, theme, &title, selected);
+    if resp.middle_clicked() {
+        app.close_terminal_tab();
+        return;
+    }
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if pos.x > rect.right() - 26.0 {
+                app.close_terminal_tab();
+                return;
+            }
+        }
+        app.focus_terminal_tab();
+    }
+    ui_menu::context_menu(&resp, theme).show(|ui| {
+        ui_menu::apply_style(ui, theme);
+        ui.set_min_width(214.0);
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::LAYOUT_PANEL),
+            "Dock Terminal to Bottom Panel",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            app.dock_terminal_to_bottom();
+            ui.close();
+        }
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(ui, theme, Some(ci::ADD), "New Terminal", "", true).clicked() {
+            app.pty.new_session();
+            app.focus_terminal_tab();
+            ui.close();
+        }
+        if ui_menu::item(
+            ui,
+            theme,
+            Some(ci::SPLIT_HORIZONTAL),
+            "Split Terminal",
+            "",
+            true,
+        )
+        .clicked()
+        {
+            app.pty.split_session();
+            app.focus_terminal_tab();
+            ui.close();
+        }
+        ui_menu::separator(ui, theme);
+        if ui_menu::item(ui, theme, Some(ci::CLOSE), "Close Terminal Tab", "", true).clicked() {
+            app.close_terminal_tab();
             ui.close();
         }
     });

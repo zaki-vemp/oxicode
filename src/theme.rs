@@ -663,29 +663,29 @@ impl ThemeKind {
             ThemeKind::OxideCarbon => Palette {
                 name: "Oxide Carbon",
                 dark: true,
-                ground: 0x09090b,
-                bg: 0x16161a,
-                side: 0x111114,
-                raised: 0x222228,
-                border: 0x282830,
-                text: 0xeceae4,
-                dim: 0x969490,
-                accent: 0xe85d3a,
-                selection: 0x3b251f,
-                keyword: 0xf0805a,
-                control: 0xd88ef0,
-                func: 0xe8cf82,
-                variable: 0xc2d8ee,
-                constant: 0x76c7f2,
-                typ: 0x5fd4c3,
-                string: 0xa8d48a,
-                escape: 0xf0b866,
-                comment: 0x737278,
-                number: 0xf0b866,
-                macro_color: 0x76b8f2,
-                error: 0xf25f5c,
-                warning: 0xebb347,
-                ok: 0x65cf8a,
+                ground: 0x090b10,
+                bg: 0x161a24,
+                side: 0x10131a,
+                raised: 0x212736,
+                border: 0x2d3548,
+                text: 0xedf0f6,
+                dim: 0x9aa4b8,
+                accent: 0xff6b3d,
+                selection: 0x24426b,
+                keyword: 0xff8462,
+                control: 0xd592ff,
+                func: 0xffda75,
+                variable: 0x9cd4ff,
+                constant: 0x59d2ff,
+                typ: 0x4de0c8,
+                string: 0xa0e084,
+                escape: 0xffc166,
+                comment: 0x6c7a93,
+                number: 0xffb866,
+                macro_color: 0x6bc1ff,
+                error: 0xff6066,
+                warning: 0xf7c34a,
+                ok: 0x52db8c,
             }
             .theme(),
             ThemeKind::OxideAlabaster => Palette {
@@ -1011,10 +1011,10 @@ impl Palette {
             accent,
             focus_border: accent,
             cursor: accent,
-            line_hi: mix(bg, text, if self.dark { 0.06 } else { 0.05 }),
-            line_hi_bg: mix(bg, text, if self.dark { 0.035 } else { 0.03 }),
-            indent_guide: mix(bg, text, if self.dark { 0.11 } else { 0.12 }),
-            indent_guide_active: mix(bg, text, 0.28),
+            line_hi: mix(bg, text, if self.dark { 0.09 } else { 0.05 }),
+            line_hi_bg: mix(bg, text, if self.dark { 0.045 } else { 0.03 }),
+            indent_guide: mix(bg, text, if self.dark { 0.13 } else { 0.12 }),
+            indent_guide_active: mix(bg, text, if self.dark { 0.34 } else { 0.28 }),
             bracket_match_bg: egui::Color32::from_rgba_unmultiplied(
                 accent.r(),
                 accent.g(),
@@ -1225,9 +1225,24 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, font_size: f32, studio: bool) {
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, theme.input_border);
     visuals.widgets.hovered.bg_fill = theme.list_hover;
     visuals.widgets.hovered.weak_bg_fill = theme.list_hover;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, theme.input_border);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, theme.text);
+    visuals.widgets.hovered.bg_stroke =
+        egui::Stroke::new(1.0_f32, mix(theme.input_border, theme.accent, 0.45));
     visuals.widgets.active.bg_fill = theme.accent;
+    visuals.widgets.active.weak_bg_fill = theme.accent;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, theme.accent);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(
+        1.0_f32,
+        if luma(theme.accent) > 1580 {
+            egui::Color32::from_rgb(16, 16, 18)
+        } else {
+            egui::Color32::WHITE
+        },
+    );
     visuals.widgets.open.bg_fill = theme.widget_bg;
+    visuals.widgets.open.weak_bg_fill = theme.widget_bg;
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, theme.text);
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, theme.focus_border);
     for w in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -1266,9 +1281,19 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, font_size: f32, studio: bool) {
         visuals.window_shadow = crate::ui_menu::dialog_shadow(theme);
         visuals.popup_shadow = crate::ui_menu::shadow(theme);
     }
-    ctx.set_visuals(visuals);
+
+    // OxideCode owns its color theme explicitly. Lock egui's theme preference
+    // and populate both dark/light style slots so an OS light/dark theme event
+    // on frame 1 (e.g. macOS Light Mode with a dark editor theme) never swaps
+    // in egui's default white light_style behind our back.
+    ctx.set_theme(if theme.dark {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
 
     let mut style = (*ctx.style()).clone();
+    style.visuals = visuals;
     style.text_styles.insert(
         egui::TextStyle::Monospace,
         egui::FontId::monospace(font_size),
@@ -1302,13 +1327,19 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, font_size: f32, studio: bool) {
         style.spacing.scroll.bar_width = 8.0;
         style.animation_time = 0.16;
     }
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if theme.dark {
+        egui::SystemTheme::Dark
+    } else {
+        egui::SystemTheme::Light
+    }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::{mix, ThemeKind};
-    use eframe::egui::Color32;
+    use eframe::egui::{self, Color32};
 
     #[test]
     fn mix_keeps_translucent_colours_translucent() {
@@ -1325,5 +1356,27 @@ mod tests {
         for (name, kind) in ThemeKind::all() {
             assert_eq!(kind.is_dark(), kind.colors().dark, "{name}");
         }
+    }
+
+    #[test]
+    fn os_light_theme_event_never_clobbers_dark_elevated_visuals() {
+        let ctx = egui::Context::default();
+        let dark = ThemeKind::DarkModern.colors();
+        super::apply(&ctx, &dark, 14.0, true);
+
+        // Simulate macOS/Windows Light Mode delivering system_theme = Light on frame 1.
+        let input = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let v = &ctx.style().visuals;
+            assert!(
+                v.dark_mode,
+                "dark editor theme must stay dark under OS Light Mode"
+            );
+            assert_eq!(v.panel_fill, dark.ground());
+            assert_eq!(v.extreme_bg_color, dark.input_bg);
+        });
     }
 }

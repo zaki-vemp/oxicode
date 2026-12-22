@@ -479,7 +479,13 @@ fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
 
     if section_open {
         let root = app.cwd();
-        let outline_h = if horizon { 6.0 } else { 26.0 };
+        let outline_h = if horizon {
+            6.0
+        } else if app.layout.is_studio() {
+            32.0
+        } else {
+            26.0
+        };
         egui::ScrollArea::vertical()
             .id_salt("tree-scroll")
             .max_height((ui.available_height() - outline_h).max(120.0))
@@ -502,6 +508,9 @@ fn show_explorer(app: &mut OxideApp, ui: &mut egui::Ui) {
 
     if !horizon {
         show_outline(app, ui);
+        if app.layout.is_studio() {
+            ui.add_space(6.0);
+        }
     }
 }
 
@@ -1516,11 +1525,23 @@ fn show_settings(app: &mut OxideApp, ui: &mut egui::Ui) {
                     ui.add_space(4.0);
                     crate::studio::layout_picker(app, ui);
                     ui.add_space(12.0);
-                    ui.label(
-                        egui::RichText::new("COLOR THEME")
-                            .color(theme.dim)
-                            .size(11.0),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("COLOR THEME")
+                                .color(theme.dim)
+                                .size(11.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&app.theme.name)
+                                        .color(theme.accent)
+                                        .size(10.5),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
                     ui.add_space(4.0);
                     crate::studio::theme_picker(app, ui);
                     let mut selected = None;

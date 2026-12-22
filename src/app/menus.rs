@@ -293,6 +293,19 @@ const MENUS: &[(&str, &[Entry])] = &[
                 }
             }),
             Separator,
+            item("Open Terminal as Editor Tab (Studio)", |a| {
+                if !a.layout.is_studio() {
+                    a.set_layout(crate::studio::UiLayout::Studio);
+                }
+                a.open_terminal_in_editor();
+            }),
+            item("Dock Terminal to Bottom Panel (Studio)", |a| {
+                if !a.layout.is_studio() {
+                    a.set_layout(crate::studio::UiLayout::Studio);
+                }
+                a.dock_terminal_to_bottom();
+            }),
+            Separator,
             item("Run Build Task", |a| a.run_cargo("build")),
         ],
     ),
@@ -444,14 +457,15 @@ impl OxideApp {
     }
 
     fn has_editable_file(&self) -> bool {
-        self.git_diff.is_none()
+        !self.terminal_in_editor_tab()
+            && self.git_diff.is_none()
             && self
                 .active
                 .as_ref()
                 .is_some_and(|p| self.workspace.as_ref().and_then(|ws| ws.get(p)).is_some())
     }
 
-    fn source_editor_visible(&self) -> bool {
+    pub(crate) fn source_editor_visible(&self) -> bool {
         self.has_editable_file()
             && !self.diff_mode
             && self
@@ -487,7 +501,7 @@ impl OxideApp {
             | "Run Build Task" => self.workspace.is_some(),
             "Copy Path" | "Copy Relative Path" | "Restart Language Server" => self.active.is_some(),
             "Close Editor" | "Close All Editors" => {
-                self.git_diff.is_some() || !self.tabs.is_empty()
+                self.git_diff.is_some() || self.terminal_tab_open || !self.tabs.is_empty()
             }
             "Previous Editor" | "Next Editor" => self.tabs.len() > 1,
             "Clear Terminal" | "Kill Terminal" => self.pty.panes.target().is_some(),
@@ -686,10 +700,23 @@ impl OxideApp {
     }
 
     pub(crate) fn show_panel(&mut self, panel: BottomTab) {
+        if panel == BottomTab::Terminal
+            && self.layout.is_studio()
+            && self.studio_terminal_mode == crate::studio::StudioTerminalMode::EditorTab
+        {
+            self.focus_terminal_tab();
+            return;
+        }
+        self.show_panel_in_bottom(panel);
+    }
+
+    pub(crate) fn show_panel_in_bottom(&mut self, panel: BottomTab) {
         self.agent_maximized = false;
         self.bottom_open = true;
         self.bottom_tab = panel;
         if panel == BottomTab::Terminal {
+            self.terminal_tab_active = false;
+            self.terminal_tab_open = false;
             self.pty.ensure_session();
             if let Some(id) = self.pty.panes.target() {
                 self.pty.focus_pane(id);
@@ -703,8 +730,10 @@ impl OxideApp {
 
     pub(crate) fn hide_panel(&mut self) {
         self.bottom_open = false;
-        self.term_pane_rects.clear();
-        self.pty.unfocus();
+        if !self.terminal_in_editor_tab() {
+            self.term_pane_rects.clear();
+            self.pty.unfocus();
+        }
         if !self.modal_open() && self.source_editor_visible() {
             self.focus_editor();
         }
@@ -725,12 +754,27 @@ impl OxideApp {
     pub(crate) fn toggle_panel(&mut self) {
         if self.bottom_open {
             self.hide_panel();
+        } else if self.layout.is_studio()
+            && self.studio_terminal_mode == crate::studio::StudioTerminalMode::EditorTab
+            && self.bottom_tab == BottomTab::Terminal
+        {
+            self.toggle_terminal();
         } else {
             self.show_panel(self.bottom_tab);
         }
     }
 
     pub(crate) fn toggle_terminal(&mut self) {
+        if self.layout.is_studio()
+            && self.studio_terminal_mode == crate::studio::StudioTerminalMode::EditorTab
+        {
+            if self.terminal_in_editor_tab() {
+                self.close_terminal_tab();
+            } else {
+                self.focus_terminal_tab();
+            }
+            return;
+        }
         if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
             self.hide_panel();
         } else {
@@ -751,6 +795,8 @@ impl OxideApp {
     fn close_editor(&mut self) {
         if self.git_diff.is_some() {
             self.close_diff();
+        } else if self.terminal_in_editor_tab() {
+            self.close_terminal_tab();
         } else if let Some(path) = self.active.clone() {
             self.close_tab(&path);
         }
@@ -786,7 +832,7 @@ impl OxideApp {
         }
     }
 
-    fn focus_editor(&mut self) {
+    pub(crate) fn focus_editor(&mut self) {
         if let Some(path) = &self.active {
             self.pty.unfocus();
             self.ctx

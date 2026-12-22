@@ -1,14 +1,15 @@
 //! Studio layout: OxideCode's own window structure.
 //!
 //! Studio drops the parts of a classic editor that only exist out of habit.
-//! There is no icon rail, no status bar and no bottom panel:
-//! - open files live in the title bar, next to the project and branch;
+//! There is no icon rail and no global status bar:
+//! - open files (and optional terminal tabs) live in the title bar, next to the project and branch;
 //! - the left island is a navigator whose one switch picks Files, Search,
 //!   Git, Run, Extensions or Settings;
 //! - the code sits in the middle island with a slim footer for the cursor,
 //!   language, language server and problems;
-//! - the console (terminal, problems, output) is a column beside the code
-//!   instead of a strip under it, so a wide screen is used side by side.
+//! - the console (terminal, problems, output, debug) docks cleanly beneath
+//!   the editor island, or the terminal can be popped directly into the
+//!   editor tab strip like a file window.
 //!
 //! Every control answers the pointer (an eased hover fill, a 1px press)
 //! and the islands enter once when the window first paints. Git, search,
@@ -82,6 +83,42 @@ impl UiLayout {
     }
 }
 
+/// Where the terminal opens in Studio layout. Persisted in config as "bottom" or "editor".
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum StudioTerminalMode {
+    /// Docked as a floating bottom island below the editor (default).
+    #[default]
+    Bottom,
+    /// Opened inside the editor area as a file-like tab in the Studio title bar.
+    EditorTab,
+}
+
+impl StudioTerminalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "Bottom Panel",
+            Self::EditorTab => "Editor Tab",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::EditorTab => "editor",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "bottom" | "panel" | "dock" => Some(Self::Bottom),
+            "editor" | "tab" | "file" | "window" | "editor_tab" | "editortab" => {
+                Some(Self::EditorTab)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Gap between neighbouring islands.
 pub const GAP: i8 = 6;
 /// Gap between an island and the window edge.
@@ -131,7 +168,7 @@ fn with_alpha(c: Color32, a: f32) -> Color32 {
 /// Thin edge that separates an island from the ground.
 pub fn island_edge(theme: &Theme) -> Color32 {
     if theme.dark {
-        mix(theme.ground(), theme.text, 0.075)
+        mix(theme.ground(), theme.text, 0.115)
     } else {
         mix(theme.ground(), Color32::BLACK, 0.08)
     }
@@ -197,11 +234,34 @@ fn chip(
     height: f32,
     size: f32,
 ) -> Response {
-    let g = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), egui::FontId::proportional(size), color);
+    chip_clamped(ui, theme, glyph, label, color, (height, size), None)
+}
+
+/// Like `chip`, optionally clamping total width with ellipsis truncation.
+fn chip_clamped(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    glyph: Option<char>,
+    label: &str,
+    color: Color32,
+    (height, size): (f32, f32),
+    max_w: Option<f32>,
+) -> Response {
     let icon_w = if glyph.is_some() { size + 6.0 } else { 0.0 };
     let pad = if label.is_empty() { 7.0 } else { 9.0 };
+    let g = if let Some(mw) = max_w {
+        let text_max = (mw - pad * 2.0 - icon_w).max(24.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            label.to_string(),
+            egui::FontId::proportional(size),
+            color,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_max);
+        ui.painter().layout_job(job)
+    } else {
+        ui.painter()
+            .layout_no_wrap(label.to_string(), egui::FontId::proportional(size), color)
+    };
     let w = pad * 2.0 + icon_w + g.size().x - if label.is_empty() { 6.0 } else { 0.0 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), Sense::click());
     let t = hover(ui, &resp);
@@ -222,7 +282,7 @@ fn chip(
         x += icon_w;
     }
     p.galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, color);
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A square icon button with an eased round fill.
@@ -253,9 +313,21 @@ pub fn icon_pill(
 
 // ---------- header ----------
 
+fn header_tabs_flag_id() -> egui::Id {
+    egui::Id::new("studio-header-showed-tabs")
+}
+
+/// Whether the Studio top header had enough horizontal space to render the
+/// tab strip this frame. When false, `ui_editor::show` renders tabs inside
+/// the editor island so open files remain reachable on narrow windows.
+pub fn header_showed_tabs(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(header_tabs_flag_id()).unwrap_or(true))
+}
+
 pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
     let theme = app.theme.clone();
     let fade = entrance(app, ctx, 0.0);
+    let mut showed_tabs = false;
     egui::TopBottomPanel::top("studio_header")
         .exact_height(HEADER_H)
         .show_separator_line(false)
@@ -266,6 +338,7 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
         )
         .show(ctx, |ui| {
             ui.multiply_opacity(fade);
+            let total_w = ui.max_rect().width();
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
@@ -286,18 +359,20 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                 crate::ui_menu::popup_menu(&resp, &theme)
                     .id(egui::Id::new("studio-main-menu"))
                     .show(|ui| app.studio_menu(ui));
-                resp.on_hover_text("Menu");
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Menu");
 
-                // Project and branch chips.
+                // Project and branch chips (clamped so long names never push tabs out).
                 let folder = app.workspace_name();
-                let project = chip(
+                let proj_max = if total_w < 1120.0 { 132.0 } else { 172.0 };
+                let project = chip_clamped(
                     ui,
                     &theme,
                     Some(glyph::REPO),
                     &folder,
                     theme.text,
-                    30.0,
-                    12.5,
+                    (30.0, 12.5),
+                    Some(proj_max),
                 );
                 crate::ui_menu::popup_menu(&project, &theme)
                     .id(egui::Id::new("studio-project-menu"))
@@ -326,7 +401,7 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                         crate::ui_menu::separator(ui, &theme);
                         app.recent_menu(ui);
                     });
-                project.on_hover_text("Switch project");
+                project.on_hover_text(format!("Switch project ({folder})"));
 
                 if let Some(branch) = app.git_branch_cached() {
                     let changes = app
@@ -338,18 +413,19 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                     let label = if changes > 0 {
                         format!("{branch}  ·  {changes}")
                     } else {
-                        branch
+                        branch.clone()
                     };
-                    if chip(
+                    let branch_max = if total_w < 1120.0 { 112.0 } else { 156.0 };
+                    if chip_clamped(
                         ui,
                         &theme,
                         Some(ci::GIT_BRANCH),
                         &label,
                         theme.dim,
-                        30.0,
-                        12.5,
+                        (30.0, 12.5),
+                        Some(branch_max),
                     )
-                    .on_hover_text("Source Control")
+                    .on_hover_text(format!("Source Control ({branch})"))
                     .clicked()
                     {
                         app.activity = Activity::Git;
@@ -357,14 +433,25 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                     }
                 }
 
-                // Open files live in the title bar.
+                // Open files (and optional terminal tab) live in the title bar.
                 let has_run = app.cwd().join("Cargo.toml").is_file();
-                let right_w = 200.0 + 3.0 * 32.0 + if has_run { 78.0 } else { 0.0 } + 16.0;
+                let search_w = if total_w < 1100.0 {
+                    30.0
+                } else if total_w < 1260.0 {
+                    148.0
+                } else {
+                    196.0
+                };
+                let right_w =
+                    search_w + 10.0 + 3.0 * 32.0 + if has_run { 78.0 } else { 0.0 } + 16.0;
                 let room = ui.available_width() - right_w;
-                if !app.tabs.is_empty() && room > 160.0 {
-                    ui.add_space(8.0);
+                let has_tabs =
+                    !app.tabs.is_empty() || app.terminal_tab_open || app.git_diff.is_some();
+                if has_tabs && room > 150.0 {
+                    showed_tabs = true;
+                    ui.add_space(6.0);
                     let (strip, _) =
-                        ui.allocate_exact_size(egui::vec2(room - 8.0, 40.0), Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(room - 6.0, 40.0), Sense::hover());
                     let mut tabs_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(strip)
@@ -395,17 +482,70 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                     {
                         app.toggle_agent();
                     }
-                    if icon_pill(
-                        ui,
-                        &theme,
-                        ci::TERMINAL,
-                        "Toggle Console (Ctrl+J)",
-                        app.bottom_open,
-                    )
-                    .clicked()
-                    {
-                        app.toggle_panel();
+                    let term_active = app.bottom_open || app.terminal_in_editor_tab();
+                    let term_tip = format!(
+                        "Toggle Terminal — {} (Ctrl+`)\nRight-click to switch Bottom / Editor Tab",
+                        app.studio_terminal_mode.label()
+                    );
+                    let term_resp = icon_pill(ui, &theme, ci::TERMINAL, &term_tip, term_active);
+                    if term_resp.clicked() {
+                        app.toggle_terminal();
                     }
+                    crate::ui_menu::context_menu(&term_resp, &theme).show(|ui| {
+                        crate::ui_menu::apply_style(ui, &theme);
+                        ui.set_min_width(224.0);
+                        if crate::ui_menu::check_item(
+                            ui,
+                            &theme,
+                            app.studio_terminal_mode == StudioTerminalMode::Bottom,
+                            "Open Terminal in Bottom Panel",
+                            "",
+                        )
+                        .clicked()
+                        {
+                            app.dock_terminal_to_bottom();
+                            ui.close();
+                        }
+                        if crate::ui_menu::check_item(
+                            ui,
+                            &theme,
+                            app.studio_terminal_mode == StudioTerminalMode::EditorTab,
+                            "Open Terminal as Editor Tab",
+                            "",
+                        )
+                        .clicked()
+                        {
+                            app.open_terminal_in_editor();
+                            ui.close();
+                        }
+                        crate::ui_menu::separator(ui, &theme);
+                        if crate::ui_menu::item(
+                            ui,
+                            &theme,
+                            Some(ci::WARNING),
+                            "Problems",
+                            "Ctrl+Shift+M",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.show_panel(BottomTab::Problems);
+                            ui.close();
+                        }
+                        if crate::ui_menu::item(
+                            ui,
+                            &theme,
+                            Some(ci::OUTPUT),
+                            "Output",
+                            "Ctrl+Shift+U",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.show_panel(BottomTab::Output);
+                            ui.close();
+                        }
+                    });
                     if icon_pill(
                         ui,
                         &theme,
@@ -418,16 +558,28 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                         app.sidebar_open = !app.sidebar_open;
                     }
                     ui.add_space(6.0);
-                    if search_field(ui, &theme, 196.0)
-                        .on_hover_text("Go to file (Ctrl+P), commands (Ctrl+Shift+P)")
+                    let search_clicked = if search_w <= 34.0 {
+                        icon_pill(
+                            ui,
+                            &theme,
+                            ci::SEARCH,
+                            "Go to file (Ctrl+P), commands (Ctrl+Shift+P)",
+                            false,
+                        )
                         .clicked()
-                    {
+                    } else {
+                        search_field(ui, &theme, search_w)
+                            .on_hover_text("Go to file (Ctrl+P), commands (Ctrl+Shift+P)")
+                            .clicked()
+                    };
+                    if search_clicked {
                         app.quick_open();
                     }
                     crate::app::title_drag_space(ui, ui.available_width());
                 });
             });
         });
+    ctx.data_mut(|d| d.insert_temp(header_tabs_flag_id(), showed_tabs));
 }
 
 /// The compact "go to anything" field in the title bar.
@@ -729,6 +881,32 @@ pub fn footer(app: &mut OxideApp, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(4.0);
+            if app.terminal_in_editor_tab() {
+                if chip(
+                    ui,
+                    &theme,
+                    Some(ci::LAYOUT_PANEL),
+                    "Dock to Bottom",
+                    theme.dim,
+                    22.0,
+                    size,
+                )
+                .on_hover_text("Move Terminal from Editor Tab to Bottom Panel")
+                .clicked()
+                {
+                    app.dock_terminal_to_bottom();
+                }
+                chip(
+                    ui,
+                    &theme,
+                    Some(ci::TERMINAL),
+                    "Editor Tab",
+                    theme.accent,
+                    22.0,
+                    size,
+                );
+                return;
+            }
             let Some(active) = app.active.clone() else {
                 return;
             };
@@ -988,6 +1166,71 @@ pub fn tab_pill(
     (r, resp)
 }
 
+/// Size and paint of a Studio terminal tab pill in the title bar.
+pub fn terminal_tab_pill(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    title: &str,
+    selected: bool,
+) -> (Rect, Response) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_string(),
+        egui::FontId::proportional(12.5),
+        if selected {
+            theme.tab_active_fg
+        } else {
+            theme.tab_inactive_fg
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(148.0);
+    let g = ui.painter().layout_job(job);
+    let w = 10.0 + 14.0 + 7.0 + g.size().x + 26.0;
+    let (slot, resp) = ui.allocate_exact_size(egui::vec2(w + 4.0, 40.0), Sense::click());
+    let rect = Rect::from_center_size(slot.center(), egui::vec2(w, 28.0));
+    let t = hover(ui, &resp);
+    let on = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("studio-term-on"), selected, 0.14);
+    let r = pressed(rect, &resp);
+    let p = ui.painter();
+    let lift = mix(theme.bg, theme.text, if theme.dark { 0.075 } else { 0.05 });
+    if on > 0.0 {
+        p.rect_filled(r, 8.0, with_alpha(lift, on));
+        icons::rect_outline(p, r, with_alpha(island_edge(theme), on), 1.0, 8.0);
+    }
+    if t > 0.0 && on < 1.0 {
+        p.rect_filled(
+            r,
+            8.0,
+            with_alpha(mix(theme.bg, theme.text, 0.04), t * (1.0 - on)),
+        );
+    }
+    let icon_c = egui::pos2(r.left() + 17.0, r.center().y);
+    let icon_col = mix(mix(theme.dim, theme.text, t), theme.accent, on);
+    icons::codicon(p, icon_c, ci::TERMINAL, 14.0, icon_col);
+    let fg = mix(
+        mix(theme.tab_inactive_fg, theme.tab_active_fg, t * 0.6),
+        theme.tab_active_fg,
+        on,
+    );
+    p.galley(
+        egui::pos2(icon_c.x + 14.0, r.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+    let close = egui::pos2(r.right() - 13.0, r.center().y);
+    if t > 0.0 || selected {
+        icons::codicon(
+            p,
+            close,
+            ci::CLOSE,
+            13.0,
+            with_alpha(theme.dim, t.max(on * 0.7)),
+        );
+    }
+    (r, resp.on_hover_cursor(egui::CursorIcon::PointingHand))
+}
+
 // ---------- welcome ----------
 
 /// The editor island with nothing open: the mark, what the editor does,
@@ -997,12 +1240,43 @@ pub fn welcome(app: &mut OxideApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let t = entrance(app, &ctx, 0.18);
     ui.multiply_opacity(t);
-    let area = ui.available_rect_before_wrap();
+    egui::ScrollArea::vertical()
+        .id_salt("studio-welcome-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            welcome_inner(app, ui, &theme, t);
+        });
+}
+
+fn welcome_inner(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, t: f32) {
+    let avail = ui.available_rect_before_wrap();
     let col_w = 300.0;
     let gap = 48.0;
-    let two = area.width() > col_w * 2.0 + gap + 80.0;
+    let two = avail.width() > col_w * 2.0 + gap + 80.0;
     let content_w = if two { col_w * 2.0 + gap } else { col_w };
-    let top = area.top() + (area.height() * 0.16).max(28.0) + 10.0 * (1.0 - t);
+    let top_pad = (avail.height() * 0.12).clamp(24.0, 92.0) + 10.0 * (1.0 - t);
+    let recent: Vec<PathBuf> = app
+        .recent
+        .iter()
+        .filter(|p| p.is_dir())
+        .take(6)
+        .cloned()
+        .collect();
+    let actions_h: f32 = 24.0 + 5.0 * 38.0;
+    let recent_h: f32 = 24.0 + (recent.len().max(1) as f32 * 46.0);
+    let needed_h = top_pad
+        + 120.0
+        + if two {
+            actions_h.max(recent_h)
+        } else {
+            actions_h + 20.0 + recent_h
+        }
+        + 24.0;
+    let (area, _) = ui.allocate_exact_size(
+        egui::vec2(avail.width(), avail.height().max(needed_h)),
+        Sense::hover(),
+    );
+    let top = area.top() + top_pad;
     let left = area.center().x - content_w / 2.0;
     let p = ui.painter().clone();
 
@@ -1022,7 +1296,7 @@ pub fn welcome(app: &mut OxideApp, ui: &mut egui::Ui) {
         theme.text,
     );
     // The tagline wraps to the content column so a narrow editor island
-    // (console open beside it) never clips it.
+    // never clips it.
     let tagline = p.layout(
         "A Rust-native editor with language servers for 25 languages and Git built in.".into(),
         egui::FontId::proportional(13.0),
@@ -1038,13 +1312,15 @@ pub fn welcome(app: &mut OxideApp, ui: &mut egui::Ui) {
         ("Go to file", ci::GO_TO_FILE, &["Ctrl", "P"]),
         ("Run a command", ci::SYMBOL_EVENT, &["Ctrl", "Shift", "P"]),
         ("Find in files", ci::SEARCH, &["Ctrl", "Shift", "F"]),
-        ("Toggle console", ci::TERMINAL, &["Ctrl", "`"]),
+        ("Open terminal", ci::TERMINAL, &["Ctrl", "`"]),
     ];
-    section_label(&p, &theme, egui::pos2(left, y0), "START");
+    section_label(&p, theme, egui::pos2(left, y0), "START");
     let mut y = y0 + 24.0;
     for (label, glyph, keys) in actions {
         let r = Rect::from_min_size(egui::pos2(left - 10.0, y), egui::vec2(col_w + 20.0, 36.0));
-        let resp = ui.interact(r, ui.id().with(("welcome", label)), Sense::click());
+        let resp = ui
+            .interact(r, ui.id().with(("welcome", label)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = hover(ui, &resp);
         let rr = pressed(r, &resp);
         if h > 0.0 {
@@ -1064,7 +1340,7 @@ pub fn welcome(app: &mut OxideApp, ui: &mut egui::Ui) {
             egui::FontId::proportional(13.5),
             mix(theme.text, theme.text, h),
         );
-        keycaps(&p, rr.right() - 10.0, rr.center().y, keys, &theme);
+        keycaps(&p, rr.right() - 10.0, rr.center().y, keys, theme);
         if resp.clicked() {
             match label {
                 "Open folder" => app.pick(Picker::Folder),
@@ -1086,14 +1362,7 @@ pub fn welcome(app: &mut OxideApp, ui: &mut egui::Ui) {
     } else {
         (left, y + 20.0)
     };
-    section_label(&p, &theme, egui::pos2(rx, ry), "RECENT");
-    let recent: Vec<PathBuf> = app
-        .recent
-        .iter()
-        .filter(|p| p.is_dir())
-        .take(6)
-        .cloned()
-        .collect();
+    section_label(&p, theme, egui::pos2(rx, ry), "RECENT");
     let mut y = ry + 24.0;
     if recent.is_empty() {
         p.text(
@@ -1120,7 +1389,9 @@ pub fn welcome(app: &mut OxideApp, ui: &mut egui::Ui) {
             parent
         };
         let r = Rect::from_min_size(egui::pos2(rx - 10.0, y), egui::vec2(col_w + 20.0, 44.0));
-        let resp = ui.interact(r, ui.id().with(("recent", &name, y as i32)), Sense::click());
+        let resp = ui
+            .interact(r, ui.id().with(("recent", &name, y as i32)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = hover(ui, &resp);
         let rr = pressed(r, &resp);
         if h > 0.0 {
@@ -1180,6 +1451,48 @@ pub fn layout_picker(app: &mut OxideApp, ui: &mut egui::Ui) {
         layout_card(app, ui, &theme, UiLayout::Studio, w, 92.0);
         layout_card(app, ui, &theme, UiLayout::Classic, w, 92.0);
     });
+    if app.layout.is_studio() {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("STUDIO TERMINAL")
+                .color(theme.dim)
+                .size(10.5),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for mode in [StudioTerminalMode::Bottom, StudioTerminalMode::EditorTab] {
+                let on = app.studio_terminal_mode == mode;
+                let btn = ui.add(
+                    egui::Button::new(egui::RichText::new(mode.label()).size(11.5).color(if on {
+                        theme.text
+                    } else {
+                        theme.dim
+                    }))
+                    .fill(if on {
+                        mix(theme.sidebar, theme.accent, 0.22)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if on {
+                            with_alpha(theme.accent, 0.55)
+                        } else {
+                            with_alpha(theme.border, 0.8)
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6)),
+                );
+                if btn.clicked() && !on {
+                    match mode {
+                        StudioTerminalMode::Bottom => app.dock_terminal_to_bottom(),
+                        StudioTerminalMode::EditorTab => app.open_terminal_in_editor(),
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn layout_card(
@@ -1287,7 +1600,7 @@ fn layout_card(
             );
         }
         UiLayout::Studio => {
-            // Title bar holding the open files, then navigator | code | console.
+            // Title bar holding the open files, then navigator | code over bottom console.
             let bar_y = s.top() + 5.0;
             p.circle_filled(egui::pos2(s.left() + 6.0, bar_y), 2.0, theme.accent);
             for i in 0..3 {
@@ -1309,15 +1622,16 @@ fn layout_card(
             let bot = s.bottom() - 4.0;
             let nav = Rect::from_min_max(
                 egui::pos2(s.left() + 4.0, top),
-                egui::pos2(s.left() + 4.0 + s.width() * 0.2, bot),
+                egui::pos2(s.left() + 4.0 + s.width() * 0.24, bot),
             );
-            let console = Rect::from_min_max(
-                egui::pos2(s.right() - 4.0 - s.width() * 0.27, top),
-                egui::pos2(s.right() - 4.0, bot),
-            );
+            let console_h = ((bot - top) * 0.30).max(9.0);
             let code = Rect::from_min_max(
                 egui::pos2(nav.right() + 3.0, top),
-                egui::pos2(console.left() - 3.0, bot),
+                egui::pos2(s.right() - 4.0, bot - console_h - 3.0),
+            );
+            let console = Rect::from_min_max(
+                egui::pos2(nav.right() + 3.0, code.bottom() + 3.0),
+                egui::pos2(s.right() - 4.0, bot),
             );
             p.rect_filled(nav, 3.0, theme.sidebar);
             p.rect_filled(code, 3.0, theme.bg);
@@ -1330,24 +1644,24 @@ fn layout_card(
                 2.0,
                 theme.raised(),
             );
-            for i in 0..3 {
+            for i in 0..2 {
                 p.rect_filled(
                     Rect::from_min_size(
-                        code.min + egui::vec2(5.0, 6.0 + i as f32 * 5.0),
-                        egui::vec2(code.width() * (0.5 - i as f32 * 0.1), 2.0),
+                        code.min + egui::vec2(5.0, 5.0 + i as f32 * 5.0),
+                        egui::vec2(code.width() * (0.52 - i as f32 * 0.14), 2.0),
                     ),
                     1.0,
                     if i == 0 { theme.accent } else { theme.dim },
                 );
-                p.rect_filled(
-                    Rect::from_min_size(
-                        console.min + egui::vec2(4.0, 6.0 + i as f32 * 5.0),
-                        egui::vec2(console.width() * 0.6, 2.0),
-                    ),
-                    1.0,
-                    theme.git_added,
-                );
             }
+            p.rect_filled(
+                Rect::from_min_size(
+                    console.min + egui::vec2(4.0, 4.0),
+                    egui::vec2(console.width() * 0.48, 2.0),
+                ),
+                1.0,
+                theme.git_added,
+            );
         }
         UiLayout::Classic => {
             let bar = Rect::from_min_size(s.min, egui::vec2(6.0, s.height()));
@@ -1374,7 +1688,7 @@ fn layout_card(
     );
     let caption = match layout {
         UiLayout::Horizon => "3-plane · Dock · Live Git",
-        UiLayout::Studio => "Tabs up top · Console beside",
+        UiLayout::Studio => "Tabs up top · Bottom / Tab terminal",
         UiLayout::Classic => "",
     };
     let label_w = p
@@ -1547,6 +1861,88 @@ mod tests {
         assert_eq!(UiLayout::parse("Studio "), Some(UiLayout::Studio));
         assert_eq!(UiLayout::parse("HORIZON"), Some(UiLayout::Horizon));
         assert_eq!(UiLayout::parse("other"), None);
+    }
+
+    #[test]
+    fn studio_terminal_mode_round_trips_and_parses_aliases() {
+        for mode in [StudioTerminalMode::Bottom, StudioTerminalMode::EditorTab] {
+            assert_eq!(StudioTerminalMode::parse(mode.key()), Some(mode));
+        }
+        assert_eq!(
+            StudioTerminalMode::parse("panel"),
+            Some(StudioTerminalMode::Bottom)
+        );
+        assert_eq!(
+            StudioTerminalMode::parse("tab"),
+            Some(StudioTerminalMode::EditorTab)
+        );
+        assert_eq!(
+            StudioTerminalMode::parse("file"),
+            Some(StudioTerminalMode::EditorTab)
+        );
+        assert_eq!(
+            StudioTerminalMode::parse("window"),
+            Some(StudioTerminalMode::EditorTab)
+        );
+        assert_eq!(StudioTerminalMode::parse("other"), None);
+    }
+
+    #[test]
+    fn studio_renders_bottom_and_editor_tab_terminal_modes() {
+        let ctx = egui::Context::default();
+        let mut app = OxideApp::empty(&ctx);
+        app.layout = UiLayout::Studio;
+        app.theme_kind = crate::theme::ThemeKind::DarkModern;
+        app.theme = app.theme_kind.colors();
+        app.agent_open = true;
+        app.sidebar_open = true;
+        app.bottom_tab = BottomTab::Problems;
+        crate::theme::apply(&ctx, &app.theme, app.font_size, true);
+
+        // Mode 1: bottom console with sidebar + agent open simultaneously.
+        app.studio_terminal_mode = StudioTerminalMode::Bottom;
+        app.bottom_open = true;
+        for (w, h) in [(1360.0_f32, 840.0_f32), (960.0, 620.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                header(&mut app, ctx);
+                crate::ui_sidebar::show(&mut app, ctx);
+                crate::ui_agent::show_side_panel(&mut app, ctx);
+                crate::ui_bottom::show(&mut app, ctx);
+                crate::ui_editor::show(&mut app, ctx);
+            });
+        }
+
+        // Mode 2: terminal switched into an editor tab ("file window").
+        app.studio_terminal_mode = StudioTerminalMode::EditorTab;
+        app.bottom_open = false;
+        app.terminal_tab_open = true;
+        app.terminal_tab_active = true;
+        assert!(app.terminal_in_editor_tab());
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1360.0, 840.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            header(&mut app, ctx);
+            crate::ui_sidebar::show(&mut app, ctx);
+            crate::ui_agent::show_side_panel(&mut app, ctx);
+            crate::ui_bottom::show(&mut app, ctx);
+            crate::ui_editor::show(&mut app, ctx);
+        });
+
+        // Switching layout away from Studio hands an active terminal tab back to bottom panel.
+        app.set_layout(UiLayout::Horizon);
+        assert!(!app.terminal_tab_active);
+        assert!(!app.terminal_tab_open);
+        assert!(app.bottom_open);
+        assert_eq!(app.bottom_tab, BottomTab::Terminal);
     }
 
     #[test]

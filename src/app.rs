@@ -43,7 +43,7 @@ pub enum Activity {
 }
 
 /// Bottom panel tab.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BottomTab {
     Problems,
     Output,
@@ -87,6 +87,8 @@ struct SavedConfig {
     gitlens_blame: Option<bool>,
     preview_editors: Option<bool>,
     layout: Option<String>,
+    #[serde(default)]
+    studio_terminal_mode: Option<String>,
     inspector_open: Option<bool>,
     agent_open: Option<bool>,
     agent: Option<crate::acp::AgentSettings>,
@@ -143,6 +145,9 @@ pub struct OxideApp {
     pub ext: crate::ext::ExtensionHub,
     pub bottom_open: bool,
     pub bottom_tab: BottomTab,
+    pub studio_terminal_mode: crate::studio::StudioTerminalMode,
+    pub terminal_tab_open: bool,
+    pub terminal_tab_active: bool,
     pub split_open: bool,
     pub diff_mode: bool,
     pub palette_open: bool,
@@ -289,12 +294,86 @@ impl OxideApp {
     pub fn select_theme(&mut self, kind: ThemeKind) {
         self.theme_kind = kind;
         self.extension_theme = None;
+        self.theme = self.selected_theme_colors();
         self.save_config();
+        self.ctx.request_repaint();
     }
 
     pub fn set_layout(&mut self, layout: crate::studio::UiLayout) {
+        let was_studio = self.layout.is_studio();
         self.layout = layout;
+        if was_studio && !layout.is_studio() && self.terminal_tab_active {
+            self.terminal_tab_active = false;
+            self.terminal_tab_open = false;
+            self.bottom_open = true;
+            self.bottom_tab = BottomTab::Terminal;
+        } else if !was_studio
+            && layout.is_studio()
+            && self.studio_terminal_mode == crate::studio::StudioTerminalMode::EditorTab
+            && self.bottom_open
+            && self.bottom_tab == BottomTab::Terminal
+        {
+            self.bottom_open = false;
+            self.terminal_tab_open = true;
+            self.terminal_tab_active = true;
+        }
         self.save_config();
+        self.ctx.request_repaint();
+    }
+
+    /// True when the interactive terminal is currently displayed inside the center editor island.
+    pub fn terminal_in_editor_tab(&self) -> bool {
+        self.layout.is_studio()
+            && self.terminal_tab_active
+            && self.git_diff.is_none()
+            && self.ext.active_workbench.is_none()
+    }
+
+    /// Switch Studio terminal mode to Editor Tab ("file window") and focus it.
+    pub fn open_terminal_in_editor(&mut self) {
+        self.studio_terminal_mode = crate::studio::StudioTerminalMode::EditorTab;
+        self.focus_terminal_tab();
+        self.save_config();
+    }
+
+    /// Switch Studio terminal mode to Bottom Panel and dock the terminal there.
+    pub fn dock_terminal_to_bottom(&mut self) {
+        self.studio_terminal_mode = crate::studio::StudioTerminalMode::Bottom;
+        self.terminal_tab_open = false;
+        self.terminal_tab_active = false;
+        self.show_panel_in_bottom(BottomTab::Terminal);
+        self.save_config();
+    }
+
+    /// Activate the terminal editor tab (keeping PTY sessions live).
+    pub fn focus_terminal_tab(&mut self) {
+        self.agent_maximized = false;
+        self.git_diff = None;
+        self.commit_diff_meta = None;
+        self.git.cancel_diff();
+        self.ext.active_workbench = None;
+        if self.bottom_open && self.bottom_tab == BottomTab::Terminal {
+            self.bottom_open = false;
+        }
+        self.terminal_tab_open = true;
+        self.terminal_tab_active = true;
+        self.pty.ensure_session();
+        if let Some(id) = self.pty.panes.target() {
+            self.pty.focus_pane(id);
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// Close the terminal editor tab (sessions stay alive in `self.pty` for quick reopen).
+    pub fn close_terminal_tab(&mut self) {
+        self.terminal_tab_open = false;
+        self.terminal_tab_active = false;
+        self.term_pane_rects.clear();
+        self.pty.unfocus();
+        if !self.modal_open() && self.source_editor_visible() {
+            self.focus_editor();
+        }
+        self.ctx.request_repaint();
     }
 
     pub fn toggle_agent(&mut self) {
@@ -340,7 +419,9 @@ impl OxideApp {
 
     pub fn select_extension_theme(&mut self, id: String) {
         self.extension_theme = Some(id);
+        self.theme = self.selected_theme_colors();
         self.save_config();
+        self.ctx.request_repaint();
     }
 
     pub fn load_extension(&mut self, path: &Path) {
@@ -439,6 +520,9 @@ impl OxideApp {
             ext: crate::ext::ExtensionHub::new(ctx.clone()),
             bottom_open: true,
             bottom_tab: BottomTab::Terminal,
+            studio_terminal_mode: crate::studio::StudioTerminalMode::Bottom,
+            terminal_tab_open: false,
+            terminal_tab_active: false,
             split_open: false,
             diff_mode: false,
             palette_open: false,
@@ -564,6 +648,12 @@ impl OxideApp {
         {
             app.layout = layout;
         }
+        if let Some(mode) = std::env::var("OXIDE_STUDIO_TERMINAL")
+            .ok()
+            .and_then(|v| crate::studio::StudioTerminalMode::parse(&v))
+        {
+            app.studio_terminal_mode = mode;
+        }
         if let Ok(insp) = std::env::var("OXIDE_INSPECTOR") {
             let v = insp.trim().to_ascii_lowercase();
             if v == "off" || v == "false" || v == "0" {
@@ -675,6 +765,15 @@ impl OxideApp {
                 "debugconsole" => BottomTab::DebugConsole,
                 _ => BottomTab::Terminal,
             };
+        }
+        if app.layout.is_studio()
+            && app.studio_terminal_mode == crate::studio::StudioTerminalMode::EditorTab
+            && app.bottom_open
+            && app.bottom_tab == BottomTab::Terminal
+        {
+            app.bottom_open = false;
+            app.terminal_tab_open = true;
+            app.terminal_tab_active = true;
         }
         if std::env::var_os("OXIDE_AGENT_DEMO").is_some() {
             app.agent.seed_demo_conversation();
@@ -1059,6 +1158,8 @@ impl OxideApp {
 
     pub fn open_file(&mut self, path: &Path) {
         self.agent_maximized = false;
+        self.terminal_tab_active = false;
+        self.pty.unfocus();
         self.ext.active_workbench = None;
         self.git_diff = None;
         self.commit_diff_meta = None;
@@ -1448,6 +1549,9 @@ impl OxideApp {
             self.status("Editor group is locked — unlock from the ⋯ menu.".into());
             return;
         }
+        self.terminal_tab_open = false;
+        self.terminal_tab_active = false;
+        self.pty.unfocus();
         self.request_close_tabs(self.tabs.clone());
     }
 
@@ -1932,6 +2036,13 @@ impl OxideApp {
         {
             self.layout = layout;
         }
+        if let Some(mode) = cfg
+            .studio_terminal_mode
+            .as_deref()
+            .and_then(crate::studio::StudioTerminalMode::parse)
+        {
+            self.studio_terminal_mode = mode;
+        }
         if let Some(value) = cfg.inspector_open {
             self.inspector_open = value;
         }
@@ -1978,6 +2089,7 @@ impl OxideApp {
             gitlens_blame: Some(self.gitlens_blame),
             preview_editors: Some(self.preview_editors),
             layout: Some(self.layout.key().to_string()),
+            studio_terminal_mode: Some(self.studio_terminal_mode.key().to_string()),
             inspector_open: Some(self.inspector_open),
             agent_open: Some(self.agent_open),
             agent: Some(self.agent.settings.clone()),
@@ -2007,7 +2119,7 @@ impl OxideApp {
             self.theme = self.selected_theme_colors();
             theme::apply(ctx, &self.theme, self.font_size, self.layout.is_elevated());
             let blink = self.cursor_blink_enabled;
-            ctx.style_mut(|s| {
+            ctx.all_styles_mut(|s| {
                 s.visuals.text_cursor.blink = blink;
                 s.visuals.text_cursor.on_duration = 0.55;
                 s.visuals.text_cursor.off_duration = 0.55;
@@ -2153,6 +2265,8 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("View", "View: Horizon Layout", ""),
     ("View", "View: Studio Layout", ""),
     ("View", "View: Classic Layout", ""),
+    ("Terminal", "Terminal: Open in Editor Tab (Studio)", ""),
+    ("Terminal", "Terminal: Dock to Bottom Panel (Studio)", ""),
     ("View", "View: Toggle Live Inspector", ""),
     ("Agent", "Agent: Toggle ACP Harness Panel", "Ctrl+Shift+A"),
     (
@@ -2376,6 +2490,18 @@ impl OxideApp {
             "View: Horizon Layout" => self.set_layout(crate::studio::UiLayout::Horizon),
             "View: Studio Layout" => self.set_layout(crate::studio::UiLayout::Studio),
             "View: Classic Layout" => self.set_layout(crate::studio::UiLayout::Classic),
+            "Terminal: Open in Editor Tab (Studio)" => {
+                if !self.layout.is_studio() {
+                    self.set_layout(crate::studio::UiLayout::Studio);
+                }
+                self.open_terminal_in_editor();
+            }
+            "Terminal: Dock to Bottom Panel (Studio)" => {
+                if !self.layout.is_studio() {
+                    self.set_layout(crate::studio::UiLayout::Studio);
+                }
+                self.dock_terminal_to_bottom();
+            }
             "View: Toggle Live Inspector" => {
                 self.inspector_open = !self.inspector_open;
                 self.save_config();
@@ -4052,10 +4178,15 @@ fn status_icon_text(
 }
 
 impl eframe::App for OxideApp {
-    /// The gaps between Studio islands show the window clear, so paint it
-    /// with the theme's ground instead of eframe's translucent grey.
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
+    /// The gaps between floating islands show the window clear, so paint it
+    /// directly from OxideCode's theme rather than egui's OS-driven visuals.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let color = if self.layout.is_elevated() {
+            self.theme.ground()
+        } else {
+            self.theme.bg
+        };
+        color.to_normalized_gamma_f32()
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -4094,7 +4225,7 @@ impl eframe::App for OxideApp {
         let want_blink = self.last_user_activity.elapsed() < std::time::Duration::from_secs(6);
         if want_blink != self.cursor_blink_enabled {
             self.cursor_blink_enabled = want_blink;
-            ctx.style_mut(|s| {
+            ctx.all_styles_mut(|s| {
                 s.visuals.text_cursor.blink = want_blink;
                 s.visuals.text_cursor.on_duration = 0.55;
                 s.visuals.text_cursor.off_duration = 0.55;
@@ -4169,8 +4300,8 @@ impl eframe::App for OxideApp {
         }
         // Once-per-frame terminal focus resolution BEFORE any header/menu
         // actions so deliberate focus changes made this frame survive.
-        if self.bottom_open
-            && self.bottom_tab == BottomTab::Terminal
+        if ((self.bottom_open && self.bottom_tab == BottomTab::Terminal)
+            || self.terminal_in_editor_tab())
             && ctx.input(|i| i.pointer.primary_clicked())
         {
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
