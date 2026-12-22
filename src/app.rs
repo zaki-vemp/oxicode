@@ -42,6 +42,21 @@ pub enum Activity {
     Settings,
 }
 
+impl Activity {
+    pub fn is_extension_view(self) -> bool {
+        matches!(
+            self,
+            Self::Extensions
+                | Self::GitLens
+                | Self::Docker
+                | Self::RestClient
+                | Self::Todos
+                | Self::Tasks
+                | Self::Database
+        )
+    }
+}
+
 /// Bottom panel tab.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BottomTab {
@@ -2271,7 +2286,7 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("Agent", "Agent: Toggle ACP Harness Panel", "Ctrl+Shift+A"),
     (
         "Agent",
-        "Agent: Maximize / Restore Full Screen",
+        "Agent: Open Agent Window (Overlay)",
         "Ctrl+Shift+L",
     ),
     ("Agent", "Agent: New Chat Session", ""),
@@ -2507,7 +2522,7 @@ impl OxideApp {
                 self.save_config();
             }
             "Agent: Toggle ACP Harness Panel" => self.toggle_agent(),
-            "Agent: Maximize / Restore Full Screen" => self.toggle_agent_maximized(),
+            "Agent: Open Agent Window (Overlay)" => self.toggle_agent_maximized(),
             "Agent: New Chat Session" => {
                 if self.layout.is_horizon() {
                     self.inspector_open = true;
@@ -2515,7 +2530,7 @@ impl OxideApp {
                 } else {
                     self.agent_open = true;
                 }
-                self.agent.new_chat();
+                self.agent.new_thread();
             }
             "Agent: Switch to Claude" => {
                 self.agent.select_agent(crate::acp::AgentKind::Claude);
@@ -4252,6 +4267,10 @@ impl eframe::App for OxideApp {
         {
             self.palette_open = false;
         } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.palette_open {
+            let had_agent_modal = self.agent.ui.open_popup.is_some()
+                || self.agent.ui.custom_dialog.is_some()
+                || self.agent.ui.settings_open
+                || self.agent.ui.log_open;
             self.show_new_project = false;
             self.show_add_extension = false;
             self.confirm_delete = None;
@@ -4267,6 +4286,9 @@ impl eframe::App for OxideApp {
             self.agent.ui.custom_dialog = None;
             self.agent.ui.settings_open = false;
             self.agent.ui.log_open = false;
+            if !had_agent_modal && self.agent_is_maximized() {
+                self.agent_maximized = false;
+            }
             if !ctx.wants_keyboard_input() {
                 self.ext.active_workbench = None;
             }
@@ -4629,38 +4651,33 @@ impl eframe::App for OxideApp {
             crate::studio::UiLayout::Horizon => {
                 crate::horizon::bridge(self, ctx);
                 crate::horizon::dock(self, ctx);
-                if agent_full {
-                    crate::ui_agent::show_maximized(self, ctx);
-                } else {
-                    crate::ui_sidebar::show(self, ctx);
-                    crate::horizon::inspector::show(self, ctx);
-                    crate::ui_bottom::show(self, ctx);
-                    crate::ui_editor::show(self, ctx);
-                }
+                crate::ui_sidebar::show(self, ctx);
+                crate::horizon::inspector::show(self, ctx);
+                crate::ui_bottom::show(self, ctx);
+                crate::ui_editor::show(self, ctx);
             }
             crate::studio::UiLayout::Studio => {
                 crate::studio::header(self, ctx);
-                if agent_full {
-                    crate::ui_agent::show_maximized(self, ctx);
-                } else {
-                    crate::ui_sidebar::show(self, ctx);
+                crate::ui_sidebar::show(self, ctx);
+                if !agent_full {
                     crate::ui_agent::show_side_panel(self, ctx);
-                    crate::ui_bottom::show(self, ctx);
-                    crate::ui_editor::show(self, ctx);
                 }
+                crate::ui_bottom::show(self, ctx);
+                crate::ui_editor::show(self, ctx);
             }
             crate::studio::UiLayout::Classic => {
                 self.show_menu(ctx);
                 self.show_status(ctx);
-                if agent_full {
-                    crate::ui_agent::show_maximized(self, ctx);
-                } else {
-                    crate::ui_sidebar::show(self, ctx);
+                crate::ui_sidebar::show(self, ctx);
+                if !agent_full {
                     crate::ui_agent::show_side_panel(self, ctx);
-                    crate::ui_bottom::show(self, ctx);
-                    crate::ui_editor::show(self, ctx);
                 }
+                crate::ui_bottom::show(self, ctx);
+                crate::ui_editor::show(self, ctx);
             }
+        }
+        if agent_full {
+            crate::ui_agent::show_overlay(self, ctx);
         }
         self.show_palette(ctx);
         self.show_dialogs(ctx);

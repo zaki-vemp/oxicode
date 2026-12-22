@@ -471,17 +471,47 @@ pub fn header(app: &mut OxideApp, ctx: &egui::Context) {
                         }
                         ui.add_space(6.0);
                     }
-                    if icon_pill(
+                    let agent_resp = icon_pill(
                         ui,
                         &theme,
                         ci::CHAT_SPARKLE,
-                        "Toggle ACP Agent Panel (Ctrl+Shift+A)",
+                        "Toggle ACP Agent Panel (Ctrl+Shift+A)\nRight-click or Ctrl+Shift+L for full Agent Window",
                         app.agent_open,
-                    )
-                    .clicked()
-                    {
+                    );
+                    if agent_resp.clicked() {
                         app.toggle_agent();
                     }
+                    crate::ui_menu::context_menu(&agent_resp, &theme).show(|ui| {
+                        crate::ui_menu::apply_style(ui, &theme);
+                        ui.set_min_width(210.0);
+                        if crate::ui_menu::item(
+                            ui,
+                            &theme,
+                            Some(ci::SCREEN_FULL),
+                            "Open Agent Window (Overlay)",
+                            "Ctrl+Shift+L",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.toggle_agent_maximized();
+                            ui.close();
+                        }
+                        if crate::ui_menu::item(
+                            ui,
+                            &theme,
+                            Some(ci::ADD),
+                            "New Thread",
+                            "",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            app.agent_open = true;
+                            app.agent.new_thread();
+                            ui.close();
+                        }
+                    });
                     let term_active = app.bottom_open || app.terminal_in_editor_tab();
                     let term_tip = format!(
                         "Toggle Terminal — {} (Ctrl+`)\nRight-click to switch Bottom / Editor Tab",
@@ -704,8 +734,14 @@ pub fn nav_switch(app: &mut OxideApp, ui: &mut egui::Ui) {
             0.12,
         ),
     );
+    let in_extensions = app.activity.is_extension_view();
+    let top_activity = if in_extensions {
+        Activity::Extensions
+    } else {
+        app.activity
+    };
     let seg_w = (track.width() - 4.0) / items.len() as f32;
-    if let Some(index) = items.iter().position(|(a, ..)| *a == app.activity) {
+    if let Some(index) = items.iter().position(|(a, ..)| *a == top_activity) {
         let x = ui
             .ctx()
             .animate_value_with_time(ui.id().with("studio-nav-x"), index as f32, 0.18);
@@ -725,7 +761,7 @@ pub fn nav_switch(app: &mut OxideApp, ui: &mut egui::Ui) {
             .interact(r, ui.id().with(("studio-nav", i)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let t = hover(ui, &resp);
-        let active = app.activity == activity;
+        let active = top_activity == activity;
         let color = if active {
             theme.accent
         } else {
@@ -755,9 +791,9 @@ pub fn nav_switch(app: &mut OxideApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Secondary compact strip for enabled built-in extensions (GitLens, Docker, REST, TODOs, Tasks, SQLite).
+    // Secondary compact strip only appears while inside Extensions (Hub or a built-in extension view).
     let enabled_ext = app.ext.enabled_sidebar();
-    if !enabled_ext.is_empty() {
+    if in_extensions && !enabled_ext.is_empty() {
         let (strip, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
         let inner = Rect::from_min_max(
@@ -1943,6 +1979,56 @@ mod tests {
         assert!(!app.terminal_tab_open);
         assert!(app.bottom_open);
         assert_eq!(app.bottom_tab, BottomTab::Terminal);
+    }
+
+    #[test]
+    fn studio_extension_strip_only_shows_inside_extensions() {
+        let ctx = egui::Context::default();
+        let mut app = OxideApp::empty(&ctx);
+        app.layout = UiLayout::Studio;
+        let run = |app: &mut OxideApp| -> f32 {
+            let mut h = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(300.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let top = ui.cursor().top();
+                    nav_switch(app, ui);
+                    h = ui.cursor().top() - top;
+                });
+            });
+            h
+        };
+        for act in [
+            Activity::Explorer,
+            Activity::Search,
+            Activity::Git,
+            Activity::Debug,
+            Activity::Settings,
+        ] {
+            app.activity = act;
+            assert!(run(&mut app) < 60.0, "strip should be hidden on other tabs");
+        }
+        for act in [
+            Activity::Extensions,
+            Activity::GitLens,
+            Activity::Docker,
+            Activity::RestClient,
+            Activity::Todos,
+            Activity::Tasks,
+            Activity::Database,
+        ] {
+            app.activity = act;
+            assert!(
+                run(&mut app) >= 80.0,
+                "strip should be visible inside extensions"
+            );
+        }
     }
 
     #[test]

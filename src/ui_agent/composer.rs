@@ -1130,7 +1130,7 @@ fn model_popup(app: &mut OxideApp, ctx: &egui::Context, anchor: &Response, theme
 
         egui::ScrollArea::vertical()
             .id_salt("agent-model-scroll")
-            .max_height(260.0)
+            .max_height(344.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1466,7 +1466,7 @@ fn context_popup(app: &mut OxideApp, ctx: &egui::Context, anchor: &Response, the
 }
 
 /// Read the active source editor's selected text and 1-based line range.
-fn editor_selection(app: &OxideApp, ctx: &egui::Context) -> Option<ContextItem> {
+pub(super) fn editor_selection(app: &OxideApp, ctx: &egui::Context) -> Option<ContextItem> {
     let active = app.active.as_ref()?;
     if app.editor_for.as_ref() != Some(active) {
         return None;

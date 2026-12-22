@@ -11,8 +11,10 @@
 
 mod composer;
 mod dialogs;
+mod overlay;
 
 pub use dialogs::show_dialogs;
+pub use overlay::show_overlay;
 
 use std::path::{Path, PathBuf};
 
@@ -188,53 +190,6 @@ pub fn show_side_panel(app: &mut OxideApp, ctx: &egui::Context) {
             show_contents(app, ui, &theme, true);
         });
     }
-}
-
-/// Render the Agent harness maximized across the entire editor workspace.
-pub fn show_maximized(app: &mut OxideApp, ctx: &egui::Context) {
-    let theme = app.theme.clone();
-    let horizon = app.layout.is_horizon();
-    let studio = app.layout.is_studio();
-    let frame = if horizon {
-        crate::horizon::plane_frame(
-            &theme,
-            theme.sidebar,
-            Margin {
-                left: crate::horizon::OUTER,
-                right: crate::horizon::OUTER,
-                top: 0,
-                bottom: 0,
-            },
-        )
-    } else if studio {
-        crate::studio::island(
-            &theme,
-            theme.sidebar,
-            Margin {
-                left: crate::studio::EDGE,
-                right: crate::studio::EDGE,
-                top: 0,
-                bottom: crate::studio::EDGE,
-            },
-        )
-    } else {
-        egui::Frame::central_panel(&ctx.style())
-            .fill(theme.sidebar)
-            .inner_margin(Margin::ZERO)
-    };
-
-    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        if horizon {
-            let outer_top = ui.max_rect();
-            crate::horizon::paint_top_highlight(
-                ui.painter(),
-                outer_top,
-                &theme,
-                crate::horizon::RADIUS as f32,
-            );
-        }
-        show_contents_mode(app, ui, &theme, !horizon, true);
-    });
 }
 
 /// Render the Agent harness body inside a docked right-side container.
@@ -444,7 +399,7 @@ fn header_bar(
         let max_tip = if maximized {
             "Restore split view (Ctrl+Shift+L)"
         } else {
-            "Maximize Agent (Ctrl+Shift+L)"
+            "Open Agent Window (Ctrl+Shift+L)"
         };
         if tool_icon_btn(ui, theme, "ag-maximize", max_glyph, max_tip, false).clicked() {
             app.toggle_agent_maximized();
@@ -520,12 +475,12 @@ fn header_bar(
         }
 
         if tool_icon_btn(ui, theme, "ag-new-chat", ci::ADD, "New chat", false).clicked() {
-            app.agent.new_chat();
+            app.agent.new_thread();
         }
     });
 }
 
-fn notice_banner(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
+pub(super) fn notice_banner(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
     let Some(msg) = app.agent.notice.clone() else {
         return;
     };
@@ -573,7 +528,7 @@ fn notice_banner(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme) {
 
 // ---------- Conversation Feed ----------
 
-fn conversation_feed(
+pub(super) fn conversation_feed(
     app: &mut OxideApp,
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -1754,7 +1709,7 @@ fn render_code_change_card(
         });
 }
 
-fn render_inline_diff_preview(
+pub(super) fn render_inline_diff_preview(
     ui: &mut egui::Ui,
     theme: &Theme,
     change: &FileChange,
@@ -2170,7 +2125,7 @@ fn language_from_fence(tag: &str) -> Language {
 
 // ---------- Pending Review Bar (docked flush atop composer) ----------
 
-fn pending_review_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
+pub(super) fn pending_review_bar(app: &mut OxideApp, ui: &mut egui::Ui, theme: &Theme, rad: f32) {
     let count = app.agent.pending_changes_count();
     let (added, removed) = app.agent.pending_diff_totals();
     let mut do_accept_all = false;
@@ -2392,7 +2347,7 @@ pub(super) fn semantic_action_btn(
     resp
 }
 
-fn ghost_btn(ui: &mut egui::Ui, theme: &Theme, label: &str) -> Response {
+pub(super) fn ghost_btn(ui: &mut egui::Ui, theme: &Theme, label: &str) -> Response {
     let g = ui
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(11.0), theme.dim);
@@ -2498,7 +2453,7 @@ pub(super) fn submit_prompt(app: &mut OxideApp, prompt: String) {
     app.agent.send_prompt(prompt, active_file, &open_buffers);
 }
 
-fn open_change_in_diff_view(app: &mut OxideApp, change_id: u64) {
+pub(super) fn open_change_in_diff_view(app: &mut OxideApp, change_id: u64) {
     let Some(ch) = app.agent.change_by_id(change_id).cloned() else {
         return;
     };

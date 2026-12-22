@@ -229,14 +229,81 @@ pub struct CustomDialog {
     pub editing: Option<usize>,
 }
 
+/// Right inspector tab inside the full-window Agent overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OverlayInspectorTab {
+    #[default]
+    Changes,
+    Context,
+    Log,
+}
+
+/// Snapshot of an inactive conversation thread kept in memory for the session.
+struct AgentThread {
+    id: u64,
+    agent: AgentKind,
+    model_label: Option<String>,
+    messages: Vec<ChatMessage>,
+    changes: Vec<FileChange>,
+    context: Vec<ContextItem>,
+    input: String,
+    notice: Option<String>,
+    cli_sessions: HashMap<AgentKind, String>,
+    baseline: Option<WorkspaceBaseline>,
+    pinned: bool,
+    settled: bool,
+    updated_at: SystemTime,
+}
+
+/// Lightweight thread metadata for rendering the overlay inbox sidebar.
+#[derive(Clone, Debug)]
+pub struct ThreadSummary {
+    pub id: u64,
+    pub title: String,
+    pub agent: AgentKind,
+    pub model_label: Option<String>,
+    pub pending_changes: usize,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub pinned: bool,
+    pub settled: bool,
+    pub is_active: bool,
+    pub is_running: bool,
+    pub updated_at: SystemTime,
+}
+
 /// Transient UI state owned by the Agent harness.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AgentUiState {
     pub open_popup: Option<ComposerPopup>,
     pub popup_query: String,
+    pub thread_query: String,
+    pub overlay_sidebar_open: bool,
+    pub overlay_inspector_open: bool,
+    pub overlay_settled_open: bool,
+    pub overlay_tab: OverlayInspectorTab,
+    pub selected_change_id: Option<u64>,
     pub custom_dialog: Option<CustomDialog>,
     pub settings_open: bool,
     pub log_open: bool,
+}
+
+impl Default for AgentUiState {
+    fn default() -> Self {
+        Self {
+            open_popup: None,
+            popup_query: String::new(),
+            thread_query: String::new(),
+            overlay_sidebar_open: true,
+            overlay_inspector_open: true,
+            overlay_settled_open: false,
+            overlay_tab: OverlayInspectorTab::Changes,
+            selected_change_id: None,
+            custom_dialog: None,
+            settings_open: false,
+            log_open: false,
+        }
+    }
 }
 
 /// Resolved executable and transport for one agent on this machine.
@@ -703,6 +770,12 @@ pub struct AcpHarness {
     baseline: Option<WorkspaceBaseline>,
     options: HashMap<AgentKind, AgentOptions>,
     auto_connect_tried: HashSet<AgentKind>,
+    active_thread_id: u64,
+    next_thread_id: u64,
+    active_thread_pinned: bool,
+    active_thread_settled: bool,
+    active_thread_updated_at: SystemTime,
+    threads: Vec<AgentThread>,
 }
 
 impl AcpHarness {
@@ -730,6 +803,12 @@ impl AcpHarness {
             baseline: None,
             options: HashMap::new(),
             auto_connect_tried: HashSet::new(),
+            active_thread_id: 1,
+            next_thread_id: 2,
+            active_thread_pinned: false,
+            active_thread_settled: false,
+            active_thread_updated_at: SystemTime::now(),
+            threads: Vec::new(),
         };
         harness.refresh_detection();
         harness
@@ -756,6 +835,7 @@ impl AcpHarness {
     }
 
     fn populate_static_options(&mut self) {
+        let claude_home = claude_home_dir();
         let codex_home = codex_home_dir();
         let detected = self.detected.clone();
         for det in detected {
@@ -775,7 +855,18 @@ impl AcpHarness {
                     }
                 }
                 AgentTransport::CliStream(CliDialect::ClaudeStreamJson) => {
-                    let mut opts = options::claude_static_options();
+                    let home = claude_home.as_deref().unwrap_or(Path::new(""));
+                    let mut opts = options::claude_static_options(home);
+                    if let Some(saved_model) = self
+                        .settings
+                        .prefs
+                        .get(det.kind.id())
+                        .and_then(|p| p.model.as_deref())
+                    {
+                        if let Some(eff) = opts.effort.as_mut() {
+                            eff.items = options::claude_efforts_for(home, saved_model);
+                        }
+                    }
                     self.apply_saved_prefs_to_static(det.kind, &mut opts);
                     self.options.insert(det.kind, opts);
                 }
@@ -884,10 +975,18 @@ impl AcpHarness {
             .or_default()
             .set(cat, Some(value.clone()));
 
-        if cat == OptionCategory::Model && kind == AgentKind::Codex && is_cli {
-            let new_efforts = codex_home_dir()
-                .map(|home| options::codex_efforts_for(&home, &value))
-                .unwrap_or_else(|| options::codex_efforts_for(Path::new(""), &value));
+        if cat == OptionCategory::Model
+            && is_cli
+            && matches!(kind, AgentKind::Claude | AgentKind::Codex)
+        {
+            let new_efforts = if kind == AgentKind::Claude {
+                let home = claude_home_dir();
+                options::claude_efforts_for(home.as_deref().unwrap_or(Path::new("")), &value)
+            } else {
+                codex_home_dir()
+                    .map(|home| options::codex_efforts_for(&home, &value))
+                    .unwrap_or_else(|| options::codex_efforts_for(Path::new(""), &value))
+            };
             let saved_effort = self
                 .settings
                 .prefs
@@ -1030,13 +1129,120 @@ impl AcpHarness {
         self.push_log(format!("Switched agent to {}", kind.name()));
     }
 
-    pub fn new_chat(&mut self) {
-        self.cancel_turn();
+    pub fn active_thread_id(&self) -> u64 {
+        self.active_thread_id
+    }
+
+    pub fn active_thread_title(&self) -> String {
+        thread_title_from_messages(&self.messages)
+    }
+
+    pub fn thread_summaries(&self) -> Vec<ThreadSummary> {
+        let active_model = self
+            .effective_display(self.settings.selected, OptionCategory::Model)
+            .filter(|s| !s.is_empty());
+        let (active_add, active_rem) = diff_totals(&self.changes);
+        let mut out = Vec::with_capacity(self.threads.len() + 1);
+        out.push(ThreadSummary {
+            id: self.active_thread_id,
+            title: thread_title_from_messages(&self.messages),
+            agent: self.settings.selected,
+            model_label: active_model,
+            pending_changes: self.pending_changes_count(),
+            added_lines: active_add,
+            removed_lines: active_rem,
+            pinned: self.active_thread_pinned,
+            settled: self.active_thread_settled,
+            is_active: true,
+            is_running: self.is_busy(),
+            updated_at: self.active_thread_updated_at,
+        });
+        for t in &self.threads {
+            let (added_lines, removed_lines) = diff_totals(&t.changes);
+            out.push(ThreadSummary {
+                id: t.id,
+                title: thread_title_from_messages(&t.messages),
+                agent: t.agent,
+                model_label: t.model_label.clone(),
+                pending_changes: t
+                    .changes
+                    .iter()
+                    .filter(|c| c.status == ChangeStatus::Pending)
+                    .count(),
+                added_lines,
+                removed_lines,
+                pinned: t.pinned,
+                settled: t.settled,
+                is_active: false,
+                is_running: false,
+                updated_at: t.updated_at,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        out
+    }
+
+    fn has_active_thread_content(&self) -> bool {
+        !self.messages.is_empty() || !self.changes.is_empty() || !self.input.trim().is_empty()
+    }
+
+    fn stash_active_thread(&mut self) {
+        if !self.has_active_thread_content() {
+            return;
+        }
+        let model_label = self
+            .effective_display(self.settings.selected, OptionCategory::Model)
+            .filter(|s| !s.is_empty());
+        let snapshot = AgentThread {
+            id: self.active_thread_id,
+            agent: self.settings.selected,
+            model_label,
+            messages: std::mem::take(&mut self.messages),
+            changes: std::mem::take(&mut self.changes),
+            context: std::mem::take(&mut self.context),
+            input: std::mem::take(&mut self.input),
+            notice: self.notice.take(),
+            cli_sessions: std::mem::take(&mut self.cli_sessions),
+            baseline: self.baseline.take(),
+            pinned: self.active_thread_pinned,
+            settled: self.active_thread_settled,
+            updated_at: self.active_thread_updated_at,
+        };
+        if let Some(slot) = self.threads.iter_mut().find(|t| t.id == snapshot.id) {
+            *slot = snapshot;
+        } else {
+            self.threads.push(snapshot);
+            const MAX_INACTIVE_THREADS: usize = 40;
+            if self.threads.len() > MAX_INACTIVE_THREADS {
+                let evict = self
+                    .threads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| !t.pinned)
+                    .min_by_key(|(_, t)| (!t.settled, t.updated_at))
+                    .map(|(i, _)| i);
+                if let Some(idx) = evict {
+                    self.threads.remove(idx);
+                }
+            }
+        }
+    }
+
+    fn reset_active_thread_state(&mut self) {
         self.messages.clear();
         self.changes.clear();
         self.context.clear();
+        self.input.clear();
         self.notice = None;
         self.baseline = None;
+        self.active_thread_pinned = false;
+        self.active_thread_settled = false;
+        self.active_thread_updated_at = SystemTime::now();
+        self.ui.selected_change_id = None;
         self.cli_sessions.remove(&self.settings.selected);
         // Reset persistent ACP session so the agent starts with clean context.
         if let Some(acp) = self.active_acp.as_mut() {
@@ -1053,7 +1259,79 @@ impl AcpHarness {
                 self.connection = ConnectionState::Connecting;
             }
         }
-        self.push_log("Started new conversation session".into());
+    }
+
+    /// Archive the current thread (if non-empty) and start a fresh conversation thread.
+    pub fn new_thread(&mut self) {
+        self.cancel_turn();
+        if self.has_active_thread_content() {
+            self.stash_active_thread();
+            self.active_thread_id = self.next_thread_id;
+            self.next_thread_id += 1;
+        }
+        self.reset_active_thread_state();
+        self.push_log("Started new conversation thread".into());
+    }
+
+    /// Switch the active workspace conversation to an existing thread id.
+    pub fn switch_thread(&mut self, id: u64) {
+        if id == self.active_thread_id || !self.threads.iter().any(|t| t.id == id) {
+            return;
+        }
+        self.cancel_turn();
+        self.disconnect();
+        self.stash_active_thread();
+        let Some(idx) = self.threads.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let target = self.threads.remove(idx);
+        self.active_thread_id = target.id;
+        self.settings.selected = target.agent;
+        self.messages = target.messages;
+        self.changes = target.changes;
+        self.context = target.context;
+        self.input = target.input;
+        self.notice = target.notice;
+        self.cli_sessions = target.cli_sessions;
+        self.baseline = target.baseline;
+        self.active_thread_pinned = target.pinned;
+        self.active_thread_settled = target.settled;
+        self.active_thread_updated_at = target.updated_at;
+        self.ui.selected_change_id = None;
+        self.auto_connect_tried.remove(&target.agent);
+        self.sync_idle_connection_state();
+        self.scroll_to_bottom = true;
+    }
+
+    pub fn toggle_thread_pin(&mut self, id: u64) {
+        if id == self.active_thread_id {
+            self.active_thread_pinned = !self.active_thread_pinned;
+        } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+            t.pinned = !t.pinned;
+        }
+    }
+
+    pub fn toggle_thread_settled(&mut self, id: u64) {
+        if id == self.active_thread_id {
+            self.active_thread_settled = !self.active_thread_settled;
+        } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+            t.settled = !t.settled;
+        }
+    }
+
+    pub fn delete_thread(&mut self, id: u64) {
+        if id == self.active_thread_id {
+            self.cancel_turn();
+            self.reset_active_thread_state();
+        } else {
+            self.threads.retain(|t| t.id != id);
+        }
+    }
+
+    pub fn new_chat(&mut self) {
+        self.cancel_turn();
+        self.reset_active_thread_state();
+        self.push_log("Cleared conversation session".into());
     }
 
     pub fn disconnect(&mut self) {
@@ -1116,6 +1394,8 @@ impl AcpHarness {
         if (trimmed.is_empty() && self.context.is_empty()) || self.is_busy() {
             return;
         }
+        self.active_thread_updated_at = SystemTime::now();
+        self.active_thread_settled = false;
         let kind = self.settings.selected;
         let Some(det) = self.detected_for(kind).cloned() else {
             self.connection = ConnectionState::NotInstalled;
@@ -2520,10 +2800,37 @@ fn send_setter(acp: &mut ActiveAcp, setter: &OptionSetter, cat: OptionCategory, 
     acp.pending_setters.insert(rpc_id, (cat, value.to_string()));
 }
 
+fn claude_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".claude")))
+}
+
 fn codex_home_dir() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|h| h.join(".codex")))
+}
+
+fn thread_title_from_messages(messages: &[ChatMessage]) -> String {
+    messages
+        .iter()
+        .find(|m| m.role == MessageRole::User)
+        .and_then(|m| {
+            m.parts.iter().find_map(|p| match p {
+                TurnPart::Markdown { text } if !text.trim().is_empty() => {
+                    Some(text.lines().next().unwrap_or(text).trim().to_string())
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| "New thread".to_string())
+}
+
+fn diff_totals(changes: &[FileChange]) -> (usize, usize) {
+    changes
+        .iter()
+        .fold((0, 0), |(a, r), c| (a + c.added_lines, r + c.removed_lines))
 }
 
 // ---------- Binary Discovery & Path Utilities ----------
@@ -3193,5 +3500,68 @@ for line in sys.stdin:
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn thread_inbox_switches_pins_settles_and_deletes_cleanly() {
+        let ctx = egui::Context::default();
+        let mut h = AcpHarness::new(ctx, PathBuf::from("."), AgentSettings::default());
+        let t1 = h.active_thread_id();
+
+        // Empty thread calling new_thread does not duplicate blank threads.
+        h.new_thread();
+        assert_eq!(h.thread_summaries().len(), 1);
+        assert_eq!(h.active_thread_id(), t1);
+
+        // Populate thread 1 and start thread 2.
+        h.messages.push(ChatMessage {
+            id: 1,
+            role: MessageRole::User,
+            agent: AgentKind::Claude,
+            model_label: None,
+            parts: vec![TurnPart::Markdown {
+                text: "First thread prompt".into(),
+            }],
+            attached_files: Vec::new(),
+            in_progress: false,
+            error: None,
+        });
+        h.input = "draft one".into();
+        h.new_thread();
+        let t2 = h.active_thread_id();
+        assert_ne!(t1, t2);
+        assert_eq!(h.thread_summaries().len(), 2);
+        assert!(h.messages.is_empty());
+
+        // Populate thread 2, pin & settle thread 1, then switch back to thread 1.
+        h.messages.push(ChatMessage {
+            id: 2,
+            role: MessageRole::User,
+            agent: AgentKind::Codex,
+            model_label: None,
+            parts: vec![TurnPart::Markdown {
+                text: "Second thread prompt".into(),
+            }],
+            attached_files: Vec::new(),
+            in_progress: false,
+            error: None,
+        });
+        h.settings.selected = AgentKind::Codex;
+        h.toggle_thread_pin(t1);
+        h.toggle_thread_settled(t1);
+        h.switch_thread(t1);
+        assert_eq!(h.active_thread_id(), t1);
+        assert_eq!(h.active_thread_title(), "First thread prompt");
+        assert_eq!(h.input, "draft one");
+        assert_eq!(h.settings.selected, AgentKind::Claude);
+        let s1 = h
+            .thread_summaries()
+            .into_iter()
+            .find(|s| s.id == t1)
+            .unwrap();
+        assert!(s1.pinned && s1.settled && s1.is_active);
+
+        h.delete_thread(t2);
+        assert_eq!(h.thread_summaries().len(), 1);
     }
 }

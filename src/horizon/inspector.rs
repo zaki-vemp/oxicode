@@ -72,7 +72,11 @@ pub fn show(app: &mut OxideApp, ctx: &egui::Context) {
                 InspectorTab::Git => show_git(app, ui, &theme),
                 InspectorTab::Symbols => show_symbols(app, ui, &theme),
                 InspectorTab::Checks => show_checks(app, ui, &theme),
-                InspectorTab::Agent => crate::ui_agent::show_contents(app, ui, &theme, false),
+                InspectorTab::Agent => {
+                    if !app.agent_is_maximized() {
+                        crate::ui_agent::show_contents(app, ui, &theme, false);
+                    }
+                }
             }
         });
 }

@@ -226,7 +226,7 @@ const MENUS: &[(&str, &[Entry])] = &[
                 OxideApp::toggle_agent,
             ),
             key(
-                "Maximize Agent Full Screen",
+                "Open Agent Window (Overlay)",
                 SHIFT,
                 Key::L,
                 OxideApp::toggle_agent_maximized,

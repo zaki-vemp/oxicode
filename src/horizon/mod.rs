@@ -1172,8 +1172,11 @@ pub(crate) fn dot_pill(
 pub fn left_mode_bar(app: &mut OxideApp, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
     // In Horizon, Git lives in the Right Live Inspector; keep Left Navigator on Files.
+    let in_extensions = app.activity.is_extension_view();
     let current = if app.activity == Activity::Git {
         Activity::Explorer
+    } else if in_extensions {
+        Activity::Extensions
     } else {
         app.activity
     };
@@ -1267,9 +1270,9 @@ pub fn left_mode_bar(app: &mut OxideApp, ui: &mut egui::Ui) {
         Stroke::new(1.0_f32, with_alpha(theme.text, 0.06)),
     );
 
-    // Compact Extensions Strip for enabled built-in visual extensions.
+    // Compact Extensions Strip only appears while inside Extensions (Hub or a built-in extension view).
     let enabled_ext = app.ext.enabled_sidebar();
-    if !enabled_ext.is_empty() {
+    if in_extensions && !enabled_ext.is_empty() {
         let (strip, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
         let inner = strip.shrink2(Vec2::new(8.0, 4.0));

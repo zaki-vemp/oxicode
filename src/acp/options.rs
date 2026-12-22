@@ -334,78 +334,128 @@ fn build_option_item(
     }
 }
 
-/// Static CLI options for Claude Code when running without an ACP adapter.
-pub fn claude_static_options() -> AgentOptions {
+/// Static + locally cached CLI options for Claude Code (`~/.claude/cache/model-catalog`).
+pub fn claude_static_options(claude_home: &Path) -> AgentOptions {
+    let cached = read_claude_models_catalog(claude_home);
+    let latest_for = |family: &str| {
+        cached
+            .iter()
+            .find(|m| m.family == family && m.section == "main")
+            .or_else(|| cached.iter().find(|m| m.family == family))
+    };
+
+    let alias_desc = |family: &str, fallback: &str, tag: &str| match latest_for(family) {
+        Some(m) => format!(
+            "Latest {family_name} ({}) · {tag}",
+            m.name,
+            family_name = effort_display_name(family)
+        ),
+        None => fallback.to_string(),
+    };
+
+    let mut model_items = vec![
+        OptionItem {
+            value: String::new(),
+            name: "Default".into(),
+            description: Some("Use Claude CLI default model".into()),
+            group: None,
+        },
+        OptionItem {
+            value: "opus".into(),
+            name: "Opus".into(),
+            description: Some(alias_desc(
+                "opus",
+                "Most capable model for complex tasks",
+                "Most capable",
+            )),
+            group: None,
+        },
+        OptionItem {
+            value: "sonnet".into(),
+            name: "Sonnet".into(),
+            description: Some(alias_desc(
+                "sonnet",
+                "Balanced speed and quality",
+                "Balanced",
+            )),
+            group: None,
+        },
+        OptionItem {
+            value: "fable".into(),
+            name: "Fable".into(),
+            description: Some(alias_desc(
+                "fable",
+                "Deep reasoning for demanding tasks",
+                "Deep reasoning",
+            )),
+            group: None,
+        },
+    ];
+
+    if cached.is_empty() {
+        for (id, name) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-opus-5-5", "Opus 5.5"),
+            ("claude-opus-5", "Opus 5"),
+            ("claude-opus-4-8", "Opus 4.8"),
+            ("claude-opus-4-7", "Opus 4.7"),
+            ("claude-opus-4-6", "Opus 4.6"),
+        ] {
+            model_items.push(OptionItem {
+                value: id.into(),
+                name: name.into(),
+                description: Some(id.into()),
+                group: Some("Opus".into()),
+            });
+        }
+    } else {
+        for family in ["opus", "sonnet", "fable", "haiku"] {
+            let group_label = effort_display_name(family);
+            for m in cached.iter().filter(|m| m.family == family) {
+                let desc = match m.max_input_tokens {
+                    Some(toks) if toks >= 1_000_000 => {
+                        format!("{} · {}M ctx", m.id, toks / 1_000_000)
+                    }
+                    Some(toks) if toks >= 1_000 => {
+                        format!("{} · {}K ctx", m.id, toks / 1_000)
+                    }
+                    _ => m.id.clone(),
+                };
+                model_items.push(OptionItem {
+                    value: m.id.clone(),
+                    name: m.name.clone(),
+                    description: Some(desc),
+                    group: Some(group_label.clone()),
+                });
+            }
+        }
+        for m in cached
+            .iter()
+            .filter(|m| !matches!(m.family.as_str(), "opus" | "sonnet" | "fable" | "haiku"))
+        {
+            model_items.push(OptionItem {
+                value: m.id.clone(),
+                name: m.name.clone(),
+                description: Some(m.id.clone()),
+                group: Some(if m.family.is_empty() {
+                    "Other".into()
+                } else {
+                    effort_display_name(&m.family)
+                }),
+            });
+        }
+    }
+
+    let effort_items = build_claude_effort_items(&cached, "");
+
     AgentOptions {
         model: Some(CategoryOptions {
-            items: vec![
-                OptionItem {
-                    value: String::new(),
-                    name: "Default".into(),
-                    description: Some("Use Claude CLI default model".into()),
-                    group: None,
-                },
-                OptionItem {
-                    value: "opus".into(),
-                    name: "Opus".into(),
-                    description: Some("Most capable model for complex tasks".into()),
-                    group: None,
-                },
-                OptionItem {
-                    value: "sonnet".into(),
-                    name: "Sonnet".into(),
-                    description: Some("Balanced speed and quality".into()),
-                    group: None,
-                },
-                OptionItem {
-                    value: "fable".into(),
-                    name: "Fable".into(),
-                    description: Some("Fastest model for quick edits".into()),
-                    group: None,
-                },
-            ],
+            items: model_items,
             current: Some(String::new()),
             setter: OptionSetter::CliFlag,
         }),
         effort: Some(CategoryOptions {
-            items: vec![
-                OptionItem {
-                    value: String::new(),
-                    name: "Default".into(),
-                    description: None,
-                    group: None,
-                },
-                OptionItem {
-                    value: "low".into(),
-                    name: "Low".into(),
-                    description: None,
-                    group: None,
-                },
-                OptionItem {
-                    value: "medium".into(),
-                    name: "Medium".into(),
-                    description: None,
-                    group: None,
-                },
-                OptionItem {
-                    value: "high".into(),
-                    name: "High".into(),
-                    description: None,
-                    group: None,
-                },
-                OptionItem {
-                    value: "xhigh".into(),
-                    name: "Extra high".into(),
-                    description: None,
-                    group: None,
-                },
-                OptionItem {
-                    value: "max".into(),
-                    name: "Max".into(),
-                    description: None,
-                    group: None,
-                },
-            ],
+            items: effort_items,
             current: Some(String::new()),
             setter: OptionSetter::CliFlag,
         }),
@@ -446,6 +496,156 @@ pub fn claude_static_options() -> AgentOptions {
             setter: OptionSetter::CliFlag,
         }),
     }
+}
+
+/// Return Claude reasoning effort items for `model_id` (falling back to standard levels).
+pub fn claude_efforts_for(claude_home: &Path, model_id: &str) -> Vec<OptionItem> {
+    let cached = read_claude_models_catalog(claude_home);
+    build_claude_effort_items(&cached, model_id)
+}
+
+struct CachedClaudeModel {
+    id: String,
+    name: String,
+    family: String,
+    section: String,
+    max_input_tokens: Option<u64>,
+    efforts: Option<Vec<String>>,
+}
+
+fn build_claude_effort_items(cached: &[CachedClaudeModel], model_id: &str) -> Vec<OptionItem> {
+    let mut items = vec![OptionItem {
+        value: String::new(),
+        name: "Default".into(),
+        description: None,
+        group: None,
+    }];
+    let key = model_id.trim();
+    let matched = if key.is_empty() {
+        None
+    } else {
+        cached
+            .iter()
+            .find(|m| m.id == key)
+            .or_else(|| {
+                cached
+                    .iter()
+                    .find(|m| m.family == key && m.section == "main")
+            })
+            .or_else(|| cached.iter().find(|m| m.family == key))
+    };
+    if let Some(model) = matched {
+        if let Some(efforts) = &model.efforts {
+            for effort in efforts {
+                items.push(OptionItem {
+                    value: effort.clone(),
+                    name: effort_display_name(effort),
+                    description: None,
+                    group: None,
+                });
+            }
+        }
+        return items;
+    }
+    let fallback: &[&str] = if key == "claude-opus-4-6" || key == "claude-sonnet-4-6" {
+        &["low", "medium", "high", "max"]
+    } else {
+        &["low", "medium", "high", "xhigh", "max"]
+    };
+    for effort in fallback {
+        items.push(OptionItem {
+            value: (*effort).into(),
+            name: effort_display_name(effort),
+            description: None,
+            group: None,
+        });
+    }
+    items
+}
+
+fn read_claude_models_catalog(claude_home: &Path) -> Vec<CachedClaudeModel> {
+    let dir = claude_home.join("cache").join("model-catalog");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut best: Option<(u64, Value)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let fetched = val.get("fetchedAt").and_then(Value::as_u64).unwrap_or(0);
+        if best.as_ref().is_none_or(|(prev, _)| fetched >= *prev) {
+            best = Some((fetched, val));
+        }
+    }
+    let Some((_, root)) = best else {
+        return Vec::new();
+    };
+    let Some(arr) = root
+        .get("catalog")
+        .and_then(|c| c.get("config"))
+        .and_then(|c| c.get("models"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        let section = entry
+            .get("section")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if section == "deprecated" {
+            continue;
+        }
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if out.iter().any(|m: &CachedClaudeModel| m.id == id) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_string();
+        let runtime = entry.get("runtime");
+        let family = runtime
+            .and_then(|r| r.get("family"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let max_input_tokens = runtime
+            .and_then(|r| r.get("max_input_tokens"))
+            .and_then(Value::as_u64);
+        let efforts = runtime
+            .and_then(|r| r.get("effort_levels"))
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            });
+        out.push(CachedClaudeModel {
+            id: id.to_string(),
+            name,
+            family,
+            section,
+            max_input_tokens,
+            efforts,
+        });
+    }
+    out
 }
 
 /// Static + locally cached CLI options for Codex (`~/.codex/config.toml` and `models_cache.json`).
@@ -848,6 +1048,66 @@ mod tests {
 
         let custom_efforts = codex_efforts_for(&dir, "unknown-model");
         assert_eq!(custom_efforts.len(), 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_claude_model_catalog_with_opus_versions_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("oxide-claude-opts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Fallback when cache is absent still exposes versioned Opus entries.
+        let fallback = claude_static_options(&dir);
+        let fb_models = fallback.model.unwrap().items;
+        assert!(fb_models.iter().any(|m| m.value == "opus"));
+        assert!(fb_models
+            .iter()
+            .any(|m| m.value == "claude-opus-5-6" && m.name == "Opus 5.6"));
+        assert!(fb_models
+            .iter()
+            .any(|m| m.value == "claude-opus-4-6" && m.name == "Opus 4.6"));
+
+        let cat_dir = dir.join("cache").join("model-catalog");
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        // Older catalog should be ignored in favor of newer fetchedAt.
+        std::fs::write(
+            cat_dir.join("old.json"),
+            r#"{"fetchedAt":10,"catalog":{"config":{"models":[{"id":"claude-opus-4-5","name":"Opus 4.5","section":"main","runtime":{"family":"opus","effort_levels":["low","high"]}}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cat_dir.join("new.json"),
+            r#"{"fetchedAt":200,"catalog":{"config":{"models":[
+                {"id":"claude-opus-5-6","name":"Opus 5.6","section":"main","runtime":{"family":"opus","max_input_tokens":1000000,"effort_levels":["low","medium","high","xhigh","max"]}},
+                {"id":"claude-opus-4-6","name":"Opus 4.6","section":"overflow","runtime":{"family":"opus","effort_levels":["low","medium","high","max"]}},
+                {"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","runtime":{"family":"sonnet","effort_levels":["low","high"]}},
+                {"id":"claude-sonnet-4-6","name":"Sonnet 4.6","section":"deprecated","runtime":{"family":"sonnet","effort_levels":["low"]}}
+            ]}}}"#,
+        )
+        .unwrap();
+
+        let opts = claude_static_options(&dir);
+        let items = opts.model.unwrap().items;
+        assert!(items.iter().any(|m| m.value == "claude-opus-5-6"
+            && m.name == "Opus 5.6"
+            && m.group.as_deref() == Some("Opus")));
+        assert!(items
+            .iter()
+            .any(|m| m.value == "claude-opus-4-6" && m.name == "Opus 4.6"));
+        assert!(!items.iter().any(|m| m.value == "claude-opus-4-5"));
+        assert!(!items.iter().any(|m| m.value == "claude-sonnet-4-6"));
+        let opus_alias = items.iter().find(|m| m.value == "opus").unwrap();
+        assert!(opus_alias
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("Opus 5.6"));
+
+        let efforts_46 = claude_efforts_for(&dir, "claude-opus-4-6");
+        assert!(!efforts_46.iter().any(|e| e.value == "xhigh"));
+        let efforts_56 = claude_efforts_for(&dir, "claude-opus-5-6");
+        assert!(efforts_56.iter().any(|e| e.value == "xhigh"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
