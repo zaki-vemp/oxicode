@@ -24,6 +24,11 @@ use servers::ServerSpec;
 /// (and always right before a request that depends on the text).
 const SYNC_DELAY: Duration = Duration::from_millis(120);
 
+/// Shut down any language server that has zero open documents for this long,
+/// reclaiming heavy background processes (e.g. rust-analyzer, tsserver, gopls)
+/// after tabs are closed.
+const IDLE_SERVER_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LspDiagnostic {
     pub start: (u32, u32),
@@ -103,6 +108,7 @@ struct Server {
     pending: HashMap<i64, Pending>,
     progress: HashMap<String, String>,
     error: Option<String>,
+    idle_since: Option<Instant>,
 }
 
 struct Doc {
@@ -209,6 +215,7 @@ impl LspManager {
         let Some(server) = self.server_for(spec, &root) else {
             return;
         };
+        self.servers[server].idle_since = None;
         let uri = text::path_to_uri(path);
         self.docs.insert(
             path.to_path_buf(),
@@ -237,6 +244,7 @@ impl LspManager {
             .iter()
             .position(|s| s.spec.id == spec.id && s.root == root && s.state != State::Dead)
         {
+            self.servers[i].idle_since = None;
             return Some(i);
         }
         let Some((program, args)) = servers::resolve(spec, root) else {
@@ -277,6 +285,7 @@ impl LspManager {
             pending: HashMap::new(),
             progress: HashMap::new(),
             error: None,
+            idle_since: None,
         };
         let params = json!({
             "processId": std::process::id(),
@@ -432,18 +441,41 @@ impl LspManager {
         self.send_notification(server, "textDocument/didSave", params);
     }
 
-    /// Close documents whose tabs are gone.
+    pub fn has_open_docs(&self) -> bool {
+        !self.docs.is_empty()
+    }
+
+    /// Close documents whose tabs are gone and mark servers with zero open
+    /// documents as idle so heavy servers are reaped after `IDLE_SERVER_TIMEOUT`.
     pub fn retain_open(&mut self, open: &HashSet<&Path>) {
+        if self.docs.is_empty() {
+            return;
+        }
         let closed: Vec<PathBuf> = self
             .docs
             .keys()
             .filter(|p| !open.contains(p.as_path()))
             .cloned()
             .collect();
+        if closed.is_empty() {
+            return;
+        }
         for path in closed {
             if let Some(doc) = self.docs.remove(&path) {
                 let params = json!({"textDocument": {"uri": doc.uri}});
                 self.send_notification(doc.server, "textDocument/didClose", params);
+            }
+        }
+        let now = Instant::now();
+        for (idx, server) in self.servers.iter_mut().enumerate() {
+            if server.state == State::Dead {
+                continue;
+            }
+            let has_docs = self.docs.values().any(|d| d.server == idx);
+            if !has_docs {
+                server.idle_since.get_or_insert(now);
+            } else {
+                server.idle_since = None;
             }
         }
     }
@@ -534,7 +566,8 @@ impl LspManager {
         })
     }
 
-    /// Process everything the servers sent. Returns true if anything changed.
+    /// Process everything the servers sent and shut down any idle server that
+    /// has had zero open documents for `IDLE_SERVER_TIMEOUT`.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         for index in 0..self.servers.len() {
@@ -557,7 +590,30 @@ impl LspManager {
                 }
             }
         }
+        self.reap_idle_servers();
         changed
+    }
+
+    fn reap_idle_servers(&mut self) {
+        let mut idx = self.servers.len();
+        while idx > 0 {
+            idx -= 1;
+            let reap = {
+                let s = &self.servers[idx];
+                s.idle_since
+                    .is_some_and(|since| since.elapsed() >= IDLE_SERVER_TIMEOUT)
+                    && s.pending.is_empty()
+                    && !self.docs.values().any(|d| d.server == idx)
+            };
+            if reap {
+                self.servers.remove(idx);
+                for doc in self.docs.values_mut() {
+                    if doc.server > idx {
+                        doc.server -= 1;
+                    }
+                }
+            }
+        }
     }
 
     fn server_died(&mut self, index: usize) {

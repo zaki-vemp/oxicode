@@ -33,6 +33,12 @@ pub enum Activity {
     Git,
     Debug,
     Extensions,
+    GitLens,
+    Docker,
+    RestClient,
+    Todos,
+    Tasks,
+    Database,
     Settings,
 }
 
@@ -82,6 +88,8 @@ struct SavedConfig {
     inspector_open: Option<bool>,
     agent_open: Option<bool>,
     agent: Option<crate::acp::AgentSettings>,
+    #[serde(default)]
+    extensions_hub: Option<crate::ext::ExtensionsSettings>,
 }
 
 /// Metadata for a currently viewed historical commit diff.
@@ -122,6 +130,7 @@ pub struct OxideApp {
     pub agent_open: bool,
     pub agent_maximized: bool,
     pub agent: crate::acp::AcpHarness,
+    pub ext: crate::ext::ExtensionHub,
     pub bottom_open: bool,
     pub bottom_tab: BottomTab,
     pub split_open: bool,
@@ -167,11 +176,11 @@ pub struct OxideApp {
     pub diff_prefs: crate::diff_view::Prefs,
     /// Open git dialog (branch name, pick list, confirmation).
     pub git_prompt: Option<crate::git_menu::Prompt>,
-    pub git_index: std::collections::HashMap<std::path::PathBuf, Option<String>>,
+    pub git_index: std::collections::HashMap<std::path::PathBuf, Option<Arc<str>>>,
     git_index_pending: HashSet<PathBuf>,
     index_active: Option<PathBuf>,
     pub gutter_marks: Option<Vec<(usize, char)>>,
-    pub gutter_source: Option<(PathBuf, Option<String>, u64)>,
+    pub gutter_source: Option<(PathBuf, Option<Arc<str>>, u64)>,
     pub scm_msg: String,
     pub confirm_discard: Option<std::path::PathBuf>,
     pub term_pane_rects: Vec<(u64, egui::Rect)>,
@@ -190,6 +199,7 @@ pub struct OxideApp {
     /// First painted frame, for the Studio entrance.
     pub started: Instant,
     entered: bool,
+    window_focused: bool,
     pub theme: Theme,
     applied_style: Option<(ThemeKind, u32, Option<String>, crate::studio::UiLayout)>,
     pub font_size: f32,
@@ -229,6 +239,8 @@ pub struct OxideApp {
     git_branch: Option<String>,
     git_branch_at: Instant,
     last_title: String,
+    last_user_activity: Instant,
+    cursor_blink_enabled: bool,
     ctx: egui::Context,
 }
 
@@ -412,6 +424,7 @@ impl OxideApp {
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 crate::acp::AgentSettings::default(),
             ),
+            ext: crate::ext::ExtensionHub::new(ctx.clone()),
             bottom_open: true,
             bottom_tab: BottomTab::Terminal,
             split_open: false,
@@ -477,6 +490,7 @@ impl OxideApp {
             layout: crate::studio::UiLayout::Classic,
             started: Instant::now(),
             entered: false,
+            window_focused: true,
             theme: ThemeKind::DarkModern.colors(),
             applied_style: None,
             font_size: 14.0,
@@ -515,6 +529,8 @@ impl OxideApp {
             git_branch: None,
             git_branch_at: Instant::now() - std::time::Duration::from_secs(60),
             last_title: String::new(),
+            last_user_activity: Instant::now(),
+            cursor_blink_enabled: true,
             ctx: ctx.clone(),
         }
     }
@@ -610,6 +626,12 @@ impl OxideApp {
         if let Ok(v) = std::env::var("OXIDE_VIEW") {
             app.activity = match v.to_ascii_lowercase().as_str() {
                 "git" | "scm" => Activity::Git,
+                "gitlens" => Activity::GitLens,
+                "docker" | "containers" => Activity::Docker,
+                "rest" | "api" | "http" => Activity::RestClient,
+                "todos" | "bookmarks" => Activity::Todos,
+                "tasks" | "ports" => Activity::Tasks,
+                "db" | "database" | "sqlite" => Activity::Database,
                 "search" => Activity::Search,
                 "debug" => Activity::Debug,
                 "extensions" => Activity::Extensions,
@@ -637,6 +659,95 @@ impl OxideApp {
         }
         if std::env::var_os("OXIDE_AGENT_DEMO").is_some() {
             app.agent.seed_demo_conversation();
+        }
+        if std::env::var_os("OXIDE_HIDE_INSPECTOR").is_some() {
+            app.inspector_open = false;
+            app.agent_open = false;
+        }
+        if std::env::var_os("OXIDE_EXT_DEMO").is_some() {
+            let root = app.cwd();
+            app.ext.seed_demo(&root);
+            app.gitlens_blame = true;
+            let diag_file = std::env::var("OXIDE_OPEN").unwrap_or_else(|_| "src/main.rs".into());
+            app.diagnostics = vec![
+                Diagnostic {
+                    file: diag_file.clone(),
+                    line: 12,
+                    col: 5,
+                    message: "unused import: `crate::diagnostics::Severity`".into(),
+                    severity: crate::diagnostics::Severity::Warning,
+                    code: Some("unused_imports".into()),
+                    source: Some("rustc".into()),
+                },
+                Diagnostic {
+                    file: diag_file.clone(),
+                    line: 21,
+                    col: 5,
+                    message: "cannot find type `WorkspacePanel` in module `horizon`".into(),
+                    severity: crate::diagnostics::Severity::Error,
+                    code: Some("E0412".into()),
+                    source: Some("rustc".into()),
+                },
+                Diagnostic {
+                    file: diag_file,
+                    line: 26,
+                    col: 5,
+                    message: "consider pinning snapshot retention limit via config".into(),
+                    severity: crate::diagnostics::Severity::Info,
+                    code: Some("clippy::pedantic".into()),
+                    source: Some("clippy".into()),
+                },
+            ];
+        }
+        if let Ok(line_str) = std::env::var("OXIDE_LINE") {
+            if let Ok(line_no) = line_str.trim().parse::<usize>() {
+                if let Some(path) = app.active.clone() {
+                    app.goto_location_col(&path, line_no.max(1), 1);
+                }
+            }
+        }
+        if std::env::var_os("OXIDE_GITLENS_GUTTER").is_some() {
+            app.ext.settings.gitlens.gutter_blame = true;
+            app.ext.settings.gitlens.heatmap = true;
+        }
+        if let Ok(tab) = std::env::var("OXIDE_GITLENS_TAB") {
+            app.ext.gitlens.tab = match tab.trim().to_ascii_lowercase().as_str() {
+                "repo" => crate::ext::gitlens::GitLensTab::Repo,
+                "search" => crate::ext::gitlens::GitLensTab::Search,
+                "compare" => crate::ext::gitlens::GitLensTab::Compare,
+                _ => crate::ext::gitlens::GitLensTab::Inspect,
+            };
+        }
+        if let Ok(tab) = std::env::var("OXIDE_TASKS_TAB") {
+            app.ext.tasks.tab = match tab.trim().to_ascii_lowercase().as_str() {
+                "ports" => crate::ext::tasks_ports::TasksTab::Ports,
+                _ => crate::ext::tasks_ports::TasksTab::Tasks,
+            };
+        }
+        if let Ok(tab) = std::env::var("OXIDE_TODOS_TAB") {
+            app.ext.todos.tab = match tab.trim().to_ascii_lowercase().as_str() {
+                "bookmarks" => crate::ext::todo_bookmarks::TodoPanelTab::Bookmarks,
+                _ => crate::ext::todo_bookmarks::TodoPanelTab::Todos,
+            };
+        }
+        if let Ok(wb) = std::env::var("OXIDE_WORKBENCH") {
+            let view = match wb.trim().to_ascii_lowercase().as_str() {
+                "rest" | "api" => Some(crate::ext::WorkbenchView::RestClient),
+                "sqlite" | "db" => Some(crate::ext::WorkbenchView::Sqlite),
+                "docker_logs" | "logs" => Some(crate::ext::WorkbenchView::DockerLogs),
+                "docker_inspect" | "inspect" => Some(crate::ext::WorkbenchView::DockerInspect),
+                "gitlens_compare" | "compare" => {
+                    let root = app.cwd();
+                    app.ext.gitlens.compare_base = "HEAD~4".into();
+                    app.ext.gitlens.compare_head = "HEAD".into();
+                    app.ext
+                        .gitlens
+                        .request_compare(root, "HEAD~4".into(), "HEAD".into());
+                    Some(crate::ext::WorkbenchView::GitLensCompare)
+                }
+                _ => None,
+            };
+            app.ext.active_workbench = view;
         }
         if std::env::var_os("OXIDE_AGENT_MAX").is_some() {
             app.toggle_agent_maximized();
@@ -756,6 +867,7 @@ impl OxideApp {
         self.terminal.set_cwd(root.clone());
         self.pty.set_cwd(root.clone());
         self.agent.set_cwd(root.clone());
+        self.ext.on_workspace_changed();
         if self.workspace.is_some() {
             self.git.reset(root.clone());
             self.local_history =
@@ -786,7 +898,16 @@ impl OxideApp {
         self.confirm_discard = None;
 
         self.refresh_file_list();
-        self.tabs.clear();
+        let old_tabs = std::mem::take(&mut self.tabs);
+        self.ctx.memory_mut(|m| {
+            for p in &old_tabs {
+                m.data
+                    .remove::<egui::widgets::text_edit::TextEditState>(egui::Id::new((
+                        "source-editor",
+                        p,
+                    )));
+            }
+        });
         self.preview_tab = None;
         self.group_locked = false;
         self.show_opened_editors = false;
@@ -881,8 +1002,42 @@ impl OxideApp {
         }
     }
 
+    pub fn toggle_bookmark_at_cursor(&mut self) {
+        let Some(active) = self.active.clone() else {
+            return;
+        };
+        let line = self.cursor.0.max(1);
+        let preview = self
+            .editor_text
+            .lines()
+            .nth(line.saturating_sub(1))
+            .unwrap_or("")
+            .to_string();
+        let added = self.ext.todos.toggle_bookmark(active, line, preview);
+        self.save_config();
+        self.status(if added {
+            format!("Bookmarked line {line}")
+        } else {
+            format!("Removed bookmark at line {line}")
+        });
+    }
+
+    pub fn jump_next_bookmark(&mut self) {
+        let target = self
+            .ext
+            .todos
+            .next_bookmark(self.active.as_deref(), self.cursor.0)
+            .map(|b| (b.path.clone(), b.line));
+        if let Some((path, line)) = target {
+            self.goto_location_col(&path, line, 1);
+        } else {
+            self.status("No bookmarks saved yet (Ctrl+Alt+K to add one)".into());
+        }
+    }
+
     pub fn open_file(&mut self, path: &Path) {
         self.agent_maximized = false;
+        self.ext.active_workbench = None;
         self.git_diff = None;
         self.commit_diff_meta = None;
         self.git.cancel_diff();
@@ -961,9 +1116,18 @@ impl OxideApp {
                 if let Some(pos) = self.tabs.iter().position(|t| t == &old) {
                     self.tabs.remove(pos);
                     if let Some(ws) = &mut self.workspace {
+                        let rel = PathBuf::from(ws.rel_path(&old));
                         ws.close_buffer(&old);
                         self.git_index.remove(&old);
+                        self.local_history.forget_baseline(&rel);
                     }
+                    self.ctx.memory_mut(|m| {
+                        m.data
+                            .remove::<egui::widgets::text_edit::TextEditState>(egui::Id::new((
+                                "source-editor",
+                                &old,
+                            )));
+                    });
                     if let Some(new_pos) = self.tabs.iter().position(|t| t == &canon) {
                         let p = self.tabs.remove(new_pos);
                         self.tabs.insert(pos.min(self.tabs.len()), p);
@@ -1285,11 +1449,22 @@ impl OxideApp {
                     self.preview_tab = None;
                 }
                 if let Some(ws) = &mut self.workspace {
-                    for path in paths {
-                        ws.close_buffer(&path);
-                        self.git_index.remove(&path);
+                    for path in &paths {
+                        let rel = PathBuf::from(ws.rel_path(path));
+                        ws.close_buffer(path);
+                        self.git_index.remove(path);
+                        self.local_history.forget_baseline(&rel);
                     }
                 }
+                self.ctx.memory_mut(|m| {
+                    for path in &paths {
+                        m.data
+                            .remove::<egui::widgets::text_edit::TextEditState>(egui::Id::new((
+                                "source-editor",
+                                path,
+                            )));
+                    }
+                });
                 if self.active.as_ref().is_some_and(|p| !self.tabs.contains(p)) {
                     self.active = self.tabs.last().cloned();
                     self.editor_for = None;
@@ -1612,9 +1787,26 @@ impl OxideApp {
                 .git_ignore(true)
                 .git_exclude(true)
                 .ignore(true)
-                .filter_entry(|e| e.file_name() != ".git");
+                .filter_entry(|e| {
+                    !matches!(
+                        e.file_name().to_str(),
+                        Some(
+                            ".git"
+                                | "node_modules"
+                                | "target"
+                                | ".venv"
+                                | "__pycache__"
+                                | ".next"
+                                | "dist"
+                        )
+                    )
+                });
             let mut v = Vec::new();
+            const MAX_FILE_LIST: usize = 50_000;
             for e in w.build().flatten() {
+                if v.len() >= MAX_FILE_LIST {
+                    break;
+                }
                 if e.path().is_file() {
                     if let Ok(r) = e.path().strip_prefix(&root) {
                         v.push(r.to_path_buf());
@@ -1724,6 +1916,9 @@ impl OxideApp {
             self.agent.settings = agent_cfg;
             self.agent.refresh_detection();
         }
+        if let Some(ext_cfg) = cfg.extensions_hub {
+            self.ext.apply_settings(ext_cfg);
+        }
         for path in cfg.extensions {
             match crate::extensions::load(&path) {
                 Ok(extension) => self.extensions.push(extension),
@@ -1759,6 +1954,7 @@ impl OxideApp {
             inspector_open: Some(self.inspector_open),
             agent_open: Some(self.agent_open),
             agent: Some(self.agent.settings.clone()),
+            extensions_hub: Some(self.ext.snapshot_settings()),
         };
         if let Ok(text) = serde_json::to_string_pretty(&cfg) {
             let _ = std::fs::write(path, text);
@@ -1775,6 +1971,12 @@ impl OxideApp {
         if self.applied_style.as_ref() != Some(&key) {
             self.theme = self.selected_theme_colors();
             theme::apply(ctx, &self.theme, self.font_size, self.layout.is_elevated());
+            let blink = self.cursor_blink_enabled;
+            ctx.style_mut(|s| {
+                s.visuals.text_cursor.blink = blink;
+                s.visuals.text_cursor.on_duration = 0.55;
+                s.visuals.text_cursor.off_duration = 0.55;
+            });
             self.applied_style = Some(key);
         }
     }
@@ -1902,6 +2104,29 @@ const PALETTE_ITEMS: &[(&str, &str, &str)] = &[
     ("Agent", "Agent: Switch to Codex", ""),
     ("Agent", "Agent: Switch to OpenCode", ""),
     ("Agent", "Agent: Switch to Devin CLI", ""),
+    (
+        "Extensions",
+        "Extensions: Open Extensions Hub",
+        "Ctrl+Shift+X",
+    ),
+    ("GitLens", "GitLens: Open GitLens Workbench", ""),
+    ("GitLens", "GitLens: Toggle File Blame Gutter", ""),
+    ("GitLens", "GitLens: Toggle Age Heatmap", ""),
+    ("GitLens", "GitLens: Compare Branches / Refs…", ""),
+    ("Docker", "Docker: Open Containers & Images", ""),
+    ("Error Lens", "Error Lens: Toggle Inline Diagnostics", ""),
+    ("REST Client", "REST Client: Open API Workbench", ""),
+    ("REST Client", "REST Client: New HTTP Request", ""),
+    ("TODOs", "TODO Tree: Scan Workspace Markers", ""),
+    (
+        "Bookmarks",
+        "Bookmarks: Toggle Bookmark on Current Line",
+        "Ctrl+Alt+K",
+    ),
+    ("Bookmarks", "Bookmarks: Jump to Next Bookmark", ""),
+    ("Tasks", "Tasks & Ports: Open Project Tasks", ""),
+    ("Tasks", "Tasks & Ports: Open Local Listening Ports", ""),
+    ("Database", "SQLite: Open Database Explorer", ""),
 ];
 
 impl OxideApp {
@@ -1917,6 +2142,82 @@ impl OxideApp {
             "Restart Language Server" => self.restart_language_server(),
             "Extensions: Import Compatible Packages from VS Code" => {
                 self.import_vscode_extensions()
+            }
+            "Extensions: Open Extensions Hub" => self.show_activity(Activity::Extensions),
+            "GitLens: Open GitLens Workbench" => {
+                self.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+                self.show_activity(Activity::GitLens);
+            }
+            "GitLens: Toggle File Blame Gutter" => {
+                self.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+                self.ext.settings.gitlens.gutter_blame = !self.ext.settings.gitlens.gutter_blame;
+                self.save_config();
+            }
+            "GitLens: Toggle Age Heatmap" => {
+                self.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+                self.ext.settings.gitlens.heatmap = !self.ext.settings.gitlens.heatmap;
+                self.save_config();
+            }
+            "GitLens: Compare Branches / Refs…" => {
+                self.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+                self.ext.gitlens.tab = crate::ext::gitlens::GitLensTab::Compare;
+                self.show_activity(Activity::GitLens);
+                self.ext.active_workbench = Some(crate::ext::WorkbenchView::GitLensCompare);
+            }
+            "Docker: Open Containers & Images" => {
+                self.ext.set_enabled(crate::ext::ExtensionId::Docker, true);
+                self.show_activity(Activity::Docker);
+            }
+            "Error Lens: Toggle Inline Diagnostics" => {
+                let on = !self.ext.is_enabled(crate::ext::ExtensionId::ErrorLens);
+                self.ext.set_enabled(crate::ext::ExtensionId::ErrorLens, on);
+                self.save_config();
+                self.status(format!("Error Lens: {}", if on { "On" } else { "Off" }));
+            }
+            "REST Client: Open API Workbench" => {
+                self.ext
+                    .set_enabled(crate::ext::ExtensionId::RestClient, true);
+                self.show_activity(Activity::RestClient);
+                self.ext.active_workbench = Some(crate::ext::WorkbenchView::RestClient);
+            }
+            "REST Client: New HTTP Request" => {
+                self.ext
+                    .set_enabled(crate::ext::ExtensionId::RestClient, true);
+                self.ext.rest.active = crate::ext::rest_client::HttpRequest::default();
+                self.ext.rest.response = None;
+                self.show_activity(Activity::RestClient);
+                self.ext.active_workbench = Some(crate::ext::WorkbenchView::RestClient);
+            }
+            "TODO Tree: Scan Workspace Markers" => {
+                self.ext
+                    .set_enabled(crate::ext::ExtensionId::TodoBookmarks, true);
+                self.ext.todos.tab = crate::ext::todo_bookmarks::TodoPanelTab::Todos;
+                if let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) {
+                    self.ext.todos.request_scan(root, true);
+                }
+                self.show_activity(Activity::Todos);
+            }
+            "Bookmarks: Toggle Bookmark on Current Line" => self.toggle_bookmark_at_cursor(),
+            "Bookmarks: Jump to Next Bookmark" => self.jump_next_bookmark(),
+            "Tasks & Ports: Open Project Tasks" => {
+                self.ext
+                    .set_enabled(crate::ext::ExtensionId::TasksPorts, true);
+                self.ext.tasks.tab = crate::ext::tasks_ports::TasksTab::Tasks;
+                self.show_activity(Activity::Tasks);
+            }
+            "Tasks & Ports: Open Local Listening Ports" => {
+                self.ext
+                    .set_enabled(crate::ext::ExtensionId::TasksPorts, true);
+                self.ext.tasks.tab = crate::ext::tasks_ports::TasksTab::Ports;
+                self.ext.tasks.refresh_ports(true);
+                self.show_activity(Activity::Tasks);
+            }
+            "SQLite: Open Database Explorer" => {
+                self.ext.set_enabled(crate::ext::ExtensionId::Sqlite, true);
+                self.show_activity(Activity::Database);
+                if self.ext.sqlite.active_db.is_some() {
+                    self.ext.active_workbench = Some(crate::ext::WorkbenchView::Sqlite);
+                }
             }
             "JSON: Format Document" => self.format_json(false),
             "JSON: Minify Document" => self.format_json(true),
@@ -2295,6 +2596,40 @@ impl OxideApp {
                         self.show_panel(BottomTab::Problems);
                     }
                     resp.on_hover_text("Problems");
+
+                    let el_on = self.ext.is_enabled(crate::ext::ExtensionId::ErrorLens);
+                    if status_icon_text(
+                        ui,
+                        &theme,
+                        ci::BRACKET_ERROR,
+                        if el_on {
+                            "Error Lens"
+                        } else {
+                            "Error Lens: Off"
+                        },
+                        "Toggle inline Error Lens diagnostics",
+                    )
+                    .clicked()
+                    {
+                        self.ext
+                            .set_enabled(crate::ext::ExtensionId::ErrorLens, !el_on);
+                        self.save_config();
+                    }
+                    if self.ext.is_enabled(crate::ext::ExtensionId::Docker) {
+                        let running = self.ext.docker.running_count();
+                        if running > 0
+                            && status_icon_text(
+                                ui,
+                                &theme,
+                                ci::PACKAGE,
+                                &running.to_string(),
+                                "Running Docker containers (click to open)",
+                            )
+                            .clicked()
+                        {
+                            self.show_activity(Activity::Docker);
+                        }
+                    }
 
                     if !msg.is_empty() {
                         ui.label(egui::RichText::new(msg).color(theme.status_fg).size(12.0));
@@ -3660,6 +3995,36 @@ impl eframe::App for OxideApp {
             action(self);
         }
         self.ensure_style(ctx);
+        let has_user_input = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Ime(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::Touch { .. }
+                )
+            })
+        });
+        if has_user_input {
+            self.last_user_activity = Instant::now();
+        }
+        // Blink while actively editing, then settle into a steady visible caret
+        // after 6s of inactivity so immediate-mode GPU repaints stop while reading.
+        let want_blink = self.last_user_activity.elapsed() < std::time::Duration::from_secs(6);
+        if want_blink != self.cursor_blink_enabled {
+            self.cursor_blink_enabled = want_blink;
+            ctx.style_mut(|s| {
+                s.visuals.text_cursor.blink = want_blink;
+                s.visuals.text_cursor.on_duration = 0.55;
+                s.visuals.text_cursor.off_duration = 0.55;
+            });
+        }
         if !self.entered {
             // GPU setup takes a while; the entrance starts when it can be seen.
             self.entered = true;
@@ -3696,10 +4061,16 @@ impl eframe::App for OxideApp {
             self.agent.ui.custom_dialog = None;
             self.agent.ui.settings_open = false;
             self.agent.ui.log_open = false;
+            if !ctx.wants_keyboard_input() {
+                self.ext.active_workbench = None;
+            }
         }
         self.handle_shortcuts(ctx);
         self.terminal.poll();
         self.pty.poll_events();
+        if let Some(toast) = self.ext.poll() {
+            self.status(toast);
+        }
         if let Some(rx) = &self.search_rx {
             if let Ok((gen, res)) = rx.try_recv() {
                 self.search_running = false;
@@ -3734,6 +4105,13 @@ impl eframe::App for OxideApp {
                 }
             }
         }
+        let (focused, minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.focused.unwrap_or(true), vp.minimized.unwrap_or(false))
+        });
+        let regained_focus = focused && !self.window_focused;
+        self.window_focused = focused;
+
         // Local timeline idle auto-snapshot (after 15s pause in typing).
         if let Some(last) = self.last_edit_at {
             if last.elapsed() >= std::time::Duration::from_secs(15) {
@@ -3753,19 +4131,35 @@ impl eframe::App for OxideApp {
                     }
                 }
                 self.last_edit_at = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            } else if !minimized {
+                let remaining = std::time::Duration::from_secs(15).saturating_sub(last.elapsed());
+                ctx.request_repaint_after(remaining.max(std::time::Duration::from_millis(250)));
             }
         }
-        // Git: refresh status on a timer and after the worker finishes.
-        if self.workspace.is_some() {
-            if self.git_refresh.elapsed() > std::time::Duration::from_secs(2) {
+        // Git: refresh status on a calm cadence while the window is active,
+        // immediately on focus regain (in case git ran externally), and pause
+        // completely while unfocused or minimized so laptops idle at ~0% CPU.
+        if self.workspace.is_some() && focused && !minimized {
+            const GIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6);
+            if regained_focus || self.git_refresh.elapsed() >= GIT_POLL_INTERVAL {
                 if let Some(ws) = &self.workspace {
                     self.git.request_status(ws.root.clone());
                 }
+                if regained_focus {
+                    if let (Some(active), Some(snap)) = (&self.active, &self.git.snapshot) {
+                        if let Ok(rel) = active.strip_prefix(&snap.root) {
+                            let root = snap.root.clone();
+                            let rel = rel.to_path_buf();
+                            if self.git_index_pending.insert(active.clone()) {
+                                self.git.request_index(&root, rel);
+                            }
+                        }
+                    }
+                }
                 self.git_refresh = std::time::Instant::now();
             }
-            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            let next_poll = GIT_POLL_INTERVAL.saturating_sub(self.git_refresh.elapsed());
+            ctx.request_repaint_after(next_poll.max(std::time::Duration::from_secs(1)));
         }
         while let Some(res) = self.git.poll() {
             match res {
@@ -3798,12 +4192,16 @@ impl eframe::App for OxideApp {
                 }
                 crate::git::GitResult::Snapshot(s) => match *s {
                     Ok(snap) => {
+                        let changed = self.git.snapshot.as_deref() != Some(&snap);
                         self.git.last_error = None;
                         self.git_branch = Some(snap.branch.clone());
                         if let Some(active) = self.active.clone() {
-                            if let Ok(rel) = active.strip_prefix(&snap.root) {
-                                if self.git_index_pending.insert(active.clone()) {
-                                    self.git.request_index(&snap.root, rel.to_path_buf());
+                            if changed || !self.git_index.contains_key(&active) {
+                                if let Ok(rel) = active.strip_prefix(&snap.root) {
+                                    let rel = rel.to_path_buf();
+                                    if self.git_index_pending.insert(active) {
+                                        self.git.request_index(&snap.root, rel);
+                                    }
                                 }
                             }
                         }
@@ -3832,6 +4230,11 @@ impl eframe::App for OxideApp {
                         ));
                         self.output_lines
                             .extend(message.lines().map(|l| format!("      {l}")));
+                        const MAX_OUTPUT_LINES: usize = 2_000;
+                        if self.output_lines.len() > MAX_OUTPUT_LINES {
+                            let excess = self.output_lines.len() - MAX_OUTPUT_LINES;
+                            self.output_lines.drain(..excess);
+                        }
                     }
                     if !ok {
                         let first = message.lines().next().unwrap_or_default();
@@ -3911,6 +4314,15 @@ impl eframe::App for OxideApp {
                     if let Some(ws) = &self.workspace {
                         self.git.request_status(ws.root.clone());
                     }
+                    if let (Some(active), Some(snap)) = (&self.active, &self.git.snapshot) {
+                        if let Ok(rel) = active.strip_prefix(&snap.root) {
+                            let root = snap.root.clone();
+                            let rel = rel.to_path_buf();
+                            if self.git_index_pending.insert(active.clone()) {
+                                self.git.request_index(&root, rel);
+                            }
+                        }
+                    }
                 }
                 crate::git::GitResult::Diff { diff, .. } => {
                     self.git_diff = diff.ok();
@@ -3919,7 +4331,26 @@ impl eframe::App for OxideApp {
                 crate::git::GitResult::Refs(_) => {}
                 crate::git::GitResult::Index { path, text } => {
                     self.git_index_pending.remove(&path);
-                    self.git_index.insert(path, text);
+                    let unchanged = self
+                        .git_index
+                        .get(&path)
+                        .is_some_and(|existing| existing.as_deref() == text.as_deref());
+                    if !unchanged {
+                        const MAX_GIT_INDEX_ENTRIES: usize = 32;
+                        if self.git_index.len() >= MAX_GIT_INDEX_ENTRIES
+                            && !self.git_index.contains_key(&path)
+                        {
+                            if let Some(evict) = self
+                                .git_index
+                                .keys()
+                                .find(|k| self.active.as_ref() != Some(*k))
+                                .cloned()
+                            {
+                                self.git_index.remove(&evict);
+                            }
+                        }
+                        self.git_index.insert(path, text.map(Arc::<str>::from));
+                    }
                 }
             }
         }
@@ -3943,7 +4374,12 @@ impl eframe::App for OxideApp {
                     .gutter_source
                     .as_ref()
                     .is_some_and(|(path, base, revision)| {
-                        path == active && base.as_ref() == baseline && *revision == buf.revision()
+                        let same_base = match (base.as_ref(), baseline) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        path == active && same_base && *revision == buf.revision()
                     })
                 {
                     self.gutter_marks = baseline.map(|base| {
@@ -3975,7 +4411,7 @@ impl eframe::App for OxideApp {
             self.lsp_diagnostics_seen = self.lsp.diagnostics_version;
             self.merge_diagnostics();
         }
-        {
+        if self.lsp.has_open_docs() {
             let open: std::collections::HashSet<&Path> =
                 self.tabs.iter().map(PathBuf::as_path).collect();
             self.lsp.retain_open(&open);
@@ -4071,8 +4507,9 @@ impl eframe::App for OxideApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
 
-        if self.terminal.is_busy() || self.diag_busy || self.agent.is_busy() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        if !minimized && (self.terminal.is_busy() || self.diag_busy || self.agent.is_busy()) {
+            let delay = if focused { 100 } else { 250 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(delay));
         }
     }
 }

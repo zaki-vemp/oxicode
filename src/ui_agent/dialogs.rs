@@ -29,10 +29,10 @@ pub fn show_dialogs(app: &mut OxideApp, ctx: &egui::Context) {
 fn apply_dialog_input_visuals(ui: &mut egui::Ui, theme: &Theme) {
     ui_menu::dialog_input_style(ui, theme);
     let v = &mut ui.style_mut().visuals;
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, theme.text);
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme.text);
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, theme.text);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, theme.text);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, theme.text);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, theme.text);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, theme.text);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, theme.text);
 }
 
 fn custom_context_dialog(app: &mut OxideApp, ctx: &egui::Context, theme: &Theme) {

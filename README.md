@@ -113,11 +113,21 @@ More previews — Image/SVG, DOCX text extraction, video poster, Classic workspa
 - **Classic**: edge-to-edge VS Code inspired workbench.
 - Switch anytime via the bottom-right dock pill, **View → Layout**, Settings, or `OXIDE_LAYOUT=horizon|studio|classic`.
 
-### Source Control, GitLens Details & Diff View
+### Source Control, GitLens Supercharged & Diff View
 - Real Git status, stage/unstage, commit (including commit all, amend, commit & push/sync, undo last commit), discard confirmation, branch create/switch/rename/delete, merge/rebase, stash create/apply/pop/drop, tags, remotes, fetch/pull/push/sync, publish, PR helpers, and open-on-web actions via the Git CLI.
 - **Curved-lane commit history graph** with expandable commit file changes and read-only diffs right in the Timeline and SCM Graph.
 - **Side-by-side and inline diff viewer** with word-level change highlights, syntax coloring on both sides, unchanged-region folding, overview ruler, and per-hunk actions — shared across Git diffs and local "diff vs saved".
-- **Async GitLens-style inline blame** and a **Commit / PR details modal** with branch indicator, gutter decorations, and 2-second async status refresh.
+- **GitLens Supercharged**: dedicated GitLens workbench (Current Line Blame card, **Line History**, **File History**, **Branches**, **Stashes with file peek**, **Tags**, **Remotes**, **Contributors leaderboard**, **Commit Search** including `-S` code pickaxe, and **Compare Any Two Refs**), plus toggleable **Inline Blame**, **Gutter Blame Annotations**, and a **Gutter Age Heatmap** strip.
+
+### Built-In Native Extensions Suite & Extensions Hub
+Toggle, search, open, and configure 7 first-class native Rust extensions from the redesigned **Extensions Hub** (`Ctrl+Shift+X`), surfaced cleanly across **Horizon**, **Studio**, and **Classic** layouts alongside VSIX theme/snippet imports:
+- **GitLens Supercharged**: full Git inspection, blame gutter, age heatmap, stash file peek, contributor stats, commit search, and ref diffing.
+- **Docker & Containers**: manage `docker` / `podman` containers with live CPU/memory stats, clickable port mappings, Start/Stop/Restart/Remove, **interactive shell attach in the integrated PTY terminal**, searchable **Container Logs**, **Structured Resource Inspect**, **Compose stacks**, **Images** (Pull/Quick-Run/Prune), **Volumes**, and **Networks**.
+- **Error Lens**: renders LSP and compiler diagnostics inline at the end of offending lines with soft row tints, severity filters, `source(code)` hover details, and click-to-copy.
+- **REST API Client**: visual Thunder Client-style HTTP request builder (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`), query params, headers, Bearer/Basic/API-Key auth, JSON/raw/form body with prettifier, formatted response inspector, saved collections, history, `.http`/`.rest` file discovery, and **Copy as cURL**.
+- **TODO Tree & Code Bookmarks**: gitignore-aware workspace scanner for `TODO`, `FIXME`, `BUG`, `HACK`, `NOTE`, and `OPTIMIZE` comments with tag-pill filtering and File/Tag grouping, plus persistent line bookmarks (`Ctrl+Alt+K`) with gutter ribbons and custom notes.
+- **Project Tasks & Local Ports**: auto-discovers runnable targets from `Cargo.toml`, `package.json` (`pnpm`/`yarn`/`bun`/`npm`), `Makefile`, `Justfile`, and `docker-compose.yml` for 1-click terminal execution, paired with a live listening TCP ports monitor (copy/open URL, test in REST Client, or stop PID).
+- **SQLite Explorer**: auto-discovers `.db`/`.sqlite`/`.sqlite3` databases, inspects tables/views/columns/row counts, runs SQL queries (`Ctrl+Enter`) in a Center Data Grid Workbench with read-only mode and CSV copy.
 
 ### Surgical Timespan Un-Patch & Local Edit History
 - Persistent content-addressed **local edit timeline** (save & idle snapshots, up to 2,000 entries) so you can roll back edits even without Git commits.
@@ -133,7 +143,7 @@ More previews — Image/SVG, DOCX text extraction, video poster, Classic workspa
 - Cargo check, clippy, build, test, run, rustfmt, compiler diagnostics, and Rust project scaffolding. *(Rust and Git tooling must be installed separately.)*
 - Save/discard/cancel prompts when closing dirty tabs, switching workspaces, or quitting; closed buffers release their cached contents.
 
-### 20 Built-In Themes & Local Extensions
+### 20 Built-In Themes & Local VSIX Extensions
 - **9 Oxide palettes**: Oxide Carbon, Alabaster, Blueprint, Ember, Tide, Grove, Noir, Paper, and Frost.
 - **6 official VS Code themes** from upstream: Dark Modern, Light Modern, Dark+, Light+, Dark High Contrast, and Light High Contrast (see [theme provenance](src/assets/vscode-themes/SOURCE.md)).
 - **5 classic palettes**: Tokyo Night, Catppuccin Mocha, Monokai, Solarized Dark, and Solarized Light.

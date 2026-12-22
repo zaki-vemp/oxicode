@@ -768,23 +768,35 @@ pub fn install_fonts(ctx: &egui::Context) {
     #[cfg(target_os = "windows")]
     const BOLD_FONTS: &[&str] = &["C:\\Windows\\Fonts\\segoeuib.ttf"];
 
-    let load = |fonts: &mut egui::FontDefinitions, paths: &[&str]| -> Vec<String> {
-        let mut names = Vec::new();
+    // Load only the first available font per role so multi-MB system font
+    // collections (e.g. macOS SFNS.ttf + Helvetica.ttc, or 3 Linux families)
+    // are not duplicated into FontDefinitions and ab_glyph simultaneously.
+    let load_first = |fonts: &mut egui::FontDefinitions,
+                      paths: &[&str],
+                      skip_equal_to: Option<&str>|
+     -> Vec<String> {
+        let skip_bytes = skip_equal_to.and_then(|k| fonts.font_data.get(k).map(|d| d.font.clone()));
         for path in paths {
             if let Ok(bytes) = std::fs::read(path) {
+                if let Some(ref existing) = skip_bytes {
+                    if existing.as_ref() == bytes.as_slice() {
+                        continue;
+                    }
+                }
                 let name = format!("file:{path}");
                 fonts
                     .font_data
                     .insert(name.clone(), egui::FontData::from_owned(bytes).into());
-                names.push(name);
+                return vec![name];
             }
         }
-        names
+        Vec::new()
     };
 
-    let ui_fonts = load(&mut fonts, UI_FONTS);
-    let mono_fonts = load(&mut fonts, MONO_FONTS);
-    let bold_fonts = load(&mut fonts, BOLD_FONTS);
+    let ui_fonts = load_first(&mut fonts, UI_FONTS, None);
+    let mono_fonts = load_first(&mut fonts, MONO_FONTS, None);
+    // Skip any bold font path that aliases the exact same variable font bytes as the regular UI font.
+    let bold_fonts = load_first(&mut fonts, BOLD_FONTS, ui_fonts.first().map(String::as_str));
 
     let insert_front = |family: &mut Vec<String>, names: &[String]| {
         for (i, n) in names.iter().enumerate() {
@@ -804,14 +816,7 @@ pub fn install_fonts(ctx: &egui::Context) {
             .iter()
             .cloned(),
     );
-    // Some distributions alias Ubuntu Regular and Bold to the same
-    // variable font. egui renders both at its default weight.
-    let mut scm_bold = bold.clone();
-    if let (Some(first), Some(regular)) = (scm_bold.first(), ui_fonts.first()) {
-        if scm_bold.len() > 1 && fonts.font_data[first].font == fonts.font_data[regular].font {
-            scm_bold.remove(0);
-        }
-    }
+    let scm_bold = bold.clone();
     fonts
         .families
         .insert(egui::FontFamily::Name("scm-bold".into()), scm_bold);

@@ -13,6 +13,7 @@ mod diagnostics;
 mod diff;
 mod diff_view;
 mod editor_find;
+mod ext;
 mod extensions;
 mod git;
 mod git_menu;

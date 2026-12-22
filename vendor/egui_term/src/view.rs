@@ -247,118 +247,122 @@ impl<'a> TerminalView<'a> {
             global_bg,
         ))];
 
-        for indexed in &content.cells {
-            let flags = indexed.cell.flags;
-            let is_wide_char_spacer =
-                flags.contains(cell::Flags::WIDE_CHAR_SPACER);
-            if is_wide_char_spacer {
-                continue;
-            }
+        let font_id = self.font.font_type();
+        let is_app_cursor_mode =
+            content.terminal_mode.contains(TermMode::APP_CURSOR);
 
-            let is_app_cursor_mode =
-                content.terminal_mode.contains(TermMode::APP_CURSOR);
-            let is_wide_char = flags.contains(cell::Flags::WIDE_CHAR);
-            let is_inverse = flags.contains(cell::Flags::INVERSE);
-            let is_dim =
-                flags.intersects(cell::Flags::DIM | cell::Flags::DIM_BOLD);
-            let is_selected = content
-                .selectable_range
-                .is_some_and(|r| r.contains(indexed.point));
-            let is_hovered_hyperling =
-                content.hovered_hyperlink.as_ref().is_some_and(|r| {
-                    r.contains(&indexed.point)
-                        && r.contains(&state.current_mouse_position_on_grid)
-                });
+        painter.fonts(|fonts| {
+            for indexed in &content.cells {
+                let flags = indexed.cell.flags;
+                let is_wide_char_spacer =
+                    flags.contains(cell::Flags::WIDE_CHAR_SPACER);
+                if is_wide_char_spacer {
+                    continue;
+                }
 
-            // Most cells in an idle terminal are blank. Skip color parsing
-            // and shape creation unless the cell has something to paint.
-            if matches!(indexed.c, ' ' | '\t')
-                && indexed.bg == Color::Named(NamedColor::Background)
-                && !is_selected && !is_inverse && !is_hovered_hyperling
-                && content.cursor_point != indexed.point
-            {
-                continue;
-            }
+                let is_wide_char = flags.contains(cell::Flags::WIDE_CHAR);
+                let is_inverse = flags.contains(cell::Flags::INVERSE);
+                let is_dim =
+                    flags.intersects(cell::Flags::DIM | cell::Flags::DIM_BOLD);
+                let is_selected = content
+                    .selectable_range
+                    .is_some_and(|r| r.contains(indexed.point));
+                let is_hovered_hyperling =
+                    content.hovered_hyperlink.as_ref().is_some_and(|r| {
+                        r.contains(&indexed.point)
+                            && r.contains(&state.current_mouse_position_on_grid)
+                    });
 
-            let x = layout_min.x + (cell_width * indexed.point.column.0 as f32);
-            let line_num =
-                indexed.point.line.0 + content.display_offset as i32;
-            let y = layout_min.y + (cell_height * line_num as f32);
-
-            let mut fg = self.theme.get_color(indexed.fg);
-            let mut bg = self.theme.get_color(indexed.bg);
-            let cell_width = if is_wide_char {
-                cell_width * 2.0
-            } else {
-                cell_width
-            };
-
-            if is_dim {
-                fg = fg.linear_multiply(0.7);
-            }
-
-            if is_inverse || is_selected {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-
-            if global_bg != bg {
-                shapes.push(Shape::Rect(RectShape::filled(
-                    Rect::from_min_size(
-                        Pos2::new(x, y),
-                        // + 1.0 is to fill grid border
-                        Vec2::new(cell_width + 1., cell_height + 1.),
-                    ),
-                    CornerRadius::ZERO,
-                    bg,
-                )));
-            }
-
-            // Handle hovered hyperlink underline
-            if is_hovered_hyperling {
-                let underline_height = y + cell_height;
-                shapes.push(Shape::LineSegment {
-                    points: [
-                        Pos2::new(x, underline_height),
-                        Pos2::new(x + cell_width, underline_height),
-                    ],
-                    stroke: Stroke::new(cell_height * 0.15, fg).into(),
-                });
-            }
-
-            // Handle cursor rendering
-            if content.cursor_point == indexed.point {
-                let cursor_color = self.theme.get_color(content.cursor.fg);
-                shapes.push(Shape::Rect(RectShape::filled(
-                    Rect::from_min_size(
-                        Pos2::new(x, y),
-                        Vec2::new(cell_width, cell_height),
-                    ),
-                    CornerRadius::default(),
-                    cursor_color,
-                )));
-            }
-
-            // Draw text content
-            if indexed.c != ' ' && indexed.c != '\t' {
-                if content.cursor_point == indexed.point
-                    && is_app_cursor_mode
+                // Most cells in an idle terminal are blank. Skip color parsing
+                // and shape creation unless the cell has something to paint.
+                if matches!(indexed.c, ' ' | '\t')
+                    && indexed.bg == Color::Named(NamedColor::Background)
+                    && !is_selected && !is_inverse && !is_hovered_hyperling
+                    && content.cursor_point != indexed.point
                 {
+                    continue;
+                }
+
+                let x = layout_min.x + (cell_width * indexed.point.column.0 as f32);
+                let line_num =
+                    indexed.point.line.0 + content.display_offset as i32;
+                let y = layout_min.y + (cell_height * line_num as f32);
+
+                let mut fg = self.theme.get_color(indexed.fg);
+                let mut bg = self.theme.get_color(indexed.bg);
+                let cell_width = if is_wide_char {
+                    cell_width * 2.0
+                } else {
+                    cell_width
+                };
+
+                if is_dim {
+                    fg = fg.linear_multiply(0.7);
+                }
+
+                if is_inverse || is_selected {
                     std::mem::swap(&mut fg, &mut bg);
                 }
 
-                shapes.push(Shape::text(
-                    &painter.fonts(|c| c.clone()),
-                    Pos2 {
-                        x: x + (cell_width / 2.0),
-                        y,
-                    },
-                    Align2::CENTER_TOP,
-                    indexed.c,
-                    self.font.font_type(),
-                    fg,
-                ));
+                if global_bg != bg {
+                    shapes.push(Shape::Rect(RectShape::filled(
+                        Rect::from_min_size(
+                            Pos2::new(x, y),
+                            // + 1.0 is to fill grid border
+                            Vec2::new(cell_width + 1., cell_height + 1.),
+                        ),
+                        CornerRadius::ZERO,
+                        bg,
+                    )));
+                }
+
+                // Handle hovered hyperlink underline
+                if is_hovered_hyperling {
+                    let underline_height = y + cell_height;
+                    shapes.push(Shape::LineSegment {
+                        points: [
+                            Pos2::new(x, underline_height),
+                            Pos2::new(x + cell_width, underline_height),
+                        ],
+                        stroke: Stroke::new(cell_height * 0.15, fg).into(),
+                    });
+                }
+
+                // Handle cursor rendering
+                if content.cursor_point == indexed.point {
+                    let cursor_color = self.theme.get_color(content.cursor.fg);
+                    shapes.push(Shape::Rect(RectShape::filled(
+                        Rect::from_min_size(
+                            Pos2::new(x, y),
+                            Vec2::new(cell_width, cell_height),
+                        ),
+                        CornerRadius::default(),
+                        cursor_color,
+                    )));
+                }
+
+                // Draw text content
+                if indexed.c != ' ' && indexed.c != '\t' {
+                    if content.cursor_point == indexed.point
+                        && is_app_cursor_mode
+                    {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+
+                    shapes.push(Shape::text(
+                        fonts,
+                        Pos2 {
+                            x: x + (cell_width / 2.0),
+                            y,
+                        },
+                        Align2::CENTER_TOP,
+                        indexed.c,
+                        font_id.clone(),
+                        fg,
+                    ));
+                }
             }
-        }
+        });
 
         painter.extend(shapes);
     }

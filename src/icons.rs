@@ -131,6 +131,56 @@ pub mod ci {
     pub const SPARKLE_FILLED: char = '\u{ec21}';
     pub const STOP_CIRCLE: char = '\u{eba5}';
     pub const TOOLS: char = '\u{eb6d}';
+    pub const ARCHIVE: char = '\u{ea98}';
+    pub const BEAKER: char = '\u{ea79}';
+    pub const BOOKMARK: char = '\u{eaa5}';
+    pub const BRACKET_ERROR: char = '\u{ebe6}';
+    pub const BROADCAST: char = '\u{eaa9}';
+    pub const BUG: char = '\u{eaaf}';
+    pub const CHECKLIST: char = '\u{eab3}';
+    pub const CHIP: char = '\u{ec19}';
+    pub const CLOUD: char = '\u{ebaa}';
+    pub const COMPASS: char = '\u{ebd5}';
+    pub const DASHBOARD: char = '\u{eacd}';
+    pub const DATABASE: char = '\u{eace}';
+    pub const DEBUG_PAUSE: char = '\u{ead1}';
+    pub const DEBUG_RESTART: char = '\u{ead2}';
+    pub const EXPORT: char = '\u{ebac}';
+    pub const EYE: char = '\u{ea70}';
+    pub const EYE_CLOSED: char = '\u{eae7}';
+    pub const FLAME: char = '\u{eaf2}';
+    pub const GIT_MERGE: char = '\u{eafe}';
+    pub const GIT_STASH: char = '\u{ec6d}';
+    pub const GLOBE: char = '\u{eb01}';
+    pub const GRAPH: char = '\u{eb03}';
+    pub const INSPECT: char = '\u{eb0c}';
+    pub const KEY: char = '\u{eb11}';
+    pub const LAYERS: char = '\u{ebd2}';
+    pub const LINK: char = '\u{eb15}';
+    pub const NOTE: char = '\u{eb26}';
+    pub const OPEN_PREVIEW: char = '\u{eb28}';
+    pub const ORGANIZATION: char = '\u{ea7e}';
+    pub const OUTPUT: char = '\u{eb9d}';
+    pub const PACKAGE: char = '\u{eb29}';
+    pub const PERSON: char = '\u{ea67}';
+    pub const PULSE: char = '\u{eb33}';
+    pub const RADIO_TOWER: char = '\u{eb39}';
+    pub const REMOTE: char = '\u{eb3a}';
+    pub const ROCKET: char = '\u{eb45}';
+    pub const RUN_ALL: char = '\u{eb9e}';
+    pub const SAVE: char = '\u{eb4b}';
+    pub const SERVER: char = '\u{eb50}';
+    pub const SERVER_ENVIRONMENT: char = '\u{ebc1}';
+    pub const SERVER_PROCESS: char = '\u{ebc2}';
+    pub const STAR_EMPTY: char = '\u{ea6a}';
+    pub const STAR_FULL: char = '\u{eb59}';
+    pub const TABLE: char = '\u{ebb7}';
+    pub const TAG: char = '\u{ea66}';
+    pub const TASKLIST: char = '\u{eb67}';
+    pub const TELESCOPE: char = '\u{eb69}';
+    pub const VM: char = '\u{ea7a}';
+    pub const WATCH: char = '\u{eb7c}';
+    pub const ZAP: char = '\u{eb80}';
 }
 
 /// Draw crisp vector GitLens toolbar glyphs matching the editor title bar:
@@ -139,7 +189,7 @@ pub mod ci {
 /// - `next_rev`: `-○→` (Open Next Revision)
 /// - `gitlens_mark`: circle with branch node inside (Toggle Inline Blame / GitLens)
 pub fn paint_prev_rev(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.35, color);
+    let s = Stroke::new(1.35_f32, color);
     let c = egui::pos2(center.x + 1.5, center.y);
     let r = 3.2;
     p.circle_stroke(c, r, s);
@@ -168,7 +218,7 @@ pub fn paint_prev_rev(p: &egui::Painter, center: Pos2, color: Color32) {
 }
 
 pub fn paint_commit_info(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.35, color);
+    let s = Stroke::new(1.35_f32, color);
     let r = 3.2;
     p.circle_stroke(center, r, s);
     p.line_segment(
@@ -188,7 +238,7 @@ pub fn paint_commit_info(p: &egui::Painter, center: Pos2, color: Color32) {
 }
 
 pub fn paint_next_rev(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.35, color);
+    let s = Stroke::new(1.35_f32, color);
     let c = egui::pos2(center.x - 1.5, center.y);
     let r = 3.2;
     p.circle_stroke(c, r, s);
@@ -217,7 +267,7 @@ pub fn paint_next_rev(p: &egui::Painter, center: Pos2, color: Color32) {
 }
 
 pub fn paint_gitlens(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.25, color);
+    let s = Stroke::new(1.25_f32, color);
     p.circle_stroke(center, 6.8, s);
     let top = egui::pos2(center.x - 1.8, center.y - 3.2);
     let bot = egui::pos2(center.x - 1.8, center.y + 3.2);
@@ -230,7 +280,7 @@ pub fn paint_gitlens(p: &egui::Painter, center: Pos2, color: Color32) {
 }
 
 pub fn paint_fork_compare(p: &egui::Painter, center: Pos2, color: Color32) {
-    let s = Stroke::new(1.25, color);
+    let s = Stroke::new(1.25_f32, color);
     let l = egui::pos2(center.x - 3.6, center.y - 4.0);
     let r = egui::pos2(center.x + 3.6, center.y - 4.0);
     let b = egui::pos2(center.x, center.y + 4.2);

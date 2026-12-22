@@ -148,7 +148,19 @@ impl LocalHistory {
         if !is_trackable(text) {
             return;
         }
-        self.baselines.insert(norm_rel(rel), text.to_owned());
+        let key = norm_rel(rel);
+        if self.baselines.len() >= 32 && !self.baselines.contains_key(&key) {
+            // Evict one arbitrary stale baseline to keep RAM strictly bounded.
+            if let Some(old_key) = self.baselines.keys().next().cloned() {
+                self.baselines.remove(&old_key);
+            }
+        }
+        self.baselines.insert(key, text.to_owned());
+    }
+
+    /// Drop an in-memory baseline when a clean tab closes.
+    pub fn forget_baseline(&mut self, rel: &Path) {
+        self.baselines.remove(&norm_rel(rel));
     }
 
     /// Record an edit to `rel` if its content differs from the last baseline.
@@ -164,6 +176,11 @@ impl LocalHistory {
         }
         let Some(before_text) = prev else {
             // First time seeing this file: establish baseline only.
+            if self.baselines.len() >= 32 {
+                if let Some(old_key) = self.baselines.keys().next().cloned() {
+                    self.baselines.remove(&old_key);
+                }
+            }
             self.baselines.insert(key, new_text.to_owned());
             return false;
         };
@@ -354,6 +371,11 @@ impl LocalHistory {
                 suffix += 1;
                 key = format!("{base}_{suffix}");
             }
+            if self.mem_blobs.len() >= 64 {
+                if let Some(old) = self.mem_blobs.keys().next().cloned() {
+                    self.mem_blobs.remove(&old);
+                }
+            }
             self.mem_blobs.insert(key.clone(), text.to_owned());
             Ok(key)
         }
@@ -521,5 +543,26 @@ mod tests {
         assert_eq!(files[0].1.as_deref(), Some("before\n"));
         assert!(reloaded.latest_rollback().is_none());
         let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn forget_baseline_and_cache_bounds_stay_capped() {
+        let mut h = LocalHistory::in_memory();
+        h.note_baseline(Path::new("src/a.rs"), "v0\n");
+        assert_eq!(h.baselines.len(), 1);
+        h.forget_baseline(Path::new("src/a.rs"));
+        assert!(h.baselines.is_empty());
+
+        for i in 0..80 {
+            let path = format!("src/file_{i}.rs");
+            h.note_baseline(Path::new(&path), &format!("initial_{i}\n"));
+            let _ = h.record_edit(
+                Path::new(&path),
+                &format!("edited_{i}\n"),
+                SnapshotKind::Save,
+            );
+        }
+        assert!(h.baselines.len() <= 32);
+        assert!(h.mem_blobs.len() <= 64);
     }
 }

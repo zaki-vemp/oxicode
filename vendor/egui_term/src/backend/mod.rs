@@ -136,12 +136,15 @@ impl From<TerminalSize> for WindowSize {
 pub struct TerminalBackend {
     id: u64,
     pty_id: u32,
-    url_regex: RegexSearch,
+    url_regex: Option<RegexSearch>,
     term: Arc<FairMutex<Term<EventProxy>>>,
     size: TerminalSize,
     notifier: Notifier,
     last_content: RenderableContent,
+    dirty: Arc<std::sync::atomic::AtomicBool>,
 }
+
+const URL_REGEX_PATTERN: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#;
 
 impl TerminalBackend {
     pub fn new(
@@ -160,7 +163,10 @@ impl TerminalBackend {
             working_directory: settings.working_directory,
             ..tty::Options::default()
         };
-        let config = term::Config::default();
+        let config = term::Config {
+            scrolling_history: 3_000,
+            ..term::Config::default()
+        };
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
         #[cfg(not(windows))]
@@ -184,18 +190,18 @@ impl TerminalBackend {
             EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
         let notifier = Notifier(pty_event_loop.channel());
         let pty_notifier = Notifier(pty_event_loop.channel());
-        let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
+        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let dirty_thread = Arc::clone(&dirty);
         let _pty_event_loop_thread = pty_event_loop.spawn();
         let _pty_event_subscription = std::thread::Builder::new()
             .name(format!("pty_event_subscription_{}", id))
-            .spawn(move || loop {
-                if let Ok(event) = event_receiver.recv() {
-                    pty_event_proxy_sender
-                        .send((id, event.clone()))
-                        .unwrap_or_else(|_| {
-                            panic!("pty_event_subscription_{}: sending PtyEvent is failed", id)
-                        });
-                    app_context.clone().request_repaint();
+            .spawn(move || {
+                while let Ok(event) = event_receiver.recv() {
+                    dirty_thread.store(true, std::sync::atomic::Ordering::Release);
+                    if pty_event_proxy_sender.send((id, event.clone())).is_err() {
+                        break;
+                    }
+                    app_context.request_repaint();
                     match event {
                         Event::Exit => break,
                         Event::PtyWrite(pty) => pty_notifier.notify(pty.into_bytes()),
@@ -207,33 +213,47 @@ impl TerminalBackend {
         Ok(Self {
             id,
             pty_id,
-            url_regex,
-            term: term.clone(),
+            url_regex: None,
+            term,
             size: terminal_size,
             notifier,
             last_content: initial_content,
+            dirty,
         })
     }
 
     pub fn process_command(&mut self, cmd: BackendCommand) {
+        if let BackendCommand::Resize(layout_size, font_size) = cmd {
+            if layout_size == self.size.layout_size
+                && font_size.width as u16 == self.size.cell_width
+                && font_size.height as u16 == self.size.cell_height
+            {
+                return;
+            }
+        }
         let term = self.term.clone();
         let mut term = term.lock();
         match cmd {
             BackendCommand::Write(input) => {
                 self.write(input);
                 term.scroll_display(Scroll::Bottom);
+                self.dirty.store(true, std::sync::atomic::Ordering::Release);
             },
             BackendCommand::Scroll(delta) => {
                 self.scroll(&mut term, delta);
+                self.dirty.store(true, std::sync::atomic::Ordering::Release);
             },
             BackendCommand::Resize(layout_size, font_size) => {
                 self.resize(&mut term, layout_size, font_size);
+                self.dirty.store(true, std::sync::atomic::Ordering::Release);
             },
             BackendCommand::SelectStart(selection_type, x, y) => {
                 self.start_selection(&mut term, selection_type, x, y);
+                self.dirty.store(true, std::sync::atomic::Ordering::Release);
             },
             BackendCommand::SelectUpdate(x, y) => {
                 self.update_selection(&mut term, x, y);
+                self.dirty.store(true, std::sync::atomic::Ordering::Release);
             },
             BackendCommand::ProcessLink(link_action, point) => {
                 self.process_link_action(&term, link_action, point);
@@ -273,9 +293,11 @@ impl TerminalBackend {
     }
 
     pub fn sync(&mut self) -> &RenderableContent {
-        let term = self.term.clone();
-        let mut terminal = term.lock();
-        self.last_content.update(&mut terminal, self.size);
+        if self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let term = self.term.clone();
+            let mut terminal = term.lock();
+            self.last_content.update(&mut terminal, self.size);
+        }
         self.last_content()
     }
 
@@ -299,11 +321,12 @@ impl TerminalBackend {
     ) {
         match link_action {
             LinkAction::Hover => {
-                self.last_content.hovered_hyperlink = self.regex_match_at(
-                    terminal,
-                    point,
-                    &mut self.url_regex.clone(),
-                );
+                let regex = self.url_regex.get_or_insert_with(|| {
+                    RegexSearch::new(URL_REGEX_PATTERN).unwrap()
+                });
+                let matched = visible_regex_match_iter(terminal, regex)
+                    .find(|rm| rm.contains(&point));
+                self.last_content.hovered_hyperlink = matched;
                 // A wrapped URL may extend beyond the visible rows.
                 self.last_content.hovered_url = self.last_content.hovered_hyperlink
                     .as_ref().map(|range| terminal.bounds_to_string(*range.start(), *range.end()));
@@ -510,19 +533,6 @@ impl TerminalBackend {
                 terminal.grid_mut().scroll_display(scroll);
             }
         }
-    }
-
-    /// Based on alacritty/src/display/hint.rs > regex_match_at
-    /// Retrieve the match, if the specified point is inside the content matching the regex.
-    fn regex_match_at(
-        &self,
-        terminal: &Term<EventProxy>,
-        point: Point,
-        regex: &mut RegexSearch,
-    ) -> Option<Match> {
-        let x = visible_regex_match_iter(terminal, regex)
-            .find(|rm| rm.contains(&point));
-        x
     }
 }
 

@@ -164,6 +164,38 @@ const MENUS: &[(&str, &[Entry])] = &[
             key("Extensions", SHIFT, Key::X, |a| {
                 a.show_activity(Activity::Extensions)
             }),
+            item("GitLens Supercharged", |a| {
+                a.ext.set_enabled(crate::ext::ExtensionId::GitLens, true);
+                a.show_activity(Activity::GitLens);
+            }),
+            item("Docker & Containers", |a| {
+                a.ext.set_enabled(crate::ext::ExtensionId::Docker, true);
+                a.show_activity(Activity::Docker);
+            }),
+            item("REST API Client", |a| {
+                a.ext.set_enabled(crate::ext::ExtensionId::RestClient, true);
+                a.show_activity(Activity::RestClient);
+                a.ext.active_workbench = Some(crate::ext::WorkbenchView::RestClient);
+            }),
+            item("TODOs & Bookmarks", |a| {
+                a.ext
+                    .set_enabled(crate::ext::ExtensionId::TodoBookmarks, true);
+                a.show_activity(Activity::Todos);
+            }),
+            item("Tasks & Local Ports", |a| {
+                a.ext.set_enabled(crate::ext::ExtensionId::TasksPorts, true);
+                a.show_activity(Activity::Tasks);
+            }),
+            item("SQLite Explorer", |a| {
+                a.ext.set_enabled(crate::ext::ExtensionId::Sqlite, true);
+                a.show_activity(Activity::Database);
+            }),
+            key(
+                "Toggle Line Bookmark",
+                CMD.plus(Mods::ALT),
+                Key::K,
+                OxideApp::toggle_bookmark_at_cursor,
+            ),
             Separator,
             key("Problems", SHIFT, Key::M, |a| {
                 a.show_panel(BottomTab::Problems)

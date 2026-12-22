@@ -11,19 +11,45 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use crate::languages::Language;
 use crate::theme::Theme;
 
-/// Keep the current editor's highlighted [`LayoutJob`]. Every frame still
-/// asks egui for the galley: epaint caches each line ("paragraph") of a job
-/// separately, and only paragraphs requested in a frame survive. Handing it
-/// the same job each frame keeps them alive, so an edit re-lays out just the
-/// changed lines instead of the whole document.
-#[derive(Default)]
-pub struct HighlightCache(Option<CachedJob>);
+/// Maximum document size (bytes) that receives full per-token syntax sections.
+/// Above this threshold, the editor falls back to a single-section plain layout
+/// so multi-megabyte logs or minified bundles never stall or exhaust memory.
+const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
 
-struct CachedJob {
+/// Cap the `Galley::{num_vertices, num_indices}` reserve hint on newly laid-out
+/// editor galleys so `epaint::Tessellator::tessellate_text` does not reserve
+/// tens of megabytes for off-screen lines that get culled immediately on Frame 1.
+const MAX_TESSELLATE_VERTICES_HINT: usize = 24_000;
+const MAX_TESSELLATE_INDICES_HINT: usize = 36_000;
+
+/// Keep the current editor's laid-out `Arc<egui::Galley>`. Laying out directly
+/// through `epaint::text::layout` bypasses `epaint`'s internal `GalleyCache`,
+/// eliminating per-frame `LayoutJob` hashing/cloning, per-paragraph child
+/// galleys, and duplicate cache retention across tab switches.
+#[derive(Default)]
+pub struct HighlightCache(Option<CachedGalley>);
+
+struct CachedGalley {
     language: Language,
     theme: Theme,
-    font_size: f32,
-    job: LayoutJob,
+    font_size_bits: u32,
+    dpi_bits: u32,
+    text_len: usize,
+    text_hash: u64,
+    galley: Arc<egui::Galley>,
+}
+
+fn fast_text_hash(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in text.as_bytes().chunks(8) {
+        let mut word = 0u64;
+        for &b in chunk {
+            word = (word << 8) | b as u64;
+        }
+        h ^= word;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ (text.len() as u64)
 }
 
 impl HighlightCache {
@@ -35,22 +61,54 @@ impl HighlightCache {
         theme: &Theme,
         font_size: f32,
     ) -> Arc<egui::Galley> {
-        let fresh = self.0.as_ref().is_some_and(|cached| {
+        let font_size_bits = font_size.to_bits();
+        let dpi_bits = ui.ctx().pixels_per_point().to_bits();
+        let text_len = text.len();
+        let text_hash = fast_text_hash(text);
+
+        let hit = self.0.as_ref().is_some_and(|cached| {
             cached.language == language
+                && cached.font_size_bits == font_size_bits
+                && cached.dpi_bits == dpi_bits
+                && cached.text_len == text_len
+                && cached.text_hash == text_hash
                 && cached.theme == *theme
-                && cached.font_size == font_size
-                && cached.job.text == text
+                && cached.galley.job.text == text
         });
-        if !fresh {
-            self.0 = Some(CachedJob {
+        if !hit {
+            let mut job = layout_job(text, language, theme, font_size);
+            job.text.shrink_to_fit();
+            job.sections.shrink_to_fit();
+            let mut galley = ui.fonts(|fonts| {
+                let mut guard = fonts.lock();
+                egui::epaint::text::layout(&mut guard.fonts, Arc::new(job))
+            });
+            // Reclaim Vec doubling slack from per-row glyph and mesh buffers.
+            galley.rows.shrink_to_fit();
+            for placed in &mut galley.rows {
+                if let Some(row) = Arc::get_mut(&mut placed.row) {
+                    row.glyphs.shrink_to_fit();
+                    row.visuals.mesh.vertices.shrink_to_fit();
+                    row.visuals.mesh.indices.shrink_to_fit();
+                }
+            }
+            if galley.num_vertices > MAX_TESSELLATE_VERTICES_HINT {
+                galley.num_vertices = MAX_TESSELLATE_VERTICES_HINT;
+            }
+            if galley.num_indices > MAX_TESSELLATE_INDICES_HINT {
+                galley.num_indices = MAX_TESSELLATE_INDICES_HINT;
+            }
+            self.0 = Some(CachedGalley {
                 language,
                 theme: theme.clone(),
-                font_size,
-                job: layout_job(text, language, theme, font_size),
+                font_size_bits,
+                dpi_bits,
+                text_len,
+                text_hash,
+                galley: Arc::new(galley),
             });
         }
-        let job = self.0.as_ref().map(|c| c.job.clone()).unwrap_or_default();
-        ui.fonts(|fonts| fonts.layout_job(job))
+        Arc::clone(&self.0.as_ref().expect("just populated").galley)
     }
 }
 
@@ -77,19 +135,30 @@ pub fn tokenize_line(
     in_block: &mut Option<String>,
 ) -> Vec<(Tok, Range<usize>)> {
     let mut out = Vec::new();
+    tokenize_line_into(line, lang, in_block, &mut out);
+    out
+}
+
+fn tokenize_line_into(
+    line: &str,
+    lang: Language,
+    in_block: &mut Option<String>,
+    out: &mut Vec<(Tok, Range<usize>)>,
+) {
+    out.clear();
     let bytes = line.as_bytes();
     let mut i = 0usize;
 
     // Continuation of a block comment started on an earlier line.
-    if let Some(close) = in_block.clone() {
-        if let Some(end) = line.find(close.as_str()) {
+    if let Some(close) = in_block.as_deref() {
+        if let Some(end) = line.find(close) {
             let e = end + close.len();
             out.push((Tok::Comment, 0..e));
             i = e;
             *in_block = None;
         } else {
             out.push((Tok::Comment, 0..line.len()));
-            return out;
+            return;
         }
     }
 
@@ -101,7 +170,7 @@ pub fn tokenize_line(
             let t = line.trim_start();
             if t.starts_with('#') {
                 out.push((Tok::Keyword, 0..line.len()));
-                return out;
+                return;
             }
         }
         if let Some((start, end)) = line_key(line, lang) {
@@ -262,7 +331,6 @@ pub fn tokenize_line(
         out.push((Tok::Punct, i..i + clen));
         i += clen;
     }
-    out
 }
 
 /// Formats where single quotes mostly appear as apostrophes in prose.
@@ -702,6 +770,15 @@ pub fn layout_job(text: &str, lang: Language, theme: &Theme, font_size: f32) -> 
         color: theme.text,
         ..Default::default()
     };
+    if text.len() > MAX_HIGHLIGHT_BYTES || lang == Language::Plain {
+        job.append(text, 0.0, base);
+        job.wrap.max_width = f32::INFINITY;
+        return job;
+    }
+
+    job.text.reserve(text.len() + 64);
+    job.sections.reserve((text.len() / 24).min(16_384));
+
     let fmt = |tok: Tok| {
         let mut f = base.clone();
         f.color = match tok {
@@ -719,11 +796,13 @@ pub fn layout_job(text: &str, lang: Language, theme: &Theme, font_size: f32) -> 
     };
 
     let mut in_block: Option<String> = None;
+    let mut tok_buf: Vec<(Tok, Range<usize>)> = Vec::with_capacity(32);
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
         // Keep the original line (possibly empty) so row alignment is exact.
         let show = if line.is_empty() { " " } else { line };
-        for (tok, range) in tokenize_line(line, lang, &mut in_block) {
+        tokenize_line_into(line, lang, &mut in_block, &mut tok_buf);
+        for (tok, range) in tok_buf.drain(..) {
             append_merged(&mut job, &show[range], fmt(tok));
         }
         if lines.peek().is_some() {
@@ -898,5 +977,41 @@ mod tests {
             labels("local function setup(opts)", Language::Lua),
             ["function setup"]
         );
+    }
+
+    #[test]
+    fn highlight_cache_reuses_galley_and_caps_large_vertex_hints() {
+        let ctx = egui::Context::default();
+        let theme = crate::theme::ThemeKind::DarkModern.colors();
+        let mut cache = HighlightCache::default();
+        let sample = "/* block\n\ncomment */\nfn main() {\n    let x = 42;\n}\n";
+
+        let mut g1 = None;
+        let mut g2 = None;
+        let mut g3 = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                g1 = Some(cache.layout(ui, sample, Language::Rust, &theme, 13.0));
+                g2 = Some(cache.layout(ui, sample, Language::Rust, &theme, 13.0));
+                g3 = Some(cache.layout(ui, "fn other() {}", Language::Rust, &theme, 13.0));
+            });
+        });
+        assert!(Arc::ptr_eq(g1.as_ref().unwrap(), g2.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(g1.as_ref().unwrap(), g3.as_ref().unwrap()));
+
+        // Large file: vertex/index reserve hints are capped immediately on Frame 1
+        // because layout bypasses epaint::GalleyCache.
+        let big = "fn sample_line(arg: usize) -> usize { arg + 1 }\n".repeat(1_200);
+        let mut capped_vertices = usize::MAX;
+        let mut capped_indices = usize::MAX;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let g = cache.layout(ui, &big, Language::Rust, &theme, 13.0);
+                capped_vertices = g.num_vertices;
+                capped_indices = g.num_indices;
+            });
+        });
+        assert!(capped_vertices <= MAX_TESSELLATE_VERTICES_HINT);
+        assert!(capped_indices <= MAX_TESSELLATE_INDICES_HINT);
     }
 }
